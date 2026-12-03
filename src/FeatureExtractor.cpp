@@ -110,6 +110,59 @@ Features extractFeatures(const std::vector<std::complex<double>>& y,
         }
         f.paprWDb = detail::db10(wmax / (W * pm > 1e-30 ? W * pm : 1e-30));
     }
+    {   // Polsterungsrobuste Huellkurvenmasse (CV/PAPR auf dem Puls-Support).
+        // Support = erster/letzter Sample oberhalb 25 % des Crop-Maximums
+        // (dieselbe Schwelle wie die feine Zeitlage in processSlice). Liegt
+        // der Support unter 16 Samples, haengt die Schwelle an einem
+        // Rauschausreisser; dann bleibt der ganze Crop die Basis (cvCore ==
+        // cv usw.).
+        double emax = 0.0;
+        for (std::size_t i = 0; i < n; ++i) emax = std::max(emax, f.env[i]);
+        std::size_t a = 0;
+        std::size_t b = n;
+        if (emax > 0.0 && n > 2) {
+            const double thr = 0.25 * emax;
+            while (a < n && f.env[a] <= thr) ++a;
+            while (b > a && f.env[b - 1] <= thr) --b;
+            if (b - a < 16) {
+                a = 0;
+                b = n;
+            }
+        }
+        const std::size_t nc = b > a ? b - a : 1;
+        f.coreLen = b > a ? b - a : 0;
+        double mc = 0.0;
+        double pmc = 0.0;
+        double pmaxc = 0.0;
+        for (std::size_t i = a; i < b; ++i) {
+            mc += f.env[i];
+            pmc += f.env[i] * f.env[i];
+            pmaxc = std::max(pmaxc, f.env[i] * f.env[i]);
+        }
+        mc /= static_cast<double>(nc);
+        pmc /= static_cast<double>(nc);
+        double vc = 0.0;
+        for (std::size_t i = a; i < b; ++i)
+            vc += (f.env[i] - mc) * (f.env[i] - mc);
+        vc /= static_cast<double>(nc);
+        f.cvCore = std::sqrt(vc) / (mc > 1e-12 ? mc : 1e-12);
+        f.paprDbCore = detail::db10(pmaxc / (pmc > 1e-30 ? pmc : 1e-30));
+        const std::size_t Wc = std::max<std::size_t>(
+            2, std::min<std::size_t>(16, nc / 32));
+        double accc = 0.0;
+        for (std::size_t i = 0; i < std::min(Wc, nc); ++i)
+            accc += f.env[a + i] * f.env[a + i];
+        double wmaxc = accc;
+        if (nc > Wc) {
+            for (std::size_t i = 0; i + Wc < nc; ++i) {
+                accc += f.env[a + i + Wc] * f.env[a + i + Wc] -
+                        f.env[a + i] * f.env[a + i];
+                if (accc > wmaxc) wmaxc = accc;
+            }
+        }
+        f.paprWDbCore =
+            detail::db10(wmaxc / (Wc * pmc > 1e-30 ? Wc * pmc : 1e-30));
+    }
     // Chirp-Fit auf geglaetteter f_inst (finstSm), hoellkurven^2-gewichtet,
     // mittlere 80 %. Die Glaettung (gleitendes Mittel ueber ~n/32 Samples,
     // O(n)) unterdrueckt Ausreisser/Entpackungsfehler, die bei stark
