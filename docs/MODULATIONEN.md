@@ -191,6 +191,30 @@ als PCode/BarkerCode durchgehen. Szenario 24/25 decken den Chirp bei
 niedrigem SNR und mit gestoerter Momentanfrequenz ab (Spruenge, Notches,
 Aussetzer, Einbrueche, Phasenrauschen, Kombinationen) samt strukturellem
 Ergebnisvertrag (genau ein Puls, R^2, Inlieranteil, Zeitlage, Mittenfrequenz)
-und einem direkten Test des robusten Geradenfits. Aktueller Stand:
-354/354 Tests der Hauptsuite und 395/418 Faelle der Qualitaetsmatrix
-bestanden (siehe TESTSZENARIEN.md).
+und einem direkten Test des robusten Geradenfits. Szenario 26 prueft stark
+gestoerte Pulse der Standardklassen (Clipping, Kompression, Impulsstoerung,
+Nachbarton, IQ-Imbalance, 3-Bit-Quantisierung, Mehrweg, Frequenzdrift) in
+drei Stufen: exaktes Label, nur Strukturvertrag (dokumentierte Grenze) und
+zwei Emitter. Aktueller Stand: 398/398 Tests der Hauptsuite und 758/814
+Faelle der Qualitaetsmatrix bestanden (siehe TESTSZENARIEN.md).
+
+## Grenzen unter starken Stoerungen
+
+Gemessen mit den Generatoren aus `tests/SignalGenerator.hpp` (20 dB SNR,
+9 Standardklassen), vollstaendige Tabellen in
+[`TESTSZENARIEN.md`](TESTSZENARIEN.md):
+
+| Stoerung | Verhalten |
+|---|---|
+| Clipping 6 dB Crest | getragen von allen Klassen |
+| Clipping 0 dB Crest | QAM64 -> QAM256 (aeussere Ringe gekappt); alle anderen Klassen stabil |
+| AM/AM-Kompression (drive 2) | QAM64 -> QAM256; alle anderen Klassen stabil |
+| Impulse (4 x +10 dB) | ohne Impuls-Begrenzer 1/18 richtig, mit Begrenzer 18/18 |
+| Ton 0.15 neben der Mitte | wird als **zweiter Emitter** gemeldet (richtig, kein Fehler) |
+| Ton 0.04 neben der Mitte | In-Band-Interferenz: Konstellation zerstoert, PSK/QAM kippen in hoehere Ordnungen |
+| IQ-Imbalance 2 dB / 20 Grad | BPSK/QPSK/QAM256/OFDM/CW/Barker stabil, QAM64 kippt |
+| 3-Bit-Quantisierung | alle Klassen stabil |
+| 2-Bit-Quantisierung | Grenzfall (15/18): die groben Stufen wirken wie Ausreisser |
+| Mehrweg (1 Symbol, -6 dB) | Chirp/P1 stabil, PSK/QAM kippen (ISI) |
+| Frequenzdrift 0.001..0.004 | QAM16/QAM256/OFDM/FSK2/CW/Chirp stabil; **BPSK/QPSK -> Unknown** (kein Traegerregler im Klassifikator) |
+| Radar-Codes unter Stoerung | Frank8/P1/Barker13 sind splatterempfindlich (Familie 21, Grenzfall) |

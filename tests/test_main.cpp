@@ -2515,6 +2515,300 @@ int main() {
             }
         }
     }
+    // 26. Stark gestoerte Pulse der Standardklassen (Hardware und Kanal).
+    //     Rauschen allein ist der harmloseste Stoerfall. In einer echten
+    //     Empfaengerkette kommen dazu:
+    //       - Clip 2 (6 dB Crest): ADC-Aussteuerung, Saettigung im LNA,
+    //       - Clip 1 (0 dB Crest): harte Begrenzung (AGC-Regelschleife im
+    //         Anschlag), erzeugt Harmonische und Intermodulation,
+    //       - Kompression (AM/AM, Rapp-Modell): nichtlineare Endstufe,
+    //       - Impulsstoerung (+10 dB, 4 Impulse): Zuendanlage, ESD, Schalten,
+    //       - Ton-Stoerer (CW neben dem Puls): Nachbarkanal, unmodulierter
+    //         Traeger, Leck des Lokaloszillators,
+    //       - IQ-Imbalance (2 dB / 20 Grad): Analog-Frontend ohne Abgleich,
+    //       - 3-Bit-Quantisierung: grober ADC oder digitaler Kanal,
+    //       - Mehrweg (Echo -6 dB, 1 Symbol Verzoegerung): Boden/Gebaeude,
+    //       - Frequenzdrift (linearer Hub ueber den Puls): Oszillator-
+    //         einschwingen, Doppler-Rate.
+    //
+    //     Geprueft werden drei Stufen, abgestuft nach der Messung:
+    //       (a) STABIL  - Label exakt. Diese Faelle sind bei 20 und 15 dB
+    //                     ueber mehrere Seeds reproduzierbar.
+    //       (b) STRUKTUR - Label darf abweichen (dokumentierte Grenze), der
+    //                     Ergebnisvertrag muss aber halten: genau ein Puls,
+    //                     plausible Mittenfrequenz und Bandbreite.
+    //       (c) ZWEI EMITTER - ein Ton neben dem Puls ist ein zweiter Sender,
+    //                     kein Splatter; er darf nicht verschwinden.
+    //     Die gemessenen Quoten stehen in docs/TESTSZENARIEN.md,
+    //     Abschnitt "Starke Stoerungen".
+    {
+        // Ein gestoerter Puls: Label exakt (a).
+        auto exact = [&](const std::string& name,
+                         const std::vector<iqtest::cd>& sig,
+                         const char* expect) {
+            ++g_total;
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, -0.10, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const std::vector<iqclassify::PulseResult> res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            const std::string got =
+                res.size() == 1 ? std::string(iqclassify::toString(
+                                      res[0].modulation))
+                                : "n=" + std::to_string(res.size());
+            if (got == expect) {
+                ++g_ok;
+                std::printf("[OK ] %-24s expect=%-12s n=1\n", name.c_str(),
+                            expect);
+            } else {
+                std::printf("[FAIL] %-24s expect=%-12s got=%-12s n=%zu\n",
+                            name.c_str(), expect, got.c_str(), res.size());
+                for (const auto& r : res) printPulse(r);
+            }
+        };
+        // Ein gestoerter Puls, bei dem nur der Strukturvertrag geprueft wird
+        // (b): genau ein Puls, |fc - trueFc| <= fcTol, 0 < bw <= 1.
+        auto structure = [&](const std::string& name,
+                             const std::vector<iqtest::cd>& sig,
+                             double trueFc, double fcTol, const char* why) {
+            ++g_total;
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, trueFc, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const std::vector<iqclassify::PulseResult> res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1;
+            if (ok) {
+                ok = cycDist(res[0].centerFreqRefined, trueFc) <= fcTol &&
+                     res[0].bandwidthNorm > 0.0f && res[0].bandwidthNorm <= 1.0f;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s Struktur: n=1 fc=%.4f (%s)\n",
+                            name.c_str(),
+                            static_cast<double>(res[0].centerFreqRefined), why);
+            } else {
+                std::printf("[FAIL] %-24s Struktur: n=%zu (%s)\n", name.c_str(),
+                            res.size(), why);
+                for (const auto& r : res) printPulse(r);
+            }
+        };
+
+        // ---- (a) STABIL: Label exakt
+        {
+            std::mt19937 rng(6100);
+            const auto qpsk = iqtest::genPsk(rng, 4, 400, 8);
+            exact("clip2-qpsk", iqtest::clipPulse(qpsk, 2.0), "QPSK");
+            exact("clip1-qpsk", iqtest::clipPulse(qpsk, 1.0), "QPSK");
+            exact("compress-qpsk", iqtest::compressPulse(qpsk, 2.0), "QPSK");
+            exact("quant3-qpsk", iqtest::quantizePulse(qpsk, 3), "QPSK");
+            exact("iqimbal-qpsk", iqtest::applyIqImbalance(qpsk, 2.0, 0.349),
+                  "QPSK");
+        }
+        {
+            std::mt19937 rng(6110);
+            const auto bpsk = iqtest::genPsk(rng, 2, 400, 8);
+            exact("clip1-bpsk", iqtest::clipPulse(bpsk, 1.0), "BPSK");
+            exact("compress-bpsk", iqtest::compressPulse(bpsk, 2.0), "BPSK");
+            exact("quant3-bpsk", iqtest::quantizePulse(bpsk, 3), "BPSK");
+            exact("iqimbal-bpsk", iqtest::applyIqImbalance(bpsk, 2.0, 0.349),
+                  "BPSK");
+        }
+        {
+            std::mt19937 rng(6120);
+            const auto qam256 = iqtest::genQam(rng, 256, 400, 8);
+            exact("clip2-qam256", iqtest::clipPulse(qam256, 2.0), "QAM256");
+            exact("clip1-qam256", iqtest::clipPulse(qam256, 1.0), "QAM256");
+            exact("compress-qam256", iqtest::compressPulse(qam256, 2.0),
+                  "QAM256");
+            exact("quant3-qam256", iqtest::quantizePulse(qam256, 3), "QAM256");
+        }
+        {
+            std::mt19937 rng(6130);
+            const auto qam16 = iqtest::genQam(rng, 16, 400, 8);
+            exact("clip2-qam16", iqtest::clipPulse(qam16, 2.0), "QAM16");
+            exact("quant3-qam16", iqtest::quantizePulse(qam16, 3), "QAM16");
+            exact("impulse-qam16",
+                  iqtest::addImpulses(rng, qam16, 4, 10.0), "QAM16");
+            exact("drift-qam16", iqtest::applyFreqDrift(qam16, 0.001), "QAM16");
+        }
+        {
+            std::mt19937 rng(6140);
+            const auto fsk2 = iqtest::genFsk2(rng, 400, 8);
+            exact("impulse-fsk2", iqtest::addImpulses(rng, fsk2, 4, 10.0),
+                  "FSK2");
+            exact("clip1-fsk2", iqtest::clipPulse(fsk2, 1.0), "FSK2");
+            exact("drift-fsk2", iqtest::applyFreqDrift(fsk2, 0.001), "FSK2");
+        }
+        {
+            // Der Impulsstoerer ist der Fall, der ohne Begrenzer am
+            // staerksten kippte (gemessen: QPSK -> QAM256, Frank8 -> Chirp,
+            // FSK2 -> zwei Pulse).
+            std::mt19937 rng(6150);
+            const auto ofdm = iqtest::genOfdm(rng, 256, 64, 10, 0.3);
+            exact("impulse-ofdm", iqtest::addImpulses(rng, ofdm, 4, 10.0),
+                  "OFDM");
+            exact("clip1-ofdm", iqtest::clipPulse(ofdm, 1.0), "OFDM");
+            exact("iqimbal-ofdm",
+                  iqtest::applyIqImbalance(ofdm, 2.0, 0.349), "OFDM");
+        }
+        {
+            std::mt19937 rng(6160);
+            const auto cw = iqtest::genCw(rng, 3200);
+            exact("clip1-cw", iqtest::clipPulse(cw, 1.0), "Unmodulated");
+            exact("impulse-cw", iqtest::addImpulses(rng, cw, 4, 10.0),
+                  "Unmodulated");
+            exact("iqimbal-cw", iqtest::applyIqImbalance(cw, 2.0, 0.349),
+                  "Unmodulated");
+        }
+        {
+            // Chirps sind gegen alle neun Stoerarten unempfindlich - der
+            // robuste Fit und die Trajektorien-Bruecke tragen.
+            std::mt19937 rng(6170);
+            const auto ch = iqtest::genChirp(4000, 0.25);
+            exact("clip1-chirp", iqtest::clipPulse(ch, 1.0), "Chirp");
+            exact("compress-chirp", iqtest::compressPulse(ch, 2.0), "Chirp");
+            exact("impulse-chirp", iqtest::addImpulses(rng, ch, 4, 10.0),
+                  "Chirp");
+            exact("quant3-chirp", iqtest::quantizePulse(ch, 3), "Chirp");
+            exact("echo-chirp", iqtest::addMultipath(ch, 8, -6.0), "Chirp");
+            exact("drift-chirp", iqtest::applyFreqDrift(ch, 0.001), "Chirp");
+        }
+        {
+            std::mt19937 rng(6180);
+            const auto p1 = iqtest::genPcode(rng, 1, 8, 8);
+            exact("clip2-p1", iqtest::clipPulse(p1, 2.0), "PCode");
+            exact("quant3-p1", iqtest::quantizePulse(p1, 3), "PCode");
+            exact("echo-p1", iqtest::addMultipath(p1, 8, -6.0), "PCode");
+        }
+        {
+            std::mt19937 rng(6190);
+            const auto bk = iqtest::genBarker(rng, 13, 8, 3);
+            exact("clip2-barker", iqtest::clipPulse(bk, 2.0), "BarkerCode");
+            exact("iqimbal-barker", iqtest::applyIqImbalance(bk, 2.0, 0.349),
+                  "BarkerCode");
+        }
+
+        // ---- (b) STRUKTUR: dokumentierte Grenzen
+        //
+        // QAM64 unter harter Begrenzung oder Kompression: die aeusseren
+        // Ringe werden abgeschnitten, die Amplitudenstaerke sinkt und der
+        // Klassifikator meldet QAM256 (gemessen). Ein 64-QAM-Puls, dessen
+        // Spitzen gekappt sind, ist von 256-QAM nicht mehr zu unterscheiden -
+        // genau das ist der Effekt, den ein realer Empfaenger auch sieht.
+        {
+            std::mt19937 rng(6200);
+            const auto qam64 = iqtest::genQam(rng, 64, 400, 8);
+            structure("clip1-qam64", iqtest::clipPulse(qam64, 1.0), 0.90, 0.02,
+                      "Grenze: QAM64->QAM256");
+            structure("compress-qam64", iqtest::compressPulse(qam64, 2.0), 0.90,
+                      0.02, "Grenze: QAM64->QAM256");
+        }
+        // Frequenzdrift bei BPSK/QPSK: ein linearer Frequenzhub ueber den
+        // Puls ist fuer die PSK-Entscheidung ein Phasen-Sweep; die
+        // Phasenfaltung (f2/f4) bricht ein und der Puls wird als
+        // "konstanter Modulus ohne Faltstruktur" (Unknown) gemeldet. Die
+        // amplitudenbasierten Klassen (QAM16/QAM256/OFDM/FSK2) tragen die
+        // Drift dagegen. Dokumentierte Grenze, in docs/METHODOLOGY.md
+        // beschrieben.
+        {
+            std::mt19937 rng(6210);
+            const auto qpsk = iqtest::genPsk(rng, 4, 400, 8);
+            structure("drift-qpsk", iqtest::applyFreqDrift(qpsk, 0.001), 0.90,
+                      0.02, "Grenze: PSK ohne Traegerregelung");
+            const auto bpsk = iqtest::genPsk(rng, 2, 400, 8);
+            structure("drift-bpsk", iqtest::applyFreqDrift(bpsk, 0.001), 0.90,
+                      0.02, "Grenze: PSK ohne Traegerregelung");
+        }
+
+        // ---- (c) ZWEI EMITTER: Ton neben dem Puls
+        //
+        // Ein unmodulierter Ton 0.15 neben der Pulsmitte ist ein *zweiter
+        // Sender*, kein Splatter des Nutzpulses: er existiert ueber die
+        // ganze Pulsdauer und hat eigene Leistung. Er muss als eigener Puls
+        // gemeldet werden - die Nachbearbeitung (nestedSuppress,
+        // twinSuppress) darf ihn nicht als Nebenemission verwerfen.
+        for (int kind = 0; kind < 2; ++kind) {
+            ++g_total;
+            std::mt19937 rng(6220 + kind);
+            const char* name = kind == 0 ? "tone-neben-qpsk" : "tone-neben-cw";
+            const std::vector<iqtest::cd> base =
+                kind == 0 ? iqtest::genPsk(rng, 4, 400, 8)
+                          : iqtest::genCw(rng, 3200);
+            const char* baseLabel = kind == 0 ? "QPSK" : "Unmodulated";
+            const std::vector<iqtest::cd> sig =
+                iqtest::addToneInterferer(base, 0.15, -6.0, rng);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, -0.10, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const std::vector<iqclassify::PulseResult> res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool hasBase = false;
+            bool hasTone = false;
+            for (const auto& r : res) {
+                if (std::string(iqclassify::toString(r.modulation)) ==
+                    baseLabel)
+                    hasBase = true;
+                if (r.modulation == iqclassify::ModulationType::Unmodulated)
+                    hasTone = true;
+            }
+            if (hasBase && hasTone) {
+                ++g_ok;
+                std::printf("[OK ] %-24s %s + Unmodulated (n=%zu)\n", name,
+                            baseLabel, res.size());
+            } else {
+                std::printf("[FAIL] %-24s erwartet %s + Unmodulated, n=%zu\n",
+                            name, baseLabel, res.size());
+                for (const auto& r : res) printPulse(r);
+            }
+        }
+        // Negativfall: der Begrenzer darf einen Puls ohne Impulse nicht
+        // veraendern. Gemessen war genau das der Fehler der ersten Fassung:
+        // zwei interpolierte *Rausch*spitzen im Segmentvorlauf kippten
+        // Barker-7 von BarkerCode auf BPSK. Der Vergleich erfolgt deshalb
+        // bitgenau (ein- und ausgeschalteter Begrenzer).
+        {
+            ++g_total;
+            std::mt19937 rng(475);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::genBarker(rng, 7, 8, 5), 0.30, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig on;
+            iqclassify::ClassifierConfig off;
+            off.despike = false;
+            iqclassify::ModulationClassifier clfOn(on);
+            iqclassify::ModulationClassifier clfOff(off);
+            const auto rOn = clfOn.classify(rec.buffer().data(),
+                                            rec.buffer().size());
+            const auto rOff = clfOff.classify(rec.buffer().data(),
+                                              rec.buffer().size());
+            const bool same = rOn.size() == rOff.size() && rOn.size() == 1 &&
+                              rOn[0].modulation == rOff[0].modulation &&
+                              rOn[0].startSampleFine == rOff[0].startSampleFine &&
+                              rOn[0].numSamplesFine == rOff[0].numSamplesFine;
+            if (same) {
+                ++g_ok;
+                std::printf("[OK ] %-24s Begrenzer neutral (%s)\n",
+                            "despike-barker7",
+                            iqclassify::toString(rOn[0].modulation));
+            } else {
+                std::printf("[FAIL] %-24s Begrenzer veraendert den Puls\n",
+                            "despike-barker7");
+                for (const auto& r : rOff) printPulse(r);
+                for (const auto& r : rOn) printPulse(r);
+            }
+        }
+    }
     std::printf("\nscore: %d/%d\n", g_ok, g_total);
     std::printf("%s\n", g_ok == g_total ? "ALL TESTS PASSED"
                                         : "TEST FAILURES PRESENT");

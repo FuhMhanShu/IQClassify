@@ -1817,6 +1817,93 @@ void suppressNestedTransients(std::vector<PulseResult>& results,
     results.resize(k);
 }
 
+// Zyklischer Abstand zweier normierter Frequenzen (0..0.5).
+double cyclicFreqDist(double a, double b) {
+    double d = a - b;
+    while (d > 0.5) d -= 1.0;
+    while (d < -0.5) d += 1.0;
+    return std::abs(d);
+}
+
+// Entfernt zeitgleiche Doppeldetektionen (Zwillinge) aus der Pulsliste
+// (naeheres siehe ClassifierConfig::twinSuppress).
+//
+// Fachlicher Hintergrund: die Banddetektion arbeitet auf einem
+// Max-Hold-Spektrum und kennt keine Zeit. Ein stark gestoerter Puls
+// (Clipping, grobe Quantisierung, kurze Impulsstoerungen, Intermodulation
+// mit einem starken Nachbarton) hat im Spektrum mehrere Beulen mit tiefen
+// Einbruechen. Der Satelliten-Merge fasst nur Beulen mit kleiner relativer
+// Luecke zusammen; zwei schmale, weiter auseinanderliegende Beulen bleiben
+// bewusst getrennt, damit zwei dicht benachbarte CW-Toene trennbar bleiben.
+// Dann entstehen aus *einem* Puls mehrere Ergebnisse mit identischer
+// Zeitlage und ueberlappender Frequenzlage.
+//
+// Zwei getrennte Emitter koennen denselben (Zeit, Frequenz)-Bereich nicht
+// belegen - sie waeren im Spektrum nie als zwei getrennte Laeufe erschienen.
+// Ein solches Paar beschreibt also denselben Emitter; das leistungsschwaechere
+// Ergebnis (niedrigere Konfidenz) ist ein Splatter-Artefakt.
+//
+// Die Konfidenzbedingung ist die tragende: echte zeitgleiche Emitter in
+// *getrennten* Baendern (QPSK neben CW, Chirp neben CW, QAM16 neben BPSK)
+// haben beide hohe Konfidenz und bleiben deshalb erhalten. Nur der eindeutig
+// schwaechere Zwilling faellt weg.
+void suppressCoTemporalTwins(std::vector<PulseResult>& results,
+                             const ClassifierConfig& cfg) {
+    if (!cfg.twinSuppress || results.size() < 2) return;
+    if (!(cfg.twinOverlapFrac > 0.0) || !(cfg.twinBandOverlapFrac > 0.0) ||
+        !(cfg.twinConfGap > 0.0))
+        return;
+    std::vector<char> drop(results.size(), 0);
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (drop[i]) continue;
+        std::size_t ai = 0, bi = 0;
+        pulseSupport(results[i], &ai, &bi);
+        const double lenI = static_cast<double>(bi > ai ? bi - ai : 0);
+        if (lenI <= 0.0) continue;
+        for (std::size_t j = 0; j < results.size(); ++j) {
+            if (i == j || drop[j]) continue;
+            std::size_t aj = 0, bj = 0;
+            pulseSupport(results[j], &aj, &bj);
+            const double lenJ = static_cast<double>(bj > aj ? bj - aj : 0);
+            if (lenJ <= 0.0) continue;
+            // Zeitliche Ueberdeckung relativ zur kuerzeren Laenge.
+            const double ov = std::min<double>(static_cast<double>(bi),
+                                               static_cast<double>(bj)) -
+                              std::max<double>(static_cast<double>(ai),
+                                               static_cast<double>(aj));
+            const double lenMin = lenI < lenJ ? lenI : lenJ;
+            if (!(ov >= cfg.twinOverlapFrac * lenMin)) continue;
+            // Spektrale Ueberdeckung: halber Mittenabstand gegen die halben
+            // gemeldeten Bandbreiten. Gemeldet wird die Bandbreite inklusive
+            // Masken-Waechter, also der Bereich, den der Puls tatsaechlich
+            // belegt; genau dieser Bereich muss sich ueberlappen, damit zwei
+            // Ergebnisse denselben Spektralbereich beanspruchen. Zwei
+            // getrennte Emitter liegen nebeneinander (Ueberdeckung <= 0) und
+            // bleiben unangetastet.
+            const double bwi = static_cast<double>(results[i].bandwidthNorm);
+            const double bwj = static_cast<double>(results[j].bandwidthNorm);
+            const double ci = static_cast<double>(results[i].centerFreqRefined);
+            const double cj = static_cast<double>(results[j].centerFreqRefined);
+            const double over = 0.5 * (bwi + bwj) - cyclicFreqDist(ci, cj);
+            const double bwMin = bwi < bwj ? bwi : bwj;
+            if (!(over >= cfg.twinBandOverlapFrac * bwMin)) continue;
+            // Konfidenzabstand: i faellt nur weg, wenn j klar besser ist.
+            const double ci2 = static_cast<double>(results[i].confidence);
+            const double cj2 = static_cast<double>(results[j].confidence);
+            if (!(cj2 - ci2 >= cfg.twinConfGap)) continue;
+            drop[i] = 1;
+            break;
+        }
+    }
+    std::size_t k = 0;
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (drop[i]) continue;
+        if (k != i) results[k] = std::move(results[i]);
+        ++k;
+    }
+    results.resize(k);
+}
+
 }  // namespace
 
 // --------------------------------------------------------------------------
@@ -1861,6 +1948,10 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
     struct SegDet {
         std::size_t a = 0;
         std::size_t b = 0;
+        // Begrenzte Kopie des Segments (Impuls-Begrenzer, siehe
+        // ClassifierConfig::despike). Banddetektion und Extraktion arbeiten
+        // auf dieser Kopie; alle Zeitangaben bleiben absolut (a, b).
+        std::vector<std::complex<double>> seg;
         BandExtractor::BandDetection det;
         std::vector<Band> bands;
         std::vector<std::size_t> owner;
@@ -1878,7 +1969,14 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
         [&](std::size_t i) {
             sd[i].a = segs[i].first;
             sd[i].b = segs[i].second;
-            sd[i].det = bxs.bands(iq, sd[i].a, sd[i].b, nf);
+            sd[i].seg.assign(iq + sd[i].a, iq + sd[i].b);
+            if (cfg.despike) {
+                detail::despike(sd[i].seg, cfg.despikeWin, cfg.despikeRatio,
+                                cfg.despikeMaxRun,
+                                nf > 0.0 ? std::sqrt(nf) : 0.0,
+                                cfg.despikeFloorDb);
+            }
+            sd[i].det = bxs.bands(sd[i].seg.data(), 0, sd[i].seg.size(), nf);
             sd[i].bands = sd[i].det.bands;
             if (sd[i].bands.empty())
                 sd[i].bands.push_back(
@@ -1934,7 +2032,7 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
                 estimateSnrFlat(s.det.psdDb, bS, cfg, s.bands, &snrDb,
                                 &flatDb);
                 BandExtractor::Slice slice =
-                    bxs.extract(iq, s.a, s.b, bS, s.det.nft);
+                    bxs.extract(s.seg.data(), 0, s.seg.size(), bS, s.det.nft);
                 // Resample-Faktor des Kanals (Nyquist der Bandbreite).
                 std::size_t D = 1;
                 if (Dreq > 1 && slice.bw > 0.0) {
@@ -1965,6 +2063,10 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
     // anderen Band; die Banddetektion meldet es als zweiten Puls. Diese
     // Nebenemission gehoert zum starken Puls und wird entfernt.
     suppressNestedTransients(results, cfg);
+    // Zeitgleiche Doppeldetektionen desselben Emitters entfernen (siehe
+    // suppressCoTemporalTwins); muss nach der Sortierung nicht erneut
+    // sortiert werden, die Reihenfolge der verbleibenden Pulse bleibt.
+    suppressCoTemporalTwins(results, cfg);
     // Deterministische Reihenfolge unabhaengig von der Threadanzahl:
     // feine Zeitlage, dann Frequenz, dann Laenge.
     std::stable_sort(results.begin(), results.end(),
@@ -2136,14 +2238,24 @@ std::vector<PulseResult> ModulationClassifier::classifyLegacy(
     for (const auto& ab : seg.detect(iq, n)) {
         const std::size_t a = ab.first;
         const std::size_t b = ab.second;
-        BandExtractor::BandDetection det = bxs.bands(iq, a, b, nf);
+        // Wie im kanalisierten Pfad: Impuls-Begrenzer auf einer Kopie des
+        // Segments, danach Banddetektion und Extraktion darauf.
+        std::vector<std::complex<double>> segBuf(iq + a, iq + b);
+        if (cfg.despike) {
+            detail::despike(segBuf, cfg.despikeWin, cfg.despikeRatio,
+                            cfg.despikeMaxRun,
+                            nf > 0.0 ? std::sqrt(nf) : 0.0,
+                            cfg.despikeFloorDb);
+        }
+        BandExtractor::BandDetection det =
+            bxs.bands(segBuf.data(), 0, segBuf.size(), nf);
         std::vector<Band> bands = det.bands;
         if (bands.empty()) {
             bands.push_back(Band{0, static_cast<long>(det.nft)});
         }
         for (const Band& band : bands) {
             const BandExtractor::Slice slice =
-                bxs.extract(iq, a, b, band, det.nft);
+                bxs.extract(segBuf.data(), 0, segBuf.size(), band, det.nft);
             double snrDb = 0.0;
             double flatDb = 0.0;
             estimateSnrFlat(det.psdDb, band, cfg, bands, &snrDb, &flatDb);
@@ -2155,6 +2267,20 @@ std::vector<PulseResult> ModulationClassifier::classifyLegacy(
     // Wie im kanalisierten Pfad: transiente Nebenemissionen eines
     // Frequenz-Einbruchs entfernen (siehe suppressNestedTransients).
     suppressNestedTransients(results, cfg);
+    suppressCoTemporalTwins(results, cfg);
+    // Gleiche Ausgabereihenfolge wie im kanalisierten Pfad (feine Zeitlage,
+    // dann Frequenz, dann Laenge). Ohne diese Sortierung liefern die beiden
+    // Pfade bei mehreren Baendern im selben Segment dieselben Pulse in
+    // unterschiedlicher Reihenfolge - der dokumentierte Vertrag
+    // ("deterministische Reihenfolge") gilt fuer beide Pfade.
+    std::stable_sort(results.begin(), results.end(),
+                     [](const PulseResult& a, const PulseResult& b) {
+                         if (a.startSampleFine != b.startSampleFine)
+                             return a.startSampleFine < b.startSampleFine;
+                         if (a.centerFreqRefined != b.centerFreqRefined)
+                             return a.centerFreqRefined < b.centerFreqRefined;
+                         return a.numSamplesFine < b.numSamplesFine;
+                     });
     return results;
 }
 

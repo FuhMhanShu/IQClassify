@@ -58,18 +58,18 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
   Symbol-Schnittstelle fuer PSK und FSK2 bereit.
 - Klassenkapselung: eine Fassade (`ModulationClassifier`), alle
   Schwellwerte konfigurierbar (`ClassifierConfig`).
-- Deterministische Testsuite ohne externes Testframework: 354 Szenarien
+- Deterministische Testsuite ohne externes Testframework: 398 Szenarien
   (SNR-Raster, Oversampling, Frequenzlagen, Chirp-Varianten, Pulslaengen,
-  Mehrpuls, Seed-Streuung, Radar-Codes, gestoerte Momentanfrequenz) plus
-  Haertungsfaelle (Nullzeiger, leere und NaN-beladene Eingaben, Dropouts im
-  Puls).
+  Mehrpuls, Seed-Streuung, Radar-Codes, gestoerte Momentanfrequenz, stark
+  gestoerte Pulse) plus Haertungsfaelle (Nullzeiger, leere und
+  NaN-beladene Eingaben, Dropouts im Puls).
 - Zusaetzlich eine **Qualitaetsmatrix** (`iqclassify_quality`) als
-  Stresstestsuite: 22 Szenariofamilien mit 418 Faellen ueber Raster und
+  Stresstestsuite: 25 Szenariofamilien mit 814 Faellen ueber Raster und
   Seeds, je Familie eine erzwungene Mindestquote, Konfusionsmatrix und
   Fehlerverteilung im Report (Pulsketten, kurze Pulse, Frequenzdichte,
   Pegelunterschiede, Oversampling/Rolloff, Lokalisierung, Spektralraender,
   Low-SNR, Invarianten, Fehlalarme, Pfadaequivalenz, Pufferrand, Fading,
-  DC-Offset). Details und die dokumentierten Grenzen:
+  DC-Offset, starke Stoerungen). Details und die dokumentierten Grenzen:
   [docs/TESTSZENARIEN.md](docs/TESTSZENARIEN.md).
 - Envelope-Merkmale der OFDM-Gruppe werden auf dem **Puls-Support**
   gemessen (ohne die Crop-Polsterung). Damit sind CV/PAPR unabhaengig von
@@ -84,6 +84,14 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 - Haertung der Eingabepfade: NaN/Inf-Samples verhalten sich wie
   Schweigephasen und vergiften weder FFT-Fenster noch Statistiken
   (siehe docs/METHODOLOGY.md).
+- Impuls-Begrenzer (`despike`): kurze, nicht bandbegrenzte Ausreisser
+  (Zuendanlage, ESD, Schaltfunken) werden vor der Banddetektion durch
+  lineare I/Q-Interpolation zwischen den Nachbarn ersetzt. Gemessen
+  verbessert das die Trefferquote unter Impulsstoerung von 1/18 auf 18/18;
+  Pulsflanken, Clipping-Plateaus und reines Rauschen bleiben unangetastet.
+- Zeitgleiche Doppeldetektionen desselben Emitters (gleiche Zeit- und
+  Frequenzlage, deutlich verschiedene Konfidenz) werden entfernt, echte
+  zeitgleiche Emitter in getrennten Baendern bleiben erhalten.
 
 ## Bauen mit CMake
 
@@ -93,8 +101,8 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 
 Einzeln:
 
-    ./build/iqclassify_tests      # Einzelfaelle (354 Szenarien)
-    ./build/iqclassify_quality    # Szenarienmatrix (22 Familien, ~5 s)
+    ./build/iqclassify_tests      # Einzelfaelle (398 Szenarien)
+    ./build/iqclassify_quality    # Szenarienmatrix (25 Familien, ~10 s)
 
 ## Bauen mit qmake
 

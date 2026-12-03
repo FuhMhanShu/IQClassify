@@ -271,6 +271,8 @@ diese Felder relevant:
 | `nestedSuppress` / `nestedSuppressDb` / `nestedMaxLenFrac` / `nestedOverlapFrac` | true / 2.0 / 0.25 / 0.80 | Entfernt transiente Neben­emissionen (Splatter eines Frequenz-Einbruchs): leiser, höchstens ein Viertel so lang und im Zeitfenster des starken Pulses |
 | `tChirpInliers` | 0.70 | Mindest-Stützmasse des robusten Chirp-Fits |
 | `tChirpR2` | 0.55 | Mindest-R² des robusten Chirp-Fits |
+| `despike` / `despikeWin` / `despikeRatio` / `despikeMaxRun` / `despikeFloorDb` | true / 4 / 3.0 / 8 / 6.0 | Impuls-Begrenzer vor der Banddetektion: interpoliert I/Q ueber kurze Ausreisser (<= `despikeMaxRun` Samples) linear zwischen den Nachbarn. Repariert Zuend-/ESD-Impulse und erhaelt Betrag und Phase. Greift nicht bei Plateaus (Clipping), an Pulsflanken und in reinem Rauschen |
+| `twinSuppress` / `twinOverlapFrac` / `twinBandOverlapFrac` / `twinConfGap` | true / 0.80 / 0.25 / 0.30 | Entfernt zeitgleiche Doppeldetektionen desselben Emitters (gleiche Zeitlage, ueberlappende Frequenzlage, Konfidenzabstand >= `twinConfGap`). Echte zeitgleiche Emitter in getrennten Baendern bleiben erhalten |
 
 ## Beispiel
 

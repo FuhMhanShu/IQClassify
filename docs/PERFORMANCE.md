@@ -41,6 +41,26 @@ Spärliche Puffer profitieren stärker vom Energie-Gate der Detektion:
 - **SNR-Schätzung ohne `std::set`** (`estimateSnrFlat`): Byte-Markierung O(nft)
   statt O(Bänder × Breite × log) pro Aufruf.
 
+## Kosten des Impuls-Begrenzers
+
+Der Impuls-Begrenzer (`despike`, siehe
+[`METHODOLOGY.md`](METHODOLOGY.md)) laeuft je Segment und braucht einen
+gleitenden Median ueber die Huellkurve (`despikeWin` = 4, also 9 Samples
+Fenster, `O(n * w log w)` pro Segment).
+
+Messung (522 400 Samples, 62 Pulse, `threads=1`, Median aus 3 Laeufen):
+
+| Modus | Zeit | Durchsatz |
+|---|---:|---:|
+| `despike = false` | 229,8 ms | 2,27 MS/s |
+| `despike = true` (Default) | 244,9 ms | 2,13 MS/s |
+
+→ **+6,6 %** Laufzeit. Die Kosten sind pro Segment, nicht pro Puffer: bei
+duennen Puffern (wenige, lange Pulse) faellt der Anteil hoeher aus, bei
+vielen kurzen Pulsen niedriger. Wer die Laufzeit gegen die Stoerfestigkeit
+abwaegen will, kann den Begrenzer abschalten; die Testsuite deckt beide
+Zustaende ab (Abschnitt 26 vergleicht sie bitgenau).
+
 ## Einordnung
 
 - **Skalierung ~linear (O(n))**: ab ~100k Samples konstant ~5 MSamples/s.

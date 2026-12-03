@@ -99,6 +99,53 @@ struct ClassifierConfig {
                                      // slice-eigenen Minimum) fiel, also kein
                                      // Schweigen, sondern ein Amplituden-Einbruch ist
 
+    // ---- Impuls-Begrenzer (Despiker, Empfaengerfunktion vor der Analyse)
+    // Ein Zuend-/ESD-/Schaltimpuls ist ein bis wenige Samples langer
+    // Ausreisser und *nicht* bandbegrenzt. Er verfaelscht drei Dinge
+    // gleichzeitig: die Huellkurvenstatistik (CV/PAPR, also die
+    // OFDM-Entscheidung), das Spektrum (Bandbreite, Bandaufteilung, SNR) und
+    // die Momentanfrequenz. Gemessen (20 dB, 4 Impulse der Laenge 4 mit
+    // dreifachem Effektivwert): QPSK wurde als QAM256, Frank8 als Chirp und
+    // FSK2 als zwei Pulse gemeldet; mit Begrenzer bleiben alle drei richtig.
+    //
+    // Der Begrenzer laeuft je Segment vor Banddetektion und Extraktion (also
+    // vor allem, was analytisch aus dem Zeitsignal folgt). Er interpoliert
+    // I und Q *linear zwischen den Nachbarn* eines kurzen Laufs. Das ist die
+    // physikalisch richtige Rekonstruktion: das Nutzsignal ist bei sps >= 4
+    // ueberabgetastet, ein Stoerimpuls von wenigen Samples liegt also
+    // innerhalb seiner Bandbreite, und ein Empfaenger-Blanker macht genau
+    // diese Interpolation. Sie erhaelt Betrag *und* Phase; ein blosses
+    // Herunterziehen des Betrags laesst die (vom Impuls bestimmte) Phase
+    // stehen und zerstoert bei PSK/QAM genau die Information (gemessen:
+    // Barker/Frank brachen damit zusammen).
+    //
+    // Kein Eingriff bei:
+    //   - breiten Ausreissern (Lauf > despikeMaxRun: das ist ein anderes
+    //     Signal, kein Impuls),
+    //   - Plateaus (ein geclippter Verlauf hat *ausserhalb* des Laufs
+    //     dieselbe Amplitude; nur echte Spitzen ueber ihren Nachbarn werden
+    //     korrigiert),
+    //   - digitaler Stille (Median ~ 0),
+    //   - Signalen ohne Ausreisser (QAM256 hat Spitze/Median ~2.15, OFDM
+    //     3.33; QAM256 bleibt bei 3.0 unberuehrt),
+    //   - Spitzen, deren Umgebung auf dem Rauschboden liegt (Rausch-
+    //     ausreisser, siehe despikeFloorDb).
+    bool despike = true;             // Impuls-Begrenzer aktiv
+    std::size_t despikeWin = 4;      // halbe Fensterbreite des lokalen Medians
+    double despikeRatio = 3.0;       // Ausreisser-Schwelle gegen den Median
+    std::size_t despikeMaxRun = 8;   // max. Laenge eines Impulses in Samples
+    double despikeFloorDb = 6.0;     // Mindestabstand der Impulsumgebung ueber
+                                     // dem Rauschboden, damit ueberhaupt
+                                     // repariert wird (0 = Bedingung aus).
+                                     // Ohne diese Bedingung interpoliert der
+                                     // Begrenzer auch reine Rauschspitzen
+                                     // (0.2 % der Samples liegen ueber dem
+                                     // Dreifachen des lokalen Medians); das
+                                     // veraenderte die Statistik eines
+                                     // unberuehrten Ausschnitts und kippte
+                                     // gemessen einen Barker-7-Puls von
+                                     // BarkerCode auf BPSK.
+
     // ---- Nachbearbeitung der Pulsliste
     // Transiente Nebenemissionen: ein Frequenz-Einbruch (Phasen-
     // ruecklauf), eine Interferenz-Ausloeschung oder ein Kerbfilter
@@ -136,6 +183,46 @@ struct ClassifierConfig {
     double nestedSuppressDb = 2.0;   // Mindest-Pegelabstand zum starken Puls
     double nestedMaxLenFrac = 0.25;  // max. Laengenverhaeltnis schwach/stark
     double nestedOverlapFrac = 0.80; // min. Ueberdeckung des schwachen Pulses
+
+    // ---- Nachbearbeitung: zeitgleiche Doppeldetektionen (Zwillinge)
+    //
+    // Die Banddetektion ist ein Spektrum-Verfahren: sie kennt keine Zeit.
+    // Ein stark gestoerter Puls (Clipping, 2-Bit-Quantisierung, sehr kurze
+    // Impulsstoerungen, Intermodulation mit einem starken Nachbarton)
+    // erzeugt im Max-Hold-Spektrum mehrere Beulen mit tiefen Einbruechen
+    // dazwischen. Der Satelliten-Merge fasst sie nur zusammen, wenn die
+    // Luecke relativ zur Bandbreite klein ist; bei zwei schmalen, weit
+    // auseinanderliegenden Beulen bleibt die Trennung absichtlich erhalten
+    // (sonst waeren zwei dicht benachbarte CW-Toene nicht mehr trennbar).
+    // Ergebnis sind mehrere Pulse mit **identischer Zeitlage** und
+    // **ueberlappender Frequenzlage** - also zwei Ergebnisse fuer denselben
+    // (Zeit, Frequenz)-Bereich. Das ist physikalisch unmoeglich: zwei
+    // getrennte Emitter koennen denselben Zeit- und Frequenzbereich nicht
+    // belegen, sonst waeren sie im Spektrum nie als zwei Laeufe erschienen.
+    //
+    // Gemessen (Fuzz-Szenen stark gestoerter Pulse, 18 dB SNR): ein P1-Code
+    // mit Ton + Clipping + 2-Bit-Quantisierung + Impulsstoerern lieferte
+    // "Unknown conf=0.10 fc=0.7815" und "PCode conf=0.72 fc=0.7474" - der
+    // Klassifikator meldete also neben dem richtigen Puls noch ein
+    // Phantom mit einem Zehntel Konfidenz.
+    //
+    // Ein Puls gilt als Zwilling eines anderen, wenn
+    //   - seine Zeitlage zu mindestens twinOverlapFrac der kuerzeren Laenge
+    //     uebereinstimmt (beide beschreiben denselben Zeitausschnitt),
+    //   - seine Frequenzlage ihn zu mindestens twinBandOverlapFrac der
+    //     schmaleren Bandbreite ueberlappt (gemeinsamer Spektralbereich) und
+    //   - der Konfidenzabstand mindestens twinConfGap betraegt.
+    // Der Konfidenzabstand ist die tragende Bedingung: sie haelt echte
+    // zeitgleiche Emitter in getrennten Baendern (QPSK neben CW, Chirp neben
+    // CW) unangetastet, weil dort beide Ergebnisse hohe Konfidenz haben, und
+    // sie entfernt nur den eindeutig schwaecheren Zwilling (Splatter).
+    // Dokumentierte Grenze: zwei echte, zeitgleiche und frequenzgleiche
+    // Emitter mit sehr unterschiedlicher Konfidenz werden zu einem Puls
+    // zusammengefasst.
+    bool twinSuppress = true;        // Zwillinge entfernen
+    double twinOverlapFrac = 0.80;   // min. zeitliche Ueberdeckung
+    double twinBandOverlapFrac = 0.25;  // min. spektrale Ueberdeckung
+    double twinConfGap = 0.30;       // min. Konfidenzabstand zum besseren Puls
 
     // ---- Banddetektion
     std::size_t detectWin = 4096;   // Teilfensterlaenge der Detektions-FFTs

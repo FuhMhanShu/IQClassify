@@ -40,6 +40,64 @@ double medianOf(const std::vector<double>& v);
 // 2n auf Zweierpotenz gerundet (Pufferlaenge fuer zykische Korrelationen).
 std::size_t protoPad(std::size_t n);
 
+// Impuls-Begrenzer (Despiker) fuer Stoerimpulse auf einem Puls.
+//
+// Physik: ein Zuend-, ESD- oder Schaltimpuls ist ein bis wenige Samples
+// langer Ausreisser weit ueber dem lokalen Pegel. Er ist *nicht* bandbegrenzt
+// (er entsteht hinter dem Empfangsfilter bzw. im ADC) und verfaelscht damit
+// drei Dinge gleichzeitig: die Huellkurvenstatistik (CV/PAPR ->
+// OFDM-Fehlalarm), das Spektrum (Bandbreite, Bandaufteilung, SNR) und die
+// Momentanfrequenz (Phasenspruenge).
+//
+// Verfahren: Referenz ist der gleitende Median des Betrags ueber
+// 2*win+1 Samples. Ist ein Sample deutlich groesser als diese Referenz
+// (Faktor `ratio`) und bleibt der Ausreisser kurz (zusammenhaengender Lauf
+// hoechstens `maxRun` Samples), wird der Betrag auf den *lokalen Median*
+// gezogen (nicht nur auf die Schwelle - ein auf `ratio` mal Median
+// begrenzter Impuls waere selbst noch ein Ausreisser von 10 dB). Die *Phase
+// bleibt erhalten*, denn bei PSK/QAM traegt sie die Information und ein
+// Impuls ist ein additiver Stoerzeiger.
+//
+// Warum der Median und nicht der Nachbarwert: ein Impuls darf bis zu
+// `maxRun` Samples breit sein; der Median ueber ein Fenster von 9 Samples
+// bleibt davon unbeeinflusst. Warum `maxRun`: ein *breiter* Ausreisser ist
+// kein Impuls, sondern ein anderes Signal (z. B. ein staerkerer Puls im
+// selben Band) und wird nicht angetastet.
+//
+// QAM256 hat ein Verhaeltnis Spitze/Median von etwa 2.2 und bleibt bei
+// `ratio` >= 3 unberuehrt; ein OFDM-Puls (Rayleigh-Huellkurve) wird nur an
+// wenigen Ausreissern und dort nur leicht beschnitten. Digitale Stille
+// (Median ~ 0) wird uebersprungen.
+//
+// ---- Nur Pulse reparieren, nie Rauschen
+//
+// Ein Ausreisser-Kriterium relativ zum *lokalen* Median ist blind dafuer, ob
+// die Umgebung Signal oder Rauschen ist: in Rauschen ueberschreiten rund
+// 0.2 % der Samples das Dreifache des lokalen Medians (Rayleigh-Verteilung,
+// P(|n| > 3*med) = exp(-9 ln2) = 0.002). Solche Spitzen zu interpolieren ist
+// nicht nur nutzlos, es veraendert die Statistik eines ansonsten
+// unberuehrten Ausschnitts: gemessen kippte ein Barker-7-Puls (56 Samples,
+// 20 dB SNR) von "BarkerCode" (Konfidenz 0.79) auf "BPSK" (0.90), nachdem
+// der Begrenzer zwei *Rausch*spitzen im Segmentvorlauf interpoliert hatte.
+//
+// Deshalb die Bedingung "in Signal eingebettet": der groesste Nachbarwert
+// ausserhalb des Laufs (`nbMax`, Amplitude) muss um `floorDb` ueber dem
+// Amplituden-Rauschboden des Puffers liegen (floorAmp = sqrt(Rauschleistung
+// pro Sample), siehe PulseSegmenter::noiseFloor). Nur dann ist der Lauf ein
+// Stoerimpuls *auf* einem Puls. Ist floorAmp <= 0, entfaellt die Bedingung
+// (dann entscheidet allein das Spitzen-/Plateau-Kriterium).
+//
+// Dokumentierte Grenze: besteht der Puffer ausschliesslich aus Signal (kein
+// Stilleanteil), schaetzt noiseFloor den Boden aus dem Signal selbst; dann
+// liegt `nbMax` nicht mehr floorDb ueber dem Boden und die Impulsreparatur
+// unterbleibt. Fuer Aufnahmen mit Einschaltluecken - der Normalfall - ist
+// der Boden korrekt.
+//
+// Gibt die Anzahl der korrigierten Samples zurueck (0 = unveraendert).
+std::size_t despike(std::vector<cd>& y, std::size_t win, double ratio,
+                    std::size_t maxRun, double floorAmp = 0.0,
+                    double floorDb = 6.0);
+
 // Ergebnis einer robusten Geradenanpassung y = slope*x + intercept.
 struct RobustLine {
     double slope = 0.0;

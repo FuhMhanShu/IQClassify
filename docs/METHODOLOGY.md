@@ -34,6 +34,78 @@ Puls (z. B. Chirp mit Hub 0.40) in einem einzigen Kanal und wird nicht in
 Kanal-Fragmente zerlegt. Die öffentliche Schnittstelle
 (`Channelizer::channelize`) liefert die Kanal-Basisbänder direkt.
 
+## Empfaengerfunktion: Impuls-Begrenzer (vor Phase 0)
+
+Ein Zuend-, ESD- oder Schaltimpuls ist ein bis wenige Samples langer
+Ausreisser und **nicht bandbegrenzt**. Er verfaelscht gleichzeitig drei
+Dinge: die Huellkurvenstatistik (CV/PAPR, also die OFDM-Entscheidung), das
+Spektrum (Bandbreite, Bandaufteilung, SNR) und die Momentanfrequenz
+(Chirp-Entscheidung). Gemessen ohne Gegenmassnahme (9 Standardklassen,
+4 Impulse der Breite 4 mit dreifachem Effektivwert, 20 dB SNR): **1 von 18
+Faellen** wurde richtig klassifiziert (QPSK -> QAM256, Frank8 -> Chirp,
+FSK2 -> zwei Pulse).
+
+`detail::despike` laeuft deshalb **je Segment vor der Banddetektion** (also
+vor allem, was analytisch aus dem Zeitsignal folgt) und interpoliert I und Q
+linear zwischen den Nachbarn eines kurzen Laufs. Das ist die physikalisch
+richtige Rekonstruktion: das Nutzsignal ist bei sps >= 4 ueberabgetastet,
+ein Stoerimpuls von wenigen Samples liegt also innerhalb seiner Bandbreite,
+und ein Empfaenger-Blanker macht genau diese Interpolation. Sie erhaelt
+Betrag **und** Phase - ein blosses Herunterziehen des Betrags laesst die
+(vom Impuls bestimmte) Phase stehen und zerstoert bei PSK/QAM genau die
+Information (gemessen: Barker13 und Frank8 brachen damit zusammen).
+
+Ein Lauf wird nur korrigiert, wenn **alle** Bedingungen halten:
+
+| Bedingung | Zweck | Wert |
+|---|---|---|
+| `env[i] > despikeRatio * median(env)` | Ausreisser gegen den lokalen Median | 3.0 |
+| Lauf <= `despikeMaxRun` | breite Ausreisser sind ein *anderes Signal*, kein Impuls | 8 Samples |
+| `runMax > despikeRatio * nbMax` | Plateau-Abgrenzung: ein geclippter Verlauf hat **ausserhalb** des Laufs dieselbe Amplitude | - |
+| Schulter-Symmetrie | der Lauf steht *mitten* im Signal, nicht an einer Pulsflanke | 0.25 (-12 dB) |
+| Umgebung ueber dem Rauschboden | reine Rauschspitzen sind keine Impulse | +6 dB |
+
+Die **Schulter-Symmetrie** ist die nichttiviale Bedingung. Eine Pulsflanke
+sieht fuer das Median-Kriterium genauso aus wie ein Ausreisser (die
+Fensterhaelfte ausserhalb des Pulses zieht den Median nach unten), hat aber
+zwei voellig ungleiche Schultern: Signal davor, Rauschen danach. Ohne diese
+Bedingung wurde bei einem 280-Sample-Barker-7 die fallende Flanke als Impuls
+"repariert" (Interpolation vom letzten Puls- auf das erste Rauschsample) und
+der Code zerstoert: `BarkerCode` -> `BPSK`.
+
+Gemessen wird die Schulter als **Maximum ueber je `despikeWin` Samples** vor
+und hinter dem Lauf, nicht als einzelner Nachbarwert - ein einzelner
+Nachbar kann selbst Teil des Impulses oder ein Fading-Einbruch sein. Mit
+Einzelwert-Schultern und -6 dB brachen die Impulsstoerungen von 36/36 auf
+18/36 ein; mit Fenstermaximum und -12 dB bleiben sie vollstaendig erhalten,
+waehrend eine Pulsflanke (Schultern ~30 dB auseinander) unangetastet bleibt.
+
+Die **Rauschboden-Bedingung** verhindert, dass der Begrenzer Rauschen
+"repariert". In Rauschen ueberschreiten rund 0.2 % der Samples das Dreifache
+des lokalen Medians (Rayleigh: `P(|n| > 3*med) = exp(-9 ln2) = 0.002`). Das
+ist statistisch normal und darf nicht angetastet werden: gemessen kippte
+genau daran ein Barker-7-Puls (Konfidenz 0.79 -> 0.90, aber falsche Klasse),
+nachdem zwei *Rausch*spitzen im Segmentvorlauf interpoliert worden waren.
+Nur wenn die Umgebung des Laufs mindestens `despikeFloorDb` (6 dB) ueber dem
+Amplituden-Rauschboden des Puffers (`sqrt(noiseFloor)`) liegt, ist der Lauf
+ein Stoerimpuls **auf** einem Puls.
+
+Wirkung (9 Standardklassen, 2 Seeds, 20 dB, Ziel: genau ein Puls mit
+richtigem Label): 133/216 (62 %) ohne Begrenzer, **162/216 (75 %)** mit
+Begrenzer; die beiden Impulsarten gehen von 1/18 bzw. 5/18 auf **18/18**.
+Kosten: +6.6 % Laufzeit (gemessen, 522k Samples, 62 Pulse, threads=1:
+229.8 ms -> 244.9 ms), weil pro Segment ein gleitender Median ueber die
+Huellkurve laeuft.
+
+**Dokumentierte Grenzen**:
+- besteht der Puffer ausschliesslich aus Signal (kein Stilleanteil),
+  schaetzt `noiseFloor` den Boden aus dem Signal selbst; dann unterbleibt
+  die Impulsreparatur (kein Schaden, aber auch kein Nutzen),
+- ein Impuls direkt an der Pulsflanke (innerhalb `despikeWin` Samples) wird
+  bewusst nicht repariert, weil er von der Flanke nicht unterscheidbar ist,
+- ein *breiter* Stoerimpuls (> `despikeMaxRun`) bleibt stehen: er ist von
+  einem zweiten Emitter im selben Band nicht zu unterscheiden.
+
 ## Phase 0: Pulssegmentierung (Energie)
 
 - Blockenergie über 64-Sample-Fenster.
@@ -374,6 +446,41 @@ und liegt bei Einbrüchen bis zu mehrere hundert Samples neben der groben.
 Viertels eines anderen Pulses, zu mindestens 80 % in dessen Zeitfenster und
 nicht stärker als dieser sendet, wird als Nebenemission verworfen.
 
+### Zeitgleiche Doppeldetektionen (Zwillinge)
+
+Die Banddetektion ist ein Spektrum-Verfahren: sie kennt keine Zeit. Ein
+stark gestoerter Puls (Clipping, 2-Bit-Quantisierung, sehr kurze
+Impulsstoerungen, Intermodulation mit einem starken Nachbarton) hat im
+Max-Hold-Spektrum mehrere Beulen mit tiefen Einbruechen. Der
+Satelliten-Merge fasst sie nur zusammen, wenn die Luecke relativ zur
+Bandbreite klein ist; zwei schmale, weiter auseinanderliegende Beulen
+bleiben bewusst getrennt, damit zwei dicht benachbarte CW-Toene trennbar
+bleiben. Dann entstehen aus **einem** Puls mehrere Ergebnisse mit
+identischer Zeitlage und ueberlappender Frequenzlage.
+
+Zwei getrennte Emitter koennen denselben (Zeit, Frequenz)-Bereich nicht
+belegen - sie waeren im Spektrum nie als zwei getrennte Laeufe erschienen.
+Ein solches Paar beschreibt also denselben Emitter.
+`suppressCoTemporalTwins` entfernt den schwaecheren Partner, wenn
+
+1. sich die groben Zeitlagen zu mindestens `twinOverlapFrac` (80 %) der
+   kuerzeren Laenge ueberdecken,
+2. die gemeldeten Frequenzbaender (inkl. Masken-Waechter) sich zu mindestens
+   `twinBandOverlapFrac` (25 %) der schmaleren Bandbreite ueberdecken und
+3. der Konfidenzabstand mindestens `twinConfGap` (0.30) betraegt.
+
+Die **Konfidenzbedingung** ist die tragende: echte zeitgleiche Emitter in
+getrennten Baendern (QPSK neben CW, Chirp neben CW, QAM16 neben BPSK) haben
+beide hohe Konfidenz und bleiben erhalten, ebenso ein stark geclippter
+Traeger mit mehreren gleich starken Spektralprodukten. Nur der eindeutig
+schwaechere Zwilling faellt weg - gemessen z. B. `Unknown conf=0.10`
+neben `PCode conf=0.72` aus demselben P1-Puls (Fuzz-Szene der
+Qualitaetsmatrix, Familie 22).
+
+**Dokumentierte Grenze**: zwei echte, zeitgleiche und frequenzgleiche
+Emitter mit einem Konfidenzunterschied von mehr als 0.30 werden zu einem
+Puls zusammengefasst.
+
 ## Konfiguration
 
 Jeder genannte Wert steht in `ClassifierConfig` (include/Config.hpp) und
@@ -385,7 +492,7 @@ ist dort mit seiner Bedeutung kommentiert. Eine Änderung erfordert eine
 Die Hauptsuite prüft kuratierte Einzelfälle; die Qualitaetsmatrix
 (`tests/test_quality.cpp`, `iqclassify_quality`) prüft Szenariofamilien über
 Raster und Seeds und erzwingt Mindestquoten in der CI. Aktueller Stand:
-**20 Familien, 302 Fälle, 280 Treffer**. Die Familien und die Begründung
+**25 Familien, 814 Faelle, 758 Treffer**. Die Familien und die Begründung
 jeder Mindestquote stehen in
 [`TESTSZENARIEN.md`](TESTSZENARIEN.md).
 
@@ -543,3 +650,31 @@ identisch (Abschnitt 19). Messung: docs/PERFORMANCE.md (~2,5-3× bei 2M Samples)
   Tonscheiben zu breitbandigem Splatter (Grenze). Leise Pulsanteile unterhalb
   von ~8 dB ueber dem Rauschboden (z. B. der Anfang einer Rampe bei 20 dB
   SNR) liegen unter der Ein-Schwelle und werden nicht mitdetektiert.
+- Nichtlineare Stoerungen (Clipping, Kompression, grobe Quantisierung):
+  ein 6-dB-Crest-Clipping und 3-Bit-Quantisierung werden fuer alle Klassen
+  getragen. Harte Begrenzung (0 dB Crest) und AM/AM-Kompression stauchen die
+  aeusseren Konstellationspunkte zusammen - QAM64 ist dann von QAM256 nicht
+  mehr unterscheidbar (gemessen: QAM64 -> QAM256 bei Clip 0 dB und
+  Kompression drive 2). 2-Bit-Quantisierung liegt an der Grenze: die
+  Amplitudenstufen sind grob genug, dass einzelne Symbole wie Ausreisser
+  wirken; gemessen 15/18 statt 18/18.
+- Frequenzdrift (linearer Hub ueber den Puls): amplitudenbasierte Klassen
+  (QAM16, QAM256, OFDM, FSK2, CW) tragen einen Hub bis 0.004 (0.4 % der
+  Abtastrate, das sind bei einem 400-Symbol-Puls 12.8 Frequenzbins). Bei
+  BPSK/QPSK bricht die Phasenfaltung ein, weil ein linearer Frequenzhub ein
+  Phasen-Sweep ueber den Puls ist und die Stufe 2 keinen Traegerregler hat
+  (gemessen: `Unknown` schon bei Hub 0.0005). Der Puls bleibt dabei korrekt
+  lokalisiert und in der Bandbreite richtig; nur die Feinklasse faellt auf
+  "konstanter Modulus ohne Faltstruktur". Wer mit relevanter Doppler-Rate
+  arbeitet, muss die Drift vor der Klassifikation entzerren.
+- Ein stark gestoerter Puls kann im Max-Hold-Spektrum mehrere Beulen haben
+  (Intermodulation, Splatter). Solche Beulen werden zu einem Band
+  verschmolzen, wenn die Luecke relativ zur Bandbreite klein ist; bleiben
+  zwei Beulen mit **gleicher Zeitlage** uebrig, entfernt
+  `suppressCoTemporalTwins` die konfidenzschwaechere (Grenze dort).
+- Ein unmodulierter Ton innerhalb von ~0.05 der Pulsmitte ist kein
+  Nachbarkanal mehr, sondern In-Band-Interferenz; er zerstoert die
+  Konstellation und wird als eigener Emitter gemeldet (gemessen: QPSK wird
+  bei einem -6-dB-Ton 0.04 neben der Mitte zu QAM16/QAM256). Das ist
+  physikalisch richtig - ein Empfaenger kann zwei Signale im selben Band
+  nicht trennen.

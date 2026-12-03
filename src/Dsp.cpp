@@ -88,6 +88,148 @@ double medianOf(const std::vector<double>& v) {
 
 std::size_t protoPad(std::size_t n) { return pow2ceil(2 * n); }
 
+std::size_t despike(std::vector<cd>& y, std::size_t win, double ratio,
+                    std::size_t maxRun, double floorAmp, double floorDb) {
+    const std::size_t n = y.size();
+    if (n < 3 || !(ratio > 1.0)) return 0;
+    // Amplitudenschwelle fuer "in Signal eingebettet": der Nachbarwert
+    // ausserhalb des Laufs muss diesen Pegel ueberschreiten.
+    const double sigMinAmp =
+        floorAmp > 0.0
+            ? floorAmp * std::pow(10.0, (floorDb > 0.0 ? floorDb : 0.0) / 20.0)
+            : 0.0;
+    // Zulaessiges Verhaeltnis der beiden Schultern eines Impulses (-12 dB).
+    // Gemessen: bei -6 dB brachen die Impulsstoerungen von 36/36 auf 18/36
+    // ein (Impulse auf Fading-Einbruechen haben auf einer Seite wenig Pegel);
+    // bei -12 dB bleiben sie vollstaendig erhalten, waehrend eine Pulsflanke
+    // (Schultern ~30 dB auseinander) weiterhin unangetastet bleibt.
+    const double shoulderMin = 0.25;
+    if (win < 1) win = 1;
+    if (win > 8) win = 8;      // Fenster <= 17 Samples reicht fuer Stoerimpulse
+    if (maxRun < 1) maxRun = 1;
+    // 1) Betrag und gleitender Median des Betrags.
+    std::vector<double> env(n, 0.0);
+    double emax = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const double a = std::abs(y[i]);
+        env[i] = a;
+        if (a > emax) emax = a;
+    }
+    if (!(emax > 0.0) || !std::isfinite(emax)) return 0;
+    std::vector<double> med(n, 0.0);
+    std::vector<double> buf;
+    buf.reserve(2 * win + 1);
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::size_t a = i > win ? i - win : 0;
+        const std::size_t b = std::min(n, i + win + 1);
+        buf.assign(env.begin() + static_cast<std::ptrdiff_t>(a),
+                   env.begin() + static_cast<std::ptrdiff_t>(b));
+        med[i] = median(buf);
+    }
+    // 2) Kandidaten markieren (Ausreisser gegen den lokalen Median).
+    std::vector<char> flag(n, 0);
+    std::size_t cand = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        // Digitale Stille (Median exakt 0) ist kein Impuls, sondern ein
+        // Ausfall; den behandeln die Stufen davor/danach.
+        if (!(med[i] > 0.0)) continue;
+        if (env[i] > ratio * med[i]) {
+            flag[i] = 1;
+            ++cand;
+        }
+    }
+    if (cand == 0) return 0;
+    // 3) Laeufe auswerten: nur kurze Laeufe sind Impulse. Lange Laeufe
+    //    werden vollstaendig zurueckgenommen (breites Signal, kein Impuls).
+    std::size_t fixed = 0;
+    std::size_t i = 0;
+    while (i < n) {
+        if (!flag[i]) {
+            ++i;
+            continue;
+        }
+        std::size_t j = i;
+        while (j < n && flag[j]) ++j;
+        const std::size_t run = j - i;
+        // Plateau-Abgrenzung: Ein geclippter Signalverlauf (ADC-Saettigung)
+        // erzeugt ebenfalls Laeufe oberhalb von ratio*Median - aber die
+        // Nachbarn *ausserhalb* des Laufs liegen auf demselben hohen Niveau
+        // (die Huellkurve ist dort flach). Ein Impuls dagegen steht als
+        // einzelne Spitze ueber seinen Nachbarn. Nur Spitzen werden
+        // korrigiert; Plateaus bleiben unangetastet.
+        double runMax = 0.0;
+        for (std::size_t k = i; k < j; ++k) runMax = std::max(runMax, env[k]);
+        double nbMax = 0.0;
+        if (i > 0) nbMax = std::max(nbMax, env[i - 1]);
+        if (j < n) nbMax = std::max(nbMax, env[j]);
+        const bool spike = !(nbMax > 0.0) || runMax > ratio * nbMax;
+        // Symmetrie der Schultern: Ein Stoerimpuls steht *mitten* in einer
+        // Umgebung, seine beiden Schultern liegen daher auf demselben Niveau.
+        // Eine Pulsflanke sieht fuer das Median-Kriterium genauso aus wie ein
+        // Ausreisser gegen den lokalen Median (die Fensterhaelfte ausserhalb
+        // des Pulses zieht den Median nach unten), hat aber zwei voellig
+        // ungleiche Schultern: Signal davor, Rauschen danach. Daran scheiterte
+        // die erste Fassung: bei einem 280-Sample-Barker-7 wurde die fallende
+        // Flanke "repariert" (Interpolation vom letzten Puls- auf das erste
+        // Rauschsample) und der Code dadurch zerstoert (BarkerCode -> BPSK).
+        //
+        // Gemessen wird die Schulter als *Maximum* ueber je `win` Samples vor
+        // und hinter dem Lauf, nicht als einzelner Nachbarwert. Zwei Gruende:
+        //   - ein einzelner Nachbar kann selbst Teil des Impulses oder ein
+        //     Fading-Einbruch sein und wuerde echte Impulse ausschliessen
+        //     (gemessen mit Einzelwert-Schultern: Impulsstoerungen brachen von
+        //     36/36 auf 18/36 ein),
+        //   - fuer die Frage "beginnt/endet hier der Puls?" ist das
+        //     Fenstermaximum die richtige Statistik.
+        // Beide Schultern duerfen leise sein (Impuls im Zwischenraum, der
+        // sonst einen Phantompuls erzeugt) - sie muessen nur *gleich* leise
+        // sein, deshalb der Vergleich der beiden Maxima miteinander.
+        double beforeMax = 0.0;
+        double afterMax = 0.0;
+        const std::size_t lo = i > win ? i - win : 0;
+        for (std::size_t k = lo; k < i; ++k)
+            beforeMax = std::max(beforeMax, env[k]);
+        const std::size_t hi = std::min(n, j + win);
+        for (std::size_t k = j; k < hi; ++k)
+            afterMax = std::max(afterMax, env[k]);
+        const bool shouldersEven =
+            i == 0 || j >= n ||
+            std::min(beforeMax, afterMax) >=
+                shoulderMin * std::max(beforeMax, afterMax);
+        // Nur in Signal eingebettete Spitzen reparieren (siehe Dsp.hpp):
+        // eine Spitze, deren Umgebung auf dem Rauschboden liegt, ist ein
+        // Rauschausreisser und kein Stoerimpuls auf einem Puls.
+        const bool inSignal = sigMinAmp <= 0.0 || nbMax >= sigMinAmp;
+        if (run <= maxRun && spike && shouldersEven && inSignal) {
+            // Rekonstruktion: Das Signal ist ueberabgetastet (sps >= 4), ein
+            // Impuls von wenigen Samples liegt also *innerhalb* der
+            // Bandbreite des Nutzsignals. Die richtige Rekonstruktion ist
+            // daher die Interpolation zwischen dem letzten Sample vor und dem
+            // ersten nach dem Impuls (I/Q linear) - so machen es
+            // Empfaenger-Blanker. Sie erhaelt Betrag *und* Phase; ein blosses
+            // Herunterziehen des Betrags laesst die (vom Impuls bestimmte)
+            // Phase stehen und zerstoert bei PSK/QAM genau die Information.
+            // Am Pufferrand fehlt ein Nachbar; dort wird auf das
+            // Herunterziehen auf den lokalen Median zurueckgefallen.
+            const bool canInterp = i > 0 && j < n;
+            for (std::size_t k = i; k < j; ++k) {
+                const double a = env[k];
+                if (!(a > med[k])) continue;
+                if (canInterp) {
+                    const double t = static_cast<double>(k - (i - 1)) /
+                                     static_cast<double>(j - (i - 1));
+                    y[k] = y[i - 1] * (1.0 - t) + y[j] * t;
+                } else if (a > 0.0) {
+                    y[k] *= med[k] / a;
+                }
+                ++fixed;
+            }
+        }
+        i = j;
+    }
+    return fixed;
+}
+
 RobustLine robustLineFit(const double* x, const double* y, const double* w,
                          std::size_t n) {
     RobustLine r;
