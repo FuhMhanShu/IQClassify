@@ -115,8 +115,10 @@ reproduzierbar). Ziel = erzwungene Mindestquote.
 | 20 | `stoerung-klassen` | 324 | 95 % | 90 % | 10 Standardklassen x 9 Hardware-/Kanalstoerungen, SNR 20/15 dB |
 | 21 | `stoerung-codes` | 48 | 63 % | 55 % | Frank8/P1/Barker13 x 4 Stoerungen (Grenzfall, Codes sind splatterempfindlich) |
 | 22 | `stoerung-invarianten` | 24 | 100 % | 100 % | Fuzz: 3 Pulse x 2-4 Stoerungen, Invarianten + Determinismus + Pfadaequivalenz |
+| 23 | `empfaenger-korrektur` | 24 | 92 % | 90 % | Drift/IQ/Echo: Wirkung *und* Ruhe der Korrekturflags |
+| 24 | `burst-fusion` | 20 | 100 % | 90 % | Mehrpuls: Ausreisser ueberstimmen, Emitter trennen, Grenze |
 
-Summe: **814 Faelle**, **758 Treffer** (Ist-Stand), 25 Familien.
+Summe: **858 Faelle**, **807 Treffer** (Ist-Stand), 27 Familien.
 
 ### 1 `einzelpuls` - der Anker
 
@@ -491,6 +493,56 @@ Ist-Stand 100 %, Ziel 100 %. Diese Familie hat zwei echte Fehler gefunden:
 - **Sortiervertrag im Legacy-Pfad**: `classify()` mit `channelize=false`
   lieferte die Pulse in Andock-Reihenfolge statt sortiert. Behoben durch
   dieselbe `stable_sort` wie im kanalisierten Pfad.
+
+### 23 `empfaenger-korrektur` - Wirkung und Ruhe der Empfaengerstufen
+
+Ziel 90 %, Ist 91.7 % (22/24). 24 Faelle: 6 Klassen (BPSK, QPSK, QAM16, QAM64,
+QAM256, FSK2) x {Drift, IQ-Imbalance, Ruhe} plus 6 Echo-Faelle (P1/P2 x 3
+Seeds).
+
+Zwei Dinge werden **getrennt** geprueft, weil sie verschiedene Fehler waeren:
+
+* **Wirkung** - bei der jeweiligen Stoerung muss das richtige Label
+  herauskommen (Traegerdrift Hub 0.002, IQ-Imbalance 2 dB/20 Grad,
+  Echo -6 dB bei 20 Samples mit `echoEqualize = true`).
+* **Ruhe** - auf einem sauberen Puls darf *keine* Korrektur gesetzt sein und
+  `confidenceRaw` muss gleich `confidence` sein. Ein Flag, das "klebt", macht
+  die Angabe wertlos, und eine unnoetig angewandte Korrektur beschaedigt das
+  Signal.
+
+Die zwei Fehlschlaege sind bekannte, in
+[`MODULATIONEN.md`](MODULATIONEN.md) dokumentierte Grenzen:
+
+* `drift-QAM64` kippt unter Hub 0.002 auf QAM256 (der Autofokus wirkt auf
+  amplitudenmodulierte Signale nur teilweise).
+* `echo-P1-s3` liefert zwei Pulse (`Chirp/PCode`) - das Echo wird nicht in
+  jedem Seed korrigiert.
+
+Diese Familie hat einen echten Fehler gefunden: die Echo-Entzerrung griff ohne
+die beiden physikalischen Tore auch auf *sauberen* Signalen und beschaedigte
+sie (`barker-7` -> QPSK, `sps4-FSK2` -> QPSK, `barker-11` verlor die
+Code-Erkennung). Die Tore (`echoMaxRho`, `echoCoherenceGap`) sind in
+[`METHODOLOGY.md`](METHODOLOGY.md) hergeleitet.
+
+### 24 `burst-fusion` - Mehrpuls-Auswertung
+
+Ziel 90 %, Ist 100 % (20/20). 20 Faelle in vier Gruppen:
+
+| Gruppe | Faelle | Prueft |
+|---|---|---|
+| Ausreisser | 12 | 3 QAM-Ordnungen x 4 Stoerarten (Clip 0 dB, Kompression, Drift, 2-Bit): der gestoerte Puls wird von der Mehrheit ueberstimmt, das Fusionsergebnis ist die Gruppenklasse, und der widersprechende Puls ist `ambiguous` |
+| Einigkeit | 3 | QPSK/QAM16/QAM64-Burst: `burstConfidence` = 1.0, `burstModulation == modulation`, kein Puls `ambiguous` |
+| Trennung | 4 | zwei QPSK-Emitter in getrennten Baendern bleiben **zwei** Gruppen (die Fusion darf Frequenzdiversitaet nicht in falsche Einstimmigkeit umdeuten) |
+| Grenze | 1 | systematische Verwechslung: ein stark geclippter Chirp-Burst; geprueft wird, dass die Fusion nicht *schaedigt* (`burstConfidence >= confidence`) |
+
+Der Nutzen ist separat gemessen (215 Bursts aus 3 Pulsen, mittlerer Puls
+gestoert, 12 Klassen x 6 Stoerarten x 3 Seeds):
+
+| | Treffer |
+|---|---|
+| saubere Nachbarn (Einzelpuls) | 406/430 = 94.4 % |
+| gestoerter Puls (Einzelpuls) | 172/215 = 80.0 % |
+| Fusionsergebnis der Gruppe | 187/202 = 92.6 % |
 
 ## Merkmalsbezug der OFDM-Gruppe (Kern der Kurzpuls-Korrektur)
 

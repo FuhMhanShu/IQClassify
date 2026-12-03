@@ -195,7 +195,7 @@ und einem direkten Test des robusten Geradenfits. Szenario 26 prueft stark
 gestoerte Pulse der Standardklassen (Clipping, Kompression, Impulsstoerung,
 Nachbarton, IQ-Imbalance, 3-Bit-Quantisierung, Mehrweg, Frequenzdrift) in
 drei Stufen: exaktes Label, nur Strukturvertrag (dokumentierte Grenze) und
-zwei Emitter. Aktueller Stand: 398/398 Tests der Hauptsuite und 758/814
+zwei Emitter. Aktueller Stand: 408/408 Tests der Hauptsuite und 807/858
 Faelle der Qualitaetsmatrix bestanden (siehe TESTSZENARIEN.md).
 
 ## Grenzen unter starken Stoerungen
@@ -207,7 +207,7 @@ Gemessen mit den Generatoren aus `tests/SignalGenerator.hpp` (20 dB SNR,
 | Stoerung | Verhalten |
 |---|---|
 | Clipping 6 dB Crest | getragen von allen Klassen |
-| Clipping 0 dB Crest | QAM64 -> QAM256 (aeussere Ringe gekappt); alle anderen Klassen stabil |
+| Clipping 0 dB Crest | QAM64 -> QAM256 (aeussere Ringe gekappt); alle anderen Klassen stabil. Ein Begrenzungsmodell in der Ordnungsbestimmung wurde untersucht und verworfen (`qamClipModel = false`), weil es saubere Konstellationen mitverschob |
 | AM/AM-Kompression (drive 2) | QAM64 -> QAM256; alle anderen Klassen stabil |
 | Impulse (4 x +10 dB) | ohne Impuls-Begrenzer 1/18 richtig, mit Begrenzer 18/18 |
 | Ton 0.15 neben der Mitte | wird als **zweiter Emitter** gemeldet (richtig, kein Fehler) |
@@ -215,6 +215,6 @@ Gemessen mit den Generatoren aus `tests/SignalGenerator.hpp` (20 dB SNR,
 | IQ-Imbalance 2 dB / 20 Grad | BPSK/QPSK/QAM256/OFDM/CW/Barker stabil, QAM64 kippt |
 | 3-Bit-Quantisierung | alle Klassen stabil |
 | 2-Bit-Quantisierung | Grenzfall (15/18): die groben Stufen wirken wie Ausreisser |
-| Mehrweg (1 Symbol, -6 dB) | Chirp/P1 stabil, PSK/QAM kippen (ISI) |
-| Frequenzdrift 0.001..0.004 | QAM16/QAM256/OFDM/FSK2/CW/Chirp stabil; **BPSK/QPSK -> Unknown** (kein Traegerregler im Klassifikator) |
+| Mehrweg (1 Symbol, -6 dB) | Chirp/P1 stabil, PSK/QAM kippen (ISI). **Grenze**: ein Echo von genau einer Symbollaenge ist nicht nachweisbar (es liegt in der Autokorrelations-Hauptkeule, kein lokales Maximum). Die Echo-Entzerrung ist Opt-in (`echoEqualize = false`) und korrigiert nur laengere Echos auf Signalen mit niedriger Selbstaehnlichkeit |
+| Frequenzdrift 0.001..0.004 | **mit Traegerdrift-Autofokus**: BPSK/QPSK/QAM16/QAM256/OFDM/FSK2/Chirp stabil (Achse 32 -> 42 bzw. 24 -> 39 Treffer); QAM64 kippt unter Hub 0.004 weiter auf QAM256 (Autofokus wirkt auf amplitudenmodulierte Signale nur teilweise), CW kann nicht profitieren (Ton-Pfad kuerzt vor Stufe 2 ab) |
 | Radar-Codes unter Stoerung | Frank8/P1/Barker13 sind splatterempfindlich (Familie 21, Grenzfall) |

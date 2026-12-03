@@ -62,6 +62,21 @@
 //      zweiter Puls neben einem gestoerten Chirp verschwindet nicht, und der
 //      robuste Geradenfit (robustLineFit) selbst wird gegen Ausreisser,
 //      Zwei-Ton-Verlauf und Ausreisseranteile geprueft.
+//  26. Staerker gestoerte Pulse (Haertung): Begrenzer (despike) gegen
+//      Impulsstoerungen, Zwillinge (zeitgleiche Doppeldetektion), Clipping/
+//      Kompression/Quantisierung/IQ-Imbalance/Mehrweg/Traegerdrift.
+//  27. Empfaenger-Korrekturen und Entscheidungsmetriken:
+//      * correctionDrift / correctionEcho / correctionImageReject werden nur
+//        gesetzt, wenn die jeweilige Stufe das Signal tatsaechlich ersetzt
+//        hat (sauberer Puls: alle false);
+//      * confidenceRaw ist der Score vor den Korrekturen - bei sauberen
+//        Pulsgleich und bei korrigierten kleiner als confidence;
+//      * ambiguous trennt schwach belegte Entscheidungen (Unknown);
+//      * Burst-Fusion: Gruppierung nach Mittenfrequenz/Bandbreite,
+//        Stimmgewichtung, Ausreisser-Korrektur (ein gestoerter Puls in einer
+//        sonst sauberen Gruppe wird von der Mehrheit ueberstimmt und als
+//        ambiguous markiert), getrennte Emitter in getrennten Gruppen,
+//        Determinismus und Abschaltbarkeit (cfg.burstFuse).
 //
 // Ein Szenario besteht genau dann den Test, wenn die sortierte Labelmenge
 // der erkannten Pulse der erwarteten entspricht. Fuer
@@ -2806,6 +2821,369 @@ int main() {
                             "despike-barker7");
                 for (const auto& r : rOff) printPulse(r);
                 for (const auto& r : rOn) printPulse(r);
+            }
+        }
+    }
+    // 27. Empfaenger-Korrekturen, Entscheidungsmetriken und Burst-Fusion.
+    //
+    // Die Korrekturflags sind ein Vertrag: sie duerfen nur dann gesetzt sein,
+    // wenn die jeweilige Empfaengerstufe das Signal wirklich ersetzt hat. Ein
+    // Flag, das "klebt", macht die Angabe wertlos - und eine falsch gesetzte
+    // Korrektur beschaedigt den Puls (siehe estimateEcho: barker-7 fiel ohne
+    // die zwei Tore auf QPSK). Deshalb wird hier beides geprueft: dass die
+    // Flags bei einem sauberen Puls still bleiben und dass sie bei der
+    // jeweiligen Stoerung anspringen.
+    {
+        // (a) Sauberer Puls: keine Korrektur, Rohscore == Score, nicht
+        //     ambig (der Score liegt ueber ambiguousMinConf).
+        {
+            ++g_total;
+            std::mt19937 rng(900);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::genPsk(rng, 4, 400, 8), 0.10, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1;
+            if (ok) {
+                const auto& r = res[0];
+                ok = r.modulation == iqclassify::ModulationType::QPSK &&
+                     !r.correctionDrift && !r.correctionEcho &&
+                     !r.correctionImageReject && r.confidenceRaw == r.confidence &&
+                     !r.ambiguous;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s keine Korrektur, roh==score (%.2f)\n",
+                            "corr-sauber", res[0].confidence);
+            } else {
+                std::printf("[FAIL] %-24s Korrekturflags/Rohscore falsch\n",
+                            "corr-sauber");
+                for (const auto& r : res) printPulse(r);
+            }
+        }
+        // (b) Traegerdrift: der Autofokus traegt die Entscheidung -> Flag
+        //     gesetzt und der Rohscore liegt darunter (das unkorrigierte
+        //     Signal war nicht klassifizierbar).
+        {
+            ++g_total;
+            std::mt19937 rng(901);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::applyFreqDrift(iqtest::genPsk(rng, 4, 400, 8),
+                                           0.004),
+                    0.10, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1;
+            if (ok) {
+                const auto& r = res[0];
+                ok = r.modulation == iqclassify::ModulationType::QPSK &&
+                     r.correctionDrift && r.confidenceRaw < r.confidence;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s Drift-Korrektur, roh=%.2f -> %.2f\n",
+                            "corr-drift", res[0].confidenceRaw,
+                            res[0].confidence);
+            } else {
+                std::printf("[FAIL] %-24s Drift-Korrektur fehlt\n", "corr-drift");
+                for (const auto& r : res) printPulse(r);
+            }
+        }
+        // (c) Mehrweg: Echo ausserhalb der Kohaerenzlaenge (20 Samples = 2.5
+        //     Symbole, damit der Peak nicht im Pulsform-Bereich liegt) auf
+        //     einem P1-Code, der von Haus aus eine niedrige eigene
+        //     Autokorrelation hat -> Echo-Flag.
+        //
+        //     Die Echo-Entzerrung ist standardmaessig AUS (Opt-in): sie kostet
+        //     gemessen 27 % Laufzeit und aendert auf der Qualitaetsmatrix
+        //     keinen einzigen Fall (siehe docs/METHODOLOGY.md,
+        //     "Mehrweg-Entzerrung"). Hier wird sie deshalb explizit
+        //     eingeschaltet - der Test dokumentiert, dass die Stufe
+        //     funktioniert und ihr Flag korrekt setzt, wenn man sie nutzt.
+        {
+            ++g_total;
+            std::mt19937 rng(902);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::addMultipath(iqtest::genPcode(rng, 1, 8, 8), 20,
+                                         -6.0),
+                    0.10, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            cfg.echoEqualize = true;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1;
+            if (ok) {
+                const auto& r = res[0];
+                ok = r.modulation == iqclassify::ModulationType::PCode &&
+                     r.correctionEcho;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s Echo-Korrektur (%s)\n", "corr-echo",
+                            iqclassify::toString(res[0].modulation));
+            } else {
+                std::printf("[FAIL] %-24s Echo-Korrektur fehlt\n", "corr-echo");
+                for (const auto& r : res) printPulse(r);
+            }
+        }
+        // (d) IQ-Imbalance auf QAM16: die blinde Bildkorrektur in der
+        //     Ordnungsbestimmung greift -> Flag gesetzt.
+        {
+            ++g_total;
+            std::mt19937 rng(903);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::applyIqImbalance(iqtest::genQam(rng, 16, 400, 8),
+                                             2.0, 0.349),
+                    0.10, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1;
+            if (ok) {
+                const auto& r = res[0];
+                ok = r.modulation == iqclassify::ModulationType::QAM16 &&
+                     r.correctionImageReject;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s Bildkorrektur (%s)\n", "corr-iq",
+                            iqclassify::toString(res[0].modulation));
+            } else {
+                std::printf("[FAIL] %-24s Bildkorrektur fehlt\n", "corr-iq");
+                for (const auto& r : res) printPulse(r);
+            }
+        }
+        // (e) Schwach belegte Entscheidung: bei 0 dB SNR und nur 2 Bit
+        //     Quantisierung ist die Konstellation nicht mehr aufloesbar, das
+        //     Ergebnis faellt in Unknown mit Score 0.10. Genau dieser Fall
+        //     muss als ambiguous markiert sein - die Marke ist die einzige
+        //     Warnung, die ein Nutzer bekommt, wenn keine Klasse belegt ist.
+        {
+            ++g_total;
+            std::mt19937 rng(904);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::quantizePulse(iqtest::genQam(rng, 64, 400, 8), 2),
+                    0.10, 0.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1;
+            if (ok) {
+                const auto& r = res[0];
+                ok = r.confidence < static_cast<float>(cfg.ambiguousMinConf) &&
+                     r.ambiguous;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s schwach belegt (score=%.2f) -> ambig\n",
+                            "ambig-schwach", res[0].confidence);
+            } else {
+                std::printf("[FAIL] %-24s Ambiguitaet nicht markiert\n",
+                            "ambig-schwach");
+                for (const auto& r : res) printPulse(r);
+            }
+        }
+        // (f) Ein einzelner Puls ist seine eigene Gruppe: burstCount == 1 und
+        //     das Fusionsergebnis ist die eigene Entscheidung. Damit ist die
+        //     Semantik fuer den Einzelpuls definiert (kein Sonderfall fuer
+        //     den Nutzer).
+        {
+            ++g_total;
+            std::mt19937 rng(905);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::genPsk(rng, 4, 300, 8), 0.10, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1;
+            if (ok) {
+                const auto& r = res[0];
+                ok = r.burstCount == 1 && r.burstIndex == 0 &&
+                     r.burstModulation == r.modulation &&
+                     r.burstConfidence > 0.99f;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s Einzelpuls = eigene Gruppe\n",
+                            "burst-einzel");
+            } else {
+                std::printf("[FAIL] %-24s Einzelpuls-Gruppierung falsch\n",
+                            "burst-einzel");
+                for (const auto& r : res) printPulse(r);
+            }
+        }
+        // (g) Drei gleichartige Pulse: eine Gruppe, alle Stimmen einig,
+        //     Fusionskonfidenz 1.0.
+        {
+            ++g_total;
+            std::mt19937 rng(906);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::genQam(rng, 64, 300, 8), 0.10, 20.0);
+            rec.silence(2000);
+            rec.add(iqtest::genQam(rng, 64, 300, 8), 0.10, 20.0);
+            rec.silence(2000);
+            rec.add(iqtest::genQam(rng, 64, 300, 8), 0.10, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 3;
+            if (ok) {
+                for (const auto& r : res)
+                    ok = ok && r.burstCount == 3 && r.burstIndex == 0 &&
+                         r.burstModulation == iqclassify::ModulationType::QAM64 &&
+                         r.burstConfidence > 0.99f && !r.ambiguous;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s eine Gruppe, einstimmig, bcf=%.2f\n",
+                            "burst-einig", res[0].burstConfidence);
+            } else {
+                std::printf("[FAIL] %-24s Gruppierung/Stimmen falsch\n",
+                            "burst-einig");
+                for (const auto& r : res) printPulse(r);
+            }
+        }
+        // (h) Ausreisser-Korrektur (der eigentliche Zweck): drei QAM64-Pulse,
+        //     der mittlere auf 0 dB begrenzt. Er allein wird als QAM256
+        //     entschieden, die Gruppe fusioniert aber auf QAM64 - und genau
+        //     dieser Puls muss danach als ambiguous markiert sein, weil die
+        //     unabhaengigen Beobachtungen der Gruppe seine Entscheidung nicht
+        //     stuetzen.
+        {
+            ++g_total;
+            std::mt19937 rng(907);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::genQam(rng, 64, 300, 8), 0.10, 20.0);
+            rec.silence(2000);
+            rec.add(iqtest::clipPulse(iqtest::genQam(rng, 64, 300, 8), 1.0),
+                    0.10, 20.0);
+            rec.silence(2000);
+            rec.add(iqtest::genQam(rng, 64, 300, 8), 0.10, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 3;
+            if (ok) {
+                ok = res[1].modulation == iqclassify::ModulationType::QAM256 &&
+                     res[1].ambiguous &&
+                     res[1].burstModulation == iqclassify::ModulationType::QAM64 &&
+                     res[1].burstCount == 3 && res[0].burstIndex == res[1].burstIndex &&
+                     res[1].burstIndex == res[2].burstIndex;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s Ausreisser %s -> Fusion %s (ambig)\n",
+                            "burst-ausreisser",
+                            iqclassify::toString(res[1].modulation),
+                            iqclassify::toString(res[1].burstModulation));
+            } else {
+                std::printf("[FAIL] %-24s Ausreisser nicht ueberstimmt\n",
+                            "burst-ausreisser");
+                for (const auto& r : res) printPulse(r);
+            }
+        }
+        // (i) Zwei Emitter in getrennten Baendern duerfen NICHT zu einer
+        //     Gruppe verschmelzen - sonst wuerde die Fusion eine
+        //     Frequenzdiversitaet in eine (falsche) Einstimmigkeit
+        //     umdeuten.
+        {
+            ++g_total;
+            std::mt19937 rng(908);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::genPsk(rng, 4, 300, 8), -0.10, 20.0);
+            rec.silence(2000);
+            rec.add(iqtest::genPsk(rng, 4, 300, 8), 0.20, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 2;
+            if (ok)
+                ok = res[0].burstCount == 1 && res[1].burstCount == 1 &&
+                     res[0].burstIndex != res[1].burstIndex;
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s zwei Emitter, zwei Gruppen\n",
+                            "burst-getrennt");
+            } else {
+                std::printf("[FAIL] %-24s Emitter zusammengelegt\n",
+                            "burst-getrennt");
+                for (const auto& r : res) printPulse(r);
+            }
+        }
+        // (j) Abschaltbarkeit und Determinismus: mit cfg.burstFuse=false
+        //     bleiben die Gruppenfelder auf ihrem Startwert, und zwei
+        //     Durchlaeufe liefern bitgleiche Ergebnisse (keine Streuung
+        //     durch die Threadanzahl).
+        {
+            ++g_total;
+            std::mt19937 rng(909);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::genQam(rng, 16, 300, 8), 0.10, 20.0);
+            rec.silence(2000);
+            rec.add(iqtest::genQam(rng, 16, 300, 8), 0.10, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig off;
+            off.burstFuse = false;
+            iqclassify::ClassifierConfig on;
+            iqclassify::ModulationClassifier clfOff(off);
+            iqclassify::ModulationClassifier clfOn(on);
+            const auto rOff =
+                clfOff.classify(rec.buffer().data(), rec.buffer().size());
+            const auto a =
+                clfOn.classify(rec.buffer().data(), rec.buffer().size());
+            const auto b =
+                clfOn.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = rOff.size() == 2 && a.size() == 2 && b.size() == 2;
+            if (ok) {
+                ok = rOff[0].burstModulation ==
+                         iqclassify::ModulationType::Unknown &&
+                     rOff[1].burstConfidence == 0.0f;
+                for (std::size_t i = 0; ok && i < 2; ++i) {
+                    ok = a[i].modulation == b[i].modulation &&
+                         a[i].confidence == b[i].confidence &&
+                         a[i].burstModulation == b[i].burstModulation &&
+                         a[i].burstConfidence == b[i].burstConfidence &&
+                         a[i].ambiguous == b[i].ambiguous;
+                }
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s abschaltbar + deterministisch\n",
+                            "burst-schalter");
+            } else {
+                std::printf("[FAIL] %-24s Schalter/Determinismus verletzt\n",
+                            "burst-schalter");
+                for (const auto& r : rOff) printPulse(r);
             }
         }
     }
