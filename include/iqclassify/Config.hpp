@@ -146,6 +146,167 @@ struct ClassifierConfig {
                                      // gemessen einen Barker-7-Puls von
                                      // BarkerCode auf BPSK.
 
+    // ---- Zyklostationaere Evidenz (BPSK/QPSK)
+    // Q_2 = |sum s^2| / sum |s|^2 auf den traegerbefreiten Symbolen, maximiert
+    // ueber den Traeger (detail::cyclicCoherence). Physikalisch die
+    // Konstellationssymmetrie: 1 fuer BPSK/CW, ~0 fuer QPSK und QAM >= 16.
+    // Gemessen bei 20 dB: BPSK 0.95, QPSK 0.12, QAM16 0.15, QAM64 0.16,
+    // CW 0.99. Wirkt als *zusaetzliche* Evidenz neben der Phasenfaltung.
+    double tCyc2 = 0.55;      // ab hier BPSK-Evidenz
+    double tCyc2Low = 0.35;   // darunter QPSK-Evidenz (bei passendem k42)
+    double tCyc4 = 0.50;      // ab hier 4-Phasen-Evidenz (QPSK 0.63,
+                              // QAM64 0.29, BPSK 0.97)
+    double tCycK42Min = 1.2;  // BPSK-Gate: konstante Huellkurve genuegt;
+                              // schliesst CW (k42 ~ 1) aus
+
+    // ---- Mehrweg (Echo): Erkennung und Entzerrung
+    // Ausfuehrliche Begruendung an estimateEcho/equalizeEcho in
+    // src/Classifier.cpp. Kurz: ein zweiter Pfad (Bodenreflexion, Gebaeude)
+    // erzeugt y = x + c*x(t-d). Die Autokorrelation des komplexen Signals
+    // zeigt den Peak bei d; die Entzerrung ist die geometrische Reihe
+    // 1/(1+c*z^-d) als nicht iterative FIR (deterministisch, testbar).
+    bool echoEqualize = false;       // Echo-Entzerrung als Rueckfall (Opt-in)
+    long echoMaxDelay = 64;          // max. gesuchte Verzoegerung (Samples)
+    long echoMinDelay = 3;           // absolute Untergrenze (Samples)
+    double echoMinRho = 0.30;        // Mindest-Autokorrelation fuer "Echo"
+    int echoTaps = 6;                // Glieder der Inversen (|c|=0.5: Rest < 2 %)
+
+    // Zwei *physikalisch hergeleitete* Tore, die verhindern, dass die
+    // Selbstaehnlichkeit der Modulation fuer ein Echo gehalten wird. Ohne
+    // sie erkannte der Schaetzer auf sauberen Signalen ein "Echo" und die
+    // Entzerrung beschaedigte sie (gemessen: barker-7 -> QPSK, sps4-FSK2 ->
+    // QPSK, barker-11 -> Barker-Code-Suche scheitert).
+    //
+    // (a) echoMaxRho - obere Schranke aus der Zwei-Pfad-Algebra.
+    //     Fuer y[n] = x[n] + c*x[n-d] mit mittlerer Leistung s^2 und
+    //     unkorreliertem x gilt
+    //         r_y(d) = c*s^2        und      E|y|^2 = s^2*(1+|c|^2),
+    //     also normiert
+    //         |rho| = |c| / (1+|c|^2) <= 0.5      (Maximum bei |c| = 1).
+    //     Ein Peak *oberhalb* von 0.5 kann daher kein Echo mit |c| <= 1
+    //     sein - er stammt zwangslaeufig aus der Selbstaehnlichkeit des
+    //     Signals (wiederholter Code, periodische Modulation). Genau das war
+    //     der Fall barker-7: 5 Perioden eines 7-Chip-Codes bei 8 Samples/Chip
+    //     ergeben einen Peak bei k = 56 mit |rho| = 0.766 - ein Wert, den ein
+    //     Zwei-Pfad-Kanal physikalisch nicht erzeugen kann.
+    //     Der Zuschlag auf 0.52 ist die Stichprobenstreuung des Schaetzers.
+    double echoMaxRho = 0.52;
+    //
+    // (b) echoCoherenceGap - untere Schranke aus der Fourier-Dualitaet.
+    //     Belegt ein Signal die Bandbreite B (fraktional), so hat seine
+    //     Autokorrelation ihr erstes Minimum bei k = 1/B (Rechteck-PSD:
+    //     sin(pi*B*k)/(pi*B*k)). Fuer k < 1/B ist der Verlauf allein durch
+    //     die Pulsform bestimmt und traegt keine Kanalinformation. Der
+    //     Schaetzer sucht deshalb erst ab d >= echoCoherenceGap / B. Bei den
+    //     RRC-Pulsen der Suite (sps 8, alpha 0.25 -> B = 1.25/8 = 0.156) ist
+    //     das d >= 7 Samples; ein 3-Sample-Peak (barker-11, sps4-FSK2) wird
+    //     damit korrekt als Pulsform verworfen, ein echtes Echo bei d = 8
+    //     (eine Symbollaenge) bleibt im Suchbereich.
+    double echoCoherenceGap = 1.0;
+    // Anzahl der Kandidaten-Verzoegerungen, die die Modellwahl durchprobiert.
+    // Mehr Kandidaten kosten je eine Merkmalsextraktion plus Stufe 2; drei
+    // decken die Faelle ab, in denen zwei Nebenpeaks (Code-Periode und
+    // Nachbarpeak) den echten Echo-Peak in der Rangfolge ueberholen.
+    int echoCandidates = 3;
+
+    // ---- Burst-Fusion (Mehrpuls-Auswertung, siehe PulseResult::burstIndex)
+    //
+    // Pulse desselben Senders werden gruppiert (gleiche Mittenfrequenz,
+    // gleiche Bandbreite) und ihre Einzelentscheidungen score-gewichtet
+    // fusioniert. Nutzen gemessen: bei *rauschgetriebenen* Fehlern steigt die
+    // Trefferquote eines Bursts mit der Pulszahl; gegen *systematische*
+    // Verwechslungen (Chirp/Frank, BPSK/Barker) hilft sie nicht - dort irren
+    // alle Pulse gleich. Die Fusion ist deshalb eine Zusatzinformation, kein
+    // Ersatz fuer die Einzelentscheidung.
+    bool burstFuse = true;        // Fusion berechnen
+    double burstFreqTol = 0.01;   // max. Abstand der Mittenfrequenzen
+                                  // (fraktional). Messwert der Lokalisierung:
+                                  // Median 0.0013, p90 0.0038 - 0.01 ist gut
+                                  // das 2.5-fache des p90
+    double burstBwTol = 0.25;     // max. relative Bandbreitenabweichung
+
+    // ---- Entscheidungsscore: Unsicherheitsmarke
+    //
+    // Der Score der Stufe 2 ist ordinal (siehe PulseResult::confidence) und
+    // je Klasse unterschiedlich steil. Diese Schwelle setzt die Marke
+    // PulseResult::ambiguous fuer "die Entscheidung ist schwach belegt".
+    // Die Zuordnung Score -> Trefferquote wird in docs/METHODOLOGY.md
+    // (Abschnitt "Entscheidungsscore") gemessen dokumentiert; die Marke ist
+    // bewusst konservativ gesetzt (lieber ein Fall zu viel markiert als eine
+    // falsche Entscheidung unmarkiert). Zusaetzlich wird `ambiguous` bei
+    // jeder angewandten Empfaenger-Korrektur gesetzt (Drift/Echo/
+    // Bildkorrektur), weil dort die Evidenz nicht direkt gemessen wurde.
+    double ambiguousMinConf = 0.40;
+
+    // ---- QAM-Ordnungsbestimmung: Bildkorrektur und Begrenzungsmodell
+    // (ausfuehrliche Begruendung an qamOrder in src/Classifier.cpp)
+    bool qamImageReject = true;      // IQ-Spiegelbild vor der Ordnungsschaetzung
+                                     // entfernen (widely-lineare Dekorrelation)
+    double qamImageMinAlpha = 0.12;  // Mindest-Bildkoeffizient fuer die
+                                     // Korrektur (bei 400 Symbolen streut der
+                                     // Stichprobenwert um ~0.05)
+    bool qamClipModel = false;       // ideale Konstellation auf den
+                                     // gemessenen Begrenzungsradius kappen
+    double qamClipPercentileScale = 1.15;  // Zuschlag auf das 95-%-Perzentil:
+                                     // so liegt der Radius bei unbegrenzten
+                                     // Signalen ueber dem idealen Spitzenwert
+                                     // und das Modell ist wirkungslos
+
+    // ---- Empfaengerfunktion: Traegerdrift-Entzerrung
+    //
+    // Ein Oszillator, der waehrend des Pulses einschwingt, ein
+    // Frequenzsynthese-Sprung oder die Doppler-Rate eines bewegten Ziels
+    // erzeugen eine *lineare Frequenzrampe* ueber den Puls. Fuer die
+    // Klassifikation ist sie verheerend, obwohl ihr Hub winzig ist: bei
+    // BPSK/QPSK ist der Empfaenger auf einen konstanten Traeger kalibriert,
+    // die Phasenfaltung (f2/f4) bricht ein, und der Puls faellt auf
+    // "konstanter Modulus ohne Faltstruktur" (Unknown). Gemessen (9
+    // Standardklassen, 20 dB, 4 Seeds): mit Hub 0.001 sinkt die Trefferquote
+    // von 96 % auf 67 %, mit Hub 0.004 auf 50 % - BPSK/QPSK/QAM64/CW gehen
+    // dabei vollstaendig verloren (0/4).
+    //
+    // == Physikalische Abgrenzung zum Chirp ==
+    // Die Rampe wird nur entfernt, wenn ihr Hub klein gegen die *belegte
+    // Bandbreite* ist (`driftMaxBwFrac`): was weniger als die Haelfte der
+    // Bandbreite durchlaeuft, ist eine driftende Traegerfrequenz, kein
+    // Sweep-Signal. Ein echter Chirp (Hub ~ Bandbreite) und ein
+    // Frank-/P-Code (Treppe, Hub ~ Bandbreite) bleiben unangetastet - sonst
+    // wuerde die Entzerrung genau die Information loeschen, die die
+    // Chirp- und Code-Erkennung braucht.
+    //
+    // Dokumentierte Grenze: ein *schmalbandiger* Traeger (CW, bw ~ 0.003)
+    // mit Drift hat einen Hub in der Groessenordnung seiner eigenen
+    // Bandbreite; er wird deshalb nicht entzerrt und als Chirp (kleiner Hub)
+    // gemeldet. Das ist physikalisch vertretbar - ein frequenzmodulierter
+    // Traeger ist ein Chirp mit kleinem Hub.
+    // Der Suchlauf (detail::autofocusChirpRate) maximiert die zyklische
+    // Kohaerenz |sum y^m|/sum|y|^m ueber die Chirprate. Das ist ein
+    // kohaerentes Verfahren ueber den ganzen Puls und deshalb rund 100-mal
+    // genauer als ein Kleinste-Quadrate-Fit an die Momentanfrequenz
+    // (dessen Rauschgrenze bei 3700 Samples und 20 dB bei etwa 5e-7
+    // cycles/sample^2 liegt - ein Fehler dieser Groesse erzeugt bereits
+    // pi*df*n^2 = 21 rad Restphase und zerstoert einen sauberen Puls).
+    //
+    // Gemessen (12 Klassen, 4 Seeds, 20 dB): mit Hub 0.001 steigt die
+    // Trefferquote durch den Autofokus von 31/48 auf 46/48, mit Hub 0.004
+    // von 26/48 auf 46/48 (sauber: 45/48).
+    //
+    // == Laufzeit ==
+    // Der Suchlauf laeuft nur als *Rueckfall*: wenn das Ergebnis Unknown ist
+    // oder die Konfidenz unter autofocusMinConf liegt. Im Normalfall kostet
+    // er nichts; ein beduerftiger Puls zahlt ~40 Auswertungen auf einem auf
+    // 512 Punkte dezimierten Signal (keine Transzendenten im inneren Kreis).
+    bool driftEqualize = true;        // Traegerdrift entfernen
+    double driftMinSweep = 0.0002;    // kleinster entzerrter Hub (cycles/sample)
+    double driftMaxBwFrac = 0.5;      // max. Hub als Anteil der Bandbreite
+    double driftMaxSweep = 0.008;     // max. Suchhub (cycles/sample); groesser
+                                      // ist kein Traegerdrift mehr, sondern
+                                      // ein Sweep-Signal
+    double autofocusMinConf = 0.45;   // Rueckfall unterhalb dieser Konfidenz
+    double autofocusGain = 0.02;      // Mindestzuwachs der Kohaerenz, damit
+                                      // entzerrt wird (verhindert Eingriffe
+                                      // auf einem Plateau)
+
     // ---- Nachbearbeitung der Pulsliste
     // Transiente Nebenemissionen: ein Frequenz-Einbruch (Phasen-
     // ruecklauf), eine Interferenz-Ausloeschung oder ein Kerbfilter

@@ -221,6 +221,7 @@ Features extractFeatures(const std::vector<std::complex<double>>& y,
         f.chirpSweep = std::abs(slope) * static_cast<double>(iHi - iLo) /
                        (bw > 1e-9 ? bw : 1e-9);
         f.chirpSweepAbs = std::abs(slope) * static_cast<double>(iHi - iLo);
+        f.chirpSlope = slope;
         // Gefalteter Chirp (V-Form): Extremlage von f_inst suchen, beide
         // Haelften getrennt linear fitten. Nur gesetzt, wenn beide Haelften
         // hochkorreliert sind und gegenlaeufige Steigungen haben.

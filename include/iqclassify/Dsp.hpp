@@ -98,6 +98,57 @@ std::size_t despike(std::vector<cd>& y, std::size_t win, double ratio,
                     std::size_t maxRun, double floorAmp = 0.0,
                     double floorDb = 6.0);
 
+// ---- Zyklische Kohaerenz (zyklostationaeres Merkmal zweiter/ vierter
+// Ordnung)
+//
+// Fuer ein Signal y[n] ist
+//     Q_m = |sum_n y[n]^m| / sum_n |y[n]|^m     (0 <= Q_m <= 1)
+// der Betrag des zyklischen Moments der Ordnung m, normiert auf das
+// m-te absolute Moment. Physikalisch ist das die Amplitude der Spektrallinie
+// bei der zyklischen Frequenz alpha = 0 des m-ten Potenzsignals; nach
+// Entfernung von Traeger und Chirprate entspricht sie der
+// Phasensymmetrie der Konstellation:
+//
+//   - BPSK: Symbole sind reell -> y^2 ist konstant positiv -> Q_2 ~ 1
+//   - QPSK: Symbole auf 4 Phasen -> y^2 hat 2 gleichphasige Lagen
+//     (0 und pi), deren Summe sich aufhebt -> Q_2 ~ 0, Q_4 ~ 1
+//   - QAM >= 16: amplitudenmoduliert, Q_2 ~ 0, Q_4 klein
+//   - CW: exakt konstante Phase -> Q_m ~ 1 (fuer jedes m)
+//
+// Der grosse Vorteil gegenueber Phasenfaltung auf den Symbolen: die Statistik
+// braucht *keine* Symboltakt-Schaetzung und ist invariant gegen eine
+// globale Phasendrehung (|sum y^m| bleibt unter y -> y*e^{j*phi} gleich),
+// gegen Amplitudenskalierung (Zaehler und Nenner skalieren gleich) und
+// gegen die Lage im Band. Sie ist damit der robusteste BPSK/QPSK- und
+// CW-Unterscheider und zugleich das Guetemass fuer den Autofokus.
+//
+// stride > 1 wertet nur jedes stride-te Sample aus (Autofokus-Performance);
+// fuer die Entscheidung selbst wird stride = 1 verwendet.
+double cyclicCoherence(const std::vector<cd>& y, int m, std::size_t stride);
+
+// ---- Autofokus auf die Chirprate (Traegerdrift-Entzerrung)
+//
+// Sucht die Chirprate `a` (Einheit cycles/sample^2, Phase = -pi*a*t^2), die
+// die zyklische Kohaerenz maximiert. Verfahren: grobes Raster der Breite
+// 1/n^2 (dann ist der Phasenschritt des Dechirp-Faktors unter pi, also
+// eindeutig), danach Halbierung mit Nachbarschaftsvergleich.
+//
+// Warum ueberhaupt ein kohaerenter Suchlauf: die Steigung aus einem
+// Kleinste-Quadrate-Fit an die Momentanfrequenz hat eine Rauschgrenze von
+// etwa 5e-7 cycles/sample^2 (gemessen bei 3700 Samples, 20 dB). Ein Fehler
+// df in der Rate erzeugt aber eine Restphase von pi*df*n^2 - bei n = 3700
+// sind das schon bei df = 5e-7 rund 21 rad. Der Kleinste-Quadrate-Schaetzer
+// ist damit *strukturell* zu ungenau: er zerstoert saubere Pulse, wenn man
+// ihn anwendet. Die kohaerente Suche erreicht df ~ 5e-9 (Faktor 100) und
+// kostet nur wenige Auswertungen auf einem dezimierten Signal.
+//
+// a0 ist der Startpunkt (z. B. der Kleinste-Quadrate-Schaetzer), `range` die
+// halbe Suchbreite. Rueckgabe: beste Chirprate; *bestQ erhaelt die dort
+// erreichte Kohaerenz (0, wenn keine gefunden wurde), *evals die Anzahl der
+// Auswertungen (fuer die Laufzeitdokumentation).
+double autofocusChirpRate(const std::vector<cd>& y, double a0, double range,
+                          double* bestQ = nullptr, int* evals = nullptr);
+
 // Ergebnis einer robusten Geradenanpassung y = slope*x + intercept.
 struct RobustLine {
     double slope = 0.0;
