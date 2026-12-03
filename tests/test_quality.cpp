@@ -1086,6 +1086,133 @@ void familyFading(Report& rep) {
 // Signalamplitude wird der QPSK-Puls neben dem DC-Puls erkannt, ein
 // dominanter DC-Anteil (>= 0.5) ueberdeckt den Puls (dokumentierte Grenze,
 // dann 0 Pulse).
+// ---------------------------------------------------------------------------
+// Familie 18: Chirp mit gestoerter Momentanfrequenz (der Praxisfall)
+// ---------------------------------------------------------------------------
+// Ein realer Chirp kommt selten sauber: Phasen-Entpackungsspruenge,
+// Frequenz-Einbrueche, Amplituden-Notches, Aussetzer und Oszillator-
+// Phasenrauschen stoeren die Momentanfrequenz - und genau dort sassen die
+// Fehler: die Gerade verbog sich (R2 brach ein), ein Aussetzer zerlegte den
+// Puls in Fragmente (drei Pulse mit falschen Klassen), ein Frequenz-Einbruch
+// erzeugte einen Phantom-Puls im Nachbarband (Chirp/Unknown) und ein breiter
+// Sweep zerfiel bei Aussetzern in zwei frequenzbenachbarte Baender.
+//
+// Diese Familie misst den erreichten Stand ueber Stoerart, Bandbreite, SNR
+// und Seeds. Sie ist bewusst als Quote formuliert und nicht als Einzelfall:
+// die Grenze verlaueft nicht an einem harten Kriterium, sondern in der
+// Kombination aus Bandbreite (PSD je Bin), SNR und Anteil zerstoerter
+// Samples. Siehe docs/TESTSZENARIEN.md fuer die gemessenen Grenzen.
+void familyChirpDisturbance(Report& rep) {
+    Family& f = rep.family(
+        "chirp-stoerung", 0.85,
+        "Chirp mit Spruengen/Notches/Aussetzern/Einbruechen/Phasenrauschen");
+    struct Kind {
+        const char* name;
+        int kind;  // 0 Spruenge, 1 Notches, 2 Loecher, 3 Einbrueche, 4 Rauschen
+        int count;
+        double param;
+        int width;
+    };
+    const Kind kinds[] = {
+        {"slips", 0, 4, 0.0, 0},     {"notch", 1, 3, 0.01, 120},
+        {"hole", 2, 1, 0.0, 150},    {"dip", 3, 2, 0.35, 60},
+        {"pnoise", 4, 0, 0.35, 0},
+    };
+    for (const Kind& k : kinds) {
+        for (double bw : {0.10, 0.25}) {
+            for (double snr : {20.0, 10.0, 6.0}) {
+                for (int seed = 1; seed <= 3; ++seed) {
+                    std::mt19937 rng(9100 + seed * 7 +
+                                     static_cast<int>(bw * 100) +
+                                     static_cast<int>(snr));
+                    const std::vector<cd> base =
+                        iqtest::genChirp(4000, bw, true);
+                    std::vector<cd> sig;
+                    switch (k.kind) {
+                        case 0:
+                            sig = iqtest::addPhaseSlips(rng, base, k.count);
+                            break;
+                        case 1:
+                            sig = iqtest::applyNotches(
+                                rng, base, k.count, k.param, k.width);
+                            break;
+                        case 2:
+                            sig = iqtest::addHoles(rng, base, k.count, k.width);
+                            break;
+                        case 3:
+                            sig = iqtest::addFreqDips(
+                                rng, base, k.count, k.param, k.width);
+                            break;
+                        default:
+                            sig = iqtest::addPhaseNoise(rng, base, k.param);
+                            break;
+                    }
+                    const std::vector<cd> buf = singlePulse(sig, -0.10, snr);
+                    const auto res = classify(buf);
+                    const std::string got = labelSet(res);
+                    const bool ok = res.size() == 1 && got == "Chirp";
+                    char name[128];
+                    std::snprintf(name, sizeof(name),
+                                  "%s bw=%.2f %ddB s%d", k.name, bw,
+                                  static_cast<int>(snr), seed);
+                    f.add(name, "Chirp", got, ok);
+                    rep.confound("Chirp", got);
+                }
+            }
+        }
+    }
+    // Breite Sweeps (bw 0.40) mit Aussetzern: dokumentierte Grenze bei 10 dB.
+    for (int seed = 1; seed <= 2; ++seed) {
+        std::mt19937 rng(9200 + seed);
+        const std::vector<cd> base = iqtest::genChirp(4000, 0.40, true);
+        const std::vector<cd> hole =
+            iqtest::addHoles(rng, base, 1, 150);
+        const std::vector<cd> buf = singlePulse(hole, 0.10, 10.0);
+        const auto res = classify(buf);
+        const std::string got = labelSet(res);
+        char name[128];
+        std::snprintf(name, sizeof(name), "hole bw=0.40 10dB s%d", seed);
+        f.add(name, "Chirp", got, res.size() == 1 && got == "Chirp");
+        rep.confound("Chirp", got);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Familie 19: Abgrenzung - Stoerungen machen aus anderen Klassen keinen Chirp
+// ---------------------------------------------------------------------------
+// Die Haertung darf nicht dazu fuehren, dass jeder gestoerte Puls als Chirp
+// durchgeht. Geprueft wird deshalb die Gegenrichtung: FSK2, QPSK, CW und OFDM
+// mit denselben Stoerungen duerfen nie das Label Chirp tragen (welches Label
+// sie stattdessen bekommen, ist hier nicht Gegenstand - nur die Abwesenheit
+// von Chirp).
+void familyChirpDistinction(Report& rep) {
+    Family& f = rep.family("chirp-abgrenzung", 0.95,
+                           "FSK2/QPSK/CW/OFDM gestoert -> nie Chirp");
+    for (const char* type : {"FSK2", "QPSK", "CW", "OFDM"}) {
+        for (double snr : {20.0, 10.0}) {
+            for (int seed = 1; seed <= 3; ++seed) {
+                std::mt19937 rng(9400 + seed * 13 +
+                                 static_cast<int>(snr));
+                const std::size_t len = 4000;
+                const std::vector<cd> base = makeSignal(type, rng, len);
+                std::vector<cd> sig =
+                    iqtest::applyNotches(rng, base, 2, 0.01, 120);
+                sig = iqtest::addFreqDips(rng, sig, 2, 0.25, 60);
+                const std::vector<cd> buf = singlePulse(sig, 0.10, snr);
+                const auto res = classify(buf);
+                bool noChirp = true;
+                for (const auto& p : res)
+                    if (p.modulation == iqclassify::ModulationType::Chirp)
+                        noChirp = false;
+                char name[128];
+                std::snprintf(name, sizeof(name), "%s %ddB s%d", type,
+                              static_cast<int>(snr), seed);
+                f.add(name, "ohne Chirp", labelSet(res), noChirp);
+            }
+        }
+    }
+}
+
 void familyDcOffset(Report& rep) {
     Family& f = rep.family("dc-offset", 1.0,
                            "DC 0.1/0.3 (2 Pulse) und 0.5/1.0 (Null)");
@@ -1134,6 +1261,8 @@ int main() {
     familyBufferEdge(rep);         // 15 Puls am Pufferrand
     familyFading(rep);             // 16 Fading (Huellkurve) - Grenzfall
     familyDcOffset(rep);           // 17 DC-Offset
+    familyChirpDisturbance(rep);   // 18 Chirp mit gestoerter f_inst
+    familyChirpDistinction(rep);   // 19 Abgrenzung: nie Chirp
 
     const bool ok = rep.print();
 

@@ -40,6 +40,16 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 - Low-SNR: Detektion bis herunter zu ~2 dB SNR (Default `minSnrDb` = 2 dB;
   Band-Bruecke `bandBridgeDb` verschmilzt Rauschluecken in schwachen
   Breitbandsignalen). Reine Rauschpuffer liefern weiterhin keine Pulse.
+- Gestörte Pulse (Praxis): Chirps mit stark verrauschter Momentanfrequenz
+  und Einbrüchen bleiben ein Puls und werden als `Chirp` erkannt. Der
+  Chirp-Fit ist robust (IRLS/Tukey, Ausgabe von r² auf den Inliern und
+  der Stützmasse `chirpInliers`), Aussetzer bis 256 Samples werden in
+  Segmentierung und Crops gebrückt, ein breiter Sweep bleibt auch bei
+  Frequenzlücken ein Band (Sweep-Brücke über die
+  Zeit-Frequenz-Trajektorie) und transiente Nebenemissionen eines
+  Frequenz-Einbruchs werden aus der Pulsliste entfernt. Grenzen:
+  [docs/MODULATIONEN.md](docs/MODULATIONEN.md),
+  [docs/TESTSZENARIEN.md](docs/TESTSZENARIEN.md).
 - Analyse-API je Puls: `synchronizePsk` synchronisiert einen PSK-Puls
   phasenrichtig auf den Pulsanfang (Traegerfrequenz/-phase, Symboltakt,
   derotierte Symbole — Batch-Schaetzung, kein Einschwingvorgang),
@@ -48,12 +58,13 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
   Symbol-Schnittstelle fuer PSK und FSK2 bereit.
 - Klassenkapselung: eine Fassade (`ModulationClassifier`), alle
   Schwellwerte konfigurierbar (`ClassifierConfig`).
-- Deterministische Testsuite ohne externes Testframework: 206 Szenarien
+- Deterministische Testsuite ohne externes Testframework: 354 Szenarien
   (SNR-Raster, Oversampling, Frequenzlagen, Chirp-Varianten, Pulslaengen,
-  Mehrpuls, Seed-Streuung, Radar-Codes) plus Haertungsfaelle (Nullzeiger,
-  leere und NaN-beladene Eingaben, Dropouts im Puls).
+  Mehrpuls, Seed-Streuung, Radar-Codes, gestoerte Momentanfrequenz) plus
+  Haertungsfaelle (Nullzeiger, leere und NaN-beladene Eingaben, Dropouts im
+  Puls).
 - Zusaetzlich eine **Qualitaetsmatrix** (`iqclassify_quality`) als
-  Stresstestsuite: 20 Szenariofamilien mit 302 Faellen ueber Raster und
+  Stresstestsuite: 22 Szenariofamilien mit 418 Faellen ueber Raster und
   Seeds, je Familie eine erzwungene Mindestquote, Konfusionsmatrix und
   Fehlerverteilung im Report (Pulsketten, kurze Pulse, Frequenzdichte,
   Pegelunterschiede, Oversampling/Rolloff, Lokalisierung, Spektralraender,
@@ -82,8 +93,8 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 
 Einzeln:
 
-    ./build/iqclassify_tests      # Einzelfaelle (206 Szenarien)
-    ./build/iqclassify_quality    # Szenarienmatrix (20 Familien, ~3 s)
+    ./build/iqclassify_tests      # Einzelfaelle (354 Szenarien)
+    ./build/iqclassify_quality    # Szenarienmatrix (22 Familien, ~5 s)
 
 ## Bauen mit qmake
 

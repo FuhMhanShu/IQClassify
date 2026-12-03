@@ -46,15 +46,96 @@ struct ClassifierConfig {
     double segOnDb = 8.0;           // Hysterese: Ein-Schwelle ueber Boden
     double segOffDb = 5.0;          // Hysterese: Aus-Schwelle ueber Boden
     std::size_t segMargin = 64;      // beidseitig angelagerte Samples
+    std::size_t segBridgeSamples = 256;  // Aussetzer-Bruecke der Segmentierung:
+                                     // Zwei Segmente werden verschmolzen, wenn
+                                     // der *physikalische* Abstand (Luecke
+                                     // ohne die beidseitigen Sicherheits-
+                                     // raender) bis hierher reicht. Ein
+                                     // kurzer Einbruch bis auf den Rauschboden
+                                     // (Interferenz-Blanking, Fading-Notch,
+                                     // Dropout) ist derselbe Puls und darf
+                                     // nicht in Fragmente zerfallen, die dann
+                                     // einzeln - und falsch - klassifiziert
+                                     // werden. Bei 2 dB SNR getestet: ein
+                                     // 150-Sample-Loch in einem 4000-Sample-
+                                     // Chirp ergab vorher drei "Pulse"
+                                     // (QAM256/Unknown/Chirp), jetzt einen.
+                                     // 0 = nur direkt aneinanderstossende
+                                     // Segmente verschmelzen (altes Verhalten).
+                                     // Bewusste Grenze: die Bruecke ist eine
+                                     // feste Laenge, keine Quote der Puls-
+                                     // laenge. Eine Quote wuerde bei langen
+                                     // Pulsen echte Pulsfolgen (PRI rund
+                                     // 1000 Samples) verschmelzen.
     std::size_t minPulseLen = 400;   // minimale akzeptierte Pulslaenge
     std::size_t minAnalyzeLen = 256; // Mindestlaenge eines Crops fuer Symbolanalyse
                                      // und CP-Autokorrelation (Stufe 2)
     double cropOnRelDb = 12.0;       // Crop-Ein: innerhalb dieses Bereichs des Slice-Maximums
     double cropOffRelDb = 20.0;      // Crop-Aus: unterhalb dieses Bereichs des Slice-Maximums
+    std::size_t cropBridgeSamples = 256;  // Aussetzer-Bruecke der Crops: Crops,
+                                     // deren *physikalischer* Abstand (Luecke
+                                     // ohne die beidseitigen Sicherheits-
+                                     // raender) bis hierher reicht, werden
+                                     // verschmolzen, auch wenn die Luecke bis
+                                     // auf den Rauschboden faellt (Blanking/
+                                     // Notch/Dropout innerhalb eines Pulses).
+                                     // Ohne Bruecke zerfiel ein 4000-Sample-
+                                     // Chirp mit zwei 150-Sample-Loechern in
+                                     // drei Fragmente (QAM256/Unknown/QAM256);
+                                     // mit Bruecke bleibt er ein Chirp.
+                                     // Gleiche Laenge und gleiche Definition
+                                     // wie segBridgeSamples: ein Aussetzer muss
+                                     // in beiden Stufen derselbe sein, sonst
+                                     // zerfaellt der Puls in der Stufe, die
+                                     // die kuerzere Bruecke hat. Messung: mit
+                                     // scheinbar gleichen 256 Samples (aber
+                                     // einmal mit, einmal ohne Sicherheitsrand
+                                     // gemessen) brach ein 4000-Sample-Chirp
+                                     // mit sechs 160-Sample-Notches trotzdem
+                                     // in zwei Pulse (FrankCode/QAM256).
+                                     // 0 = aus (nur Fade-Merge).
     double cropFadeMergeDb = 5.0;    // Fade-Merge: zwei Crops verschmelzen, wenn die
                                      // Luecke nie unter (cropFadeMergeDb ueber dem
                                      // slice-eigenen Minimum) fiel, also kein
                                      // Schweigen, sondern ein Amplituden-Einbruch ist
+
+    // ---- Nachbearbeitung der Pulsliste
+    // Transiente Nebenemissionen: ein Frequenz-Einbruch (Phasen-
+    // ruecklauf), eine Interferenz-Ausloeschung oder ein Kerbfilter
+    // erzeugt im Spektrum ein kurzes Signal auf einer *anderen* Frequenz.
+    // Die Banddetektion findet es als eigenes Band und die Pipeline meldet
+    // es als zweiten Puls - obwohl es nur waehrend eines Bruchteils des
+    // echten Pulses existiert und deutlich schwaecher ist. Ergebnis war
+    // z. B. "Chirp/Unknown": ein Chirp, der einen Einbruch hat, wurde von
+    // einem Phantompuls begleitet.
+    //
+    // Ein Puls gilt als transiente Nebenemission eines anderen, wenn er
+    //   - mindestens nestedSuppressDb leiser ist,
+    //   - hoechstens nestedMaxLenFrac von dessen Laenge hat und
+    //   - zeitlich zu mindestens nestedOverlapFrac in dessen (grober)
+    //     Puls-Support liegt (verschachtelt, nicht daneben).
+    // Genau diese drei Bedingungen trennen "Splatter eines langen Pulses"
+    // von einem echten zweiten Sender (eigene Burstlaenge, eigener Pegel)
+    // und von zeitgleichen Emittern in getrennten Baendern (gleicher Pegel,
+    // aehnliche Laenge, z. B. QPSK neben CW).
+    //
+    // Die Laengenbedingung ist die tragende: sie ist skalenfrei und gilt in
+    // beiden Richtungen (ein 4000-Sample-Chirp kann nicht die Nebenemission
+    // eines 200-Sample-Pulses sein). Der Pegelabstand ist nur eine
+    // Eindeutigkeitsbedingung: der verschachtelte Puls darf nicht *staerker*
+    // sein als der Wirt (ein staerkerer kurzer Burst im Puls ist ein echter
+    // Stoerer und bleibt erhalten). 2 dB sind der kleinste sinnvolle Wert,
+    // weil die SNR-Schaetzung je Band (unterschiedliche Bandbreiten, also
+    // unterschiedliche Rauschleistung) selbst auf 1..2 dB genau ist -
+    // gemessen lagen die Nebenemissionen von Chirps mit 0.25-Einbruechen
+    // 2.8 bis 6.5 dB unter dem Hauptpuls.
+    // Dokumentierte Grenze: ein echter zweiter Sender, der nur waehrend eines
+    // Viertels eines anderen Pulses, zu mindestens 80 % in dessen Zeitfenster
+    // und nicht staerker als dieser sendet, wird als Nebenemission verworfen.
+    bool nestedSuppress = true;      // Nachbearbeitung aktiv
+    double nestedSuppressDb = 2.0;   // Mindest-Pegelabstand zum starken Puls
+    double nestedMaxLenFrac = 0.25;  // max. Laengenverhaeltnis schwach/stark
+    double nestedOverlapFrac = 0.80; // min. Ueberdeckung des schwachen Pulses
 
     // ---- Banddetektion
     std::size_t detectWin = 4096;   // Teilfensterlaenge der Detektions-FFTs
@@ -71,6 +152,31 @@ struct ClassifierConfig {
     long satMergeMin = 4;               // Mindestluecke fuer Satelliten-Anhaengung
     long satMergeDenom = 64;            // Absolutluecke = max(4, nft/64) Bins
 
+    // ---- Sweep-Bruecke der Banddetektion (Chirp mit Aussetzer)
+    // Ein breiter Chirp durchlaeuft waehrend des Pulses einen ganzen
+    // Frequenzbereich. Faellt er zwischendurch aus (Blanking, Notch,
+    // Dropout), fehlt im Max-Hold-Spektrum genau der Frequenzbereich, den
+    // der Sweep waehrend des Aussetzers durchlaufen haette: die eine
+    // Emitter-Band zerfaellt in zwei frequenzbenachbarte Baender, und die
+    // Pipeline meldet zwei (bzw. drei) Chirp-Pulse mit halber Bandbreite.
+    // Die ueblichen Merges greifen dort nicht, weil die Luecke echtes
+    // Rauschen ist (kein Signal) - sie ist eine Folge der Zeitlücke, nicht
+    // eine Frequenzlücke des Emitters.
+    //
+    // Unterscheidung zum echten zweiten Emitter: ein Sweep ist *zeitlich
+    // geordnet* - die Mittenfrequenz wandert monoton mit der Zeit. Genau
+    // das wird aus einer groben Zeit-Frequenz-Trajektorie (mehrere kurze
+    // Block-FFTs) gemessen. Zwei gleichzeitige Emitter in getrennten
+    // Baendern haben dagegen eine (nahezu) konstante Mittenfrequenz bzw.
+    // einen einzigen Sprung zwischen den beiden Lagen; eine Pulsfolge im
+    // selben Segment ebenso (zwei Lagen, ein Sprung).
+    bool chirpBandBridge = true;    // Sweep-Bruecke aktiv
+    int chirpBridgeBlocks = 16;     // Bloecke der Trajektorie (>= 5 sinnvoll)
+    double chirpBridgeMono = 0.70;  // Anteil gleichsinniger Schritte
+    double chirpBridgeSpanFrac = 0.02;  // Mindest-Drift als Anteil von nft
+    double chirpBridgeStepFrac = 0.50;  // max. Einzelschritt als Anteil der Drift
+    double chirpBridgeTolFrac = 0.02;   // Toleranz um die Trajektorie (Anteil nft)
+
     // ---- SNR / Filterung
     double minSnrDb = 2.0;       // SNR-Gate Stufe 1; Default erlaubt Detektion
                                  // bis herunter zu ~2 dB SNR (CW/Chirp), breit-
@@ -83,13 +189,45 @@ struct ClassifierConfig {
     double tCwFthr = 0.004;      // |f_inst|-Toleranz der Tonentscheidung
     double tCwFrac = 0.70;       // Anteil der Samples innerhalb der Toleranz
     double tCwCoh = 0.85;        // Notwendige Traegerkohaerenz fuer einen Ton
-    double tChirpR2 = 0.65;      // Chirp-Fitqualitaet (auf geglaetteter f_inst)
+    double tChirpR2 = 0.55;      // Chirp-Fitqualitaet (auf geglaetteter f_inst,
+                                 // robust gefittet). Herabgesetzt von 0.65:
+                                 // ein Chirp mit mehreren Frequenz-Einbruechen
+                                 // verliert durch die Glaettung der f_inst
+                                 // Bestimmtheitsmass, obwohl die Steigung
+                                 // (und damit der Hub) robust stimmt -
+                                 // gemessen 0.53..0.63 bei bw 0.40, 6 dB SNR
+                                 // und vier Einbruechen à 0.25. Die Trennung
+                                 // gegen FSK2/Treppen/OFDM leisten das R^2
+                                 // und der Hub (tChirpSweep/tChirpSweepAbs)
+                                 // gemeinsam: gemessen bei 20 dB erreichen
+                                 // Frank8 R^2 0.24..0.26, FSK2 0.01..0.04,
+                                 // CW 0.00..0.05, OFDM ~0.00 und QPSK
+                                 // 0.05..0.07 - alle deutlich unter 0.55,
+                                 // waehrend ein gestoerter Chirp 0.83..1.00
+                                 // liefert. Qualitaetsmatrix und Einzeltests
+                                 // sind mit 0.55 unveraendert.
     double tChirpSweep = 0.50;   // Chirp-Hubanteil der Bandbreite
     double tChirpFoldR2 = 0.50;  // R^2-Schwelle fuer die beiden Saegezahn-
                                  // Haelften (etwas lockerer als tChirpR2)
     double tChirpSweepAbs = 0.06;  // Chirp-Hub absolut (cycles/sample); greift
                                    // wenn das Band die ganze Segmentbreite
                                    // umfasst (Fallback-Band bei niedrigem SNR)
+    double tChirpInliers = 0.70;   // Mindestanteil der Inlier am robusten
+                                   // Chirp-Fit = Stuetzmasse der Geraden. Der
+                                   // Fit laeuft mit IRLS/Tukey, damit
+                                   // Phasensprünge, Frequenz-Einbrüche
+                                   // und Notches die Gerade nicht verbiegen;
+                                   // der Inlieranteil verlangt zusaetzlich,
+                                   // dass die Gerade den Grossteil des Pulses
+                                   // erklaert (gemessen 0.82..0.99 bei
+                                   // gestoerten Chirps).
+                                   // Wichtig (Messung): FSK2, Treppen und
+                                   // OFDM trennt NICHT der Inlieranteil -
+                                   // dort ist er 1.00, weil die MAD-Skala des
+                                   // robusten Fits eine Zwei-Lagen-Streuung
+                                   // als normal ansieht. Diese Signale trennt
+                                   // das R^2 (tChirpR2, gemessen 0.00..0.26),
+                                   // unterstuetzt vom Hub.
     double tModeConc = 0.55;     // f_inst-Modenkonzentration (FSK)
     // ---- Frank-Code (polyphase Radar-Code): Treppe der Momentanfrequenz
     int tFrankMinModes = 3;      // Mindestanzahl Stufen (Ordnung M >= 3)

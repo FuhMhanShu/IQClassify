@@ -49,7 +49,8 @@ Ergebnis je erkanntem Puls:
 | envelopeCvCore | float | CV der Hüllkurve auf dem Puls-Support (ohne Crop-Polsterung) |
 | paprCoreDb | float | PAPR auf dem Puls-Support, ungefenstert (trägt die OFDM-Entscheidung) |
 | paprWindowedCoreDb | float | fenstergemitteltes PAPR auf dem Puls-Support |
-| chirpR2 | float | Chirp-Fit-Bestimmtheitsmaß |
+| chirpR2 | float | Chirp-Fit-Bestimmtheitsmaß (auf den Inliern des robusten Fits) |
+| chirpInliers | float | Stützmasse des robusten Chirp-Fits in [0,1]: hoch (0.8–1.0) auch bei Störungen, niedrig, wenn die Gerade nur einen Teil des Pulses erklärt |
 | chirpSweep | float | Chirp-Hub relativ zur Bandbreite |
 | dwellFraction | float | Anteil der Samples mit hohem |f_inst| |
 | freqModes | int | Anzahl dominanter f_inst-Moden |
@@ -257,6 +258,19 @@ OFDM-Präfix, Symboltiming, Phasenanalyse, QAM-Ordnung). Jedes Feld ist
 in include/Config.hpp individuell kommentiert. Standardwerte entsprechen der
 validierten Kalibrierung; Änderungen erfordern eine erneute Validierung
 gegen die Testsuite.
+
+Für gestörte Pulse (Aussetzer, Einbrüche, Notches) sind zusätzlich
+diese Felder relevant:
+
+| Feld | Default | Wirkung |
+|---|---|---|
+| `segBridgeSamples` | 256 | Physikalische Lücke, bis zu der zwei Energie­segmente als **ein** Puls gelten (Blanking/Dropout) |
+| `cropBridgeSamples` | 256 | Dasselbe auf Crop-Ebene; **gleiche Länge und gleiche Definition** wie `segBridgeSamples`, sonst zerfällt ein Puls in der Stufe mit der kürzeren Brücke |
+| `chirpBandBridge` | true | Sweep-Brücke der Banddetektion: ein monoton durchgestimmter Sweep bleibt ein Band, auch wenn ein Aussetzer eine Frequenzlücke hinterlässt |
+| `chirpBridgeBlocks` / `chirpBridgeMono` / `chirpBridgeSpanFrac` / `chirpBridgeStepFrac` / `chirpBridgeTolFrac` | 16 / 0.70 / 0.02 / 0.50 / 0.02 | Kriterien der Zeit-Frequenz-Trajektorie (Blöcke, Anteil gleichsinniger Schritte, Mindestdrift, max. Einzelschritt, Toleranz) |
+| `nestedSuppress` / `nestedSuppressDb` / `nestedMaxLenFrac` / `nestedOverlapFrac` | true / 2.0 / 0.25 / 0.80 | Entfernt transiente Neben­emissionen (Splatter eines Frequenz-Einbruchs): leiser, höchstens ein Viertel so lang und im Zeitfenster des starken Pulses |
+| `tChirpInliers` | 0.70 | Mindest-Stützmasse des robusten Chirp-Fits |
+| `tChirpR2` | 0.55 | Mindest-R² des robusten Chirp-Fits |
 
 ## Beispiel
 

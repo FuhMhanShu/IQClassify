@@ -82,7 +82,12 @@ struct PulseResult {
     float envelopeCvCore = 0.0f;   // CV auf dem Puls-Support
     float paprCoreDb = 0.0f;       // PAPR auf dem Support (ohne Fensterung)
     float paprWindowedCoreDb = 0.0f;  // fenstergemitteltes PAPR auf dem Support
-    float chirpR2 = 0.0f;          // Chirp-Fitbestimmtheitsmass
+    float chirpR2 = 0.0f;          // Chirp-Fitbestimmtheitsmass (auf Inliern)
+    float chirpInliers = 0.0f;     // Anteil der Inlier am robusten Chirp-Fit
+                                   // [0,1] = Stuetzmasse der Geraden; hoch
+                                   // (0.8..1.0) auch bei Stoerungen, niedrig,
+                                   // wenn die Gerade nur einen Teil des
+                                   // Pulses erklaert
     float chirpSweep = 0.0f;       // Chirp-Hub relativ zur Bandbreite
     float dwellFraction = 0.0f;   // Anteil der Samples mit hohem |f_inst|
     int freqModes = 0;             // Anzahl dominanter f_inst-Moden

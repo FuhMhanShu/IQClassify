@@ -107,8 +107,10 @@ reproduzierbar). Ziel = erzwungene Mindestquote.
 | 15 | `pufferrand` | 3 | 100 % | 100 % | Puls ab Sample 0 / bis Pufferende / Referenz |
 | 16 | `fading` | 18 | 67 % | 55 % | Huellkurven-Fading depth 0.5/0.7/0.9 (Grenzfall) |
 | 17 | `dc-offset` | 4 | 100 % | 100 % | DC 0.1/0.3 (zwei Pulse) und 0.5/1.0 (Puls ueberdeckt) |
+| 18 | `chirp-stoerung` | 92 | 100 % | 85 % | Chirp mit Spruengen/Notches/Aussetzern/Einbruechen/Phasenrauschen: genau ein `Chirp` |
+| 19 | `chirp-abgrenzung` | 24 | 100 % | 95 % | FSK2/QPSK/CW/OFDM mit denselben Stoerungen: nie `Chirp` |
 
-Summe: **302 Faelle**, **280 Treffer** (Ist-Stand).
+Summe: **418 Faelle**, **395 Treffer** (Ist-Stand).
 
 ### 1 `einzelpuls` - der Anker
 
@@ -323,6 +325,42 @@ damit selbst ein Pulse (Klasse `Unmodulated`). Getestet:
 In der Praxis sollte ein DC-Blocker vor der Klassifikation stehen; die
 Familie dokumentiert, was ohne ihn passiert.
 
+### 18 `chirp-stoerung` - Chirp mit gestoerter Momentanfrequenz
+
+Der Praxisfall, an dem die Klassifikation vorher scheiterte: ein Chirp, dessen
+Momentanfrequenz stark verrauscht ist und Einbrueche hat. Fuenf Stoerarten,
+je ueber zwei Bandbreiten (0.10/0.25), drei SNR (20/10/6 dB) und drei Seeds,
+dazu zwei Faelle mit 0.40 breitem Sweep bei 10 dB:
+
+| Stoerung | Erzeugung | Wirkung auf `f_inst` |
+|---|---|---|
+| Spruenge | `addPhaseSlips` (4x, Phase springt 1.1-1.9*pi und bleibt versetzt) | Ein-Sample-Ausreisser von etwa +-1 Zyklus/Sample (Unwrap-Grenze) |
+| Notches | `applyNotches` (3x 120 Samples, -20 dB) | Phase ist dort Zufall, kurze Ausreisserbloecke |
+| Aussetzer | `addHoles` (1x 150 Samples, exakt null) | Huellkurve faellt auf den Rauschboden (Dropout/Blanking) |
+| Einbrueche | `addFreqDips` (2x 60 Samples, -0.35 cycles/sample) | Phase laeuft rueckwaerts; im Spektrum entsteht ein kurzer Nebenanteil |
+| Phasenrauschen | `addPhaseNoise` (Random Walk, 0.35 rad/Sample) | `f_inst` rauscht ueber den ganzen Puls |
+
+Erwartet wird **genau ein Puls** mit Label `Chirp` (Ist-Stand 100 %; Ziel
+85 %). Frueher ergaben dieselben Signale drei Fragmente
+(`QAM256/Unknown/Chirp`, `FrankCode/QAM256`), zwei Pulse
+(`Chirp/Unknown`) oder einen falschen Einzelpuls (`QAM64`).
+
+Wichtig fuer die Reproduzierbarkeit: die Stoerfenster werden auf einem
+gejitterten Raster mit Mindestabstand `width` platziert (`spreadStarts`).
+Mit rein zufaelligen Positionen ueberlappen zwei Notches und aus "3x 120
+Samples" wird eine 240-Sample-Ausloeschung - ein anderer Fall, der die
+Aussetzer-Bruecke (256 Samples) an eine andere Grenze bringt.
+
+### 19 `chirp-abgrenzung` - Stoerungen machen keinen Chirp aus anderen Klassen
+
+Die Gegenrichtung zur Haertung: FSK2, QPSK, CW und OFDM mit Notches und
+Einbruechen (20/10 dB, drei Seeds) duerfen **nie** das Label `Chirp`
+tragen. Getestet wird nur die Abwesenheit von `Chirp` - welches Label sie
+stattdessen bekommen, ist hier nicht Gegenstand (das pruefen die Familien
+1, 2 und 11). Ist-Stand 100 %, Ziel 95 %. Diese Familie ist die Bremse gegen
+eine zu weiche Chirp-Schwelle: FSK2 hat einen Inlieranteil von 1.00 und
+laesst sich nur ueber das R^2 (gemessen 0.01-0.04) von einem Chirp trennen.
+
 ## Merkmalsbezug der OFDM-Gruppe (Kern der Kurzpuls-Korrektur)
 
 Die Stufe 1 entscheidet ueber `NoiseLike` (OFDM-Gruppe) mit
@@ -370,6 +408,12 @@ modulationsphysikalisch und nicht laengenabhaengig.
 - **Dominanter DC-Anteil** (>= 0.5 der Signalamplitude): der Puls wird
   ueberdeckt (Familie 17); ein DC-Blocker vor der Klassifikation ist
   empfehlenswert.
+- **Chirp mit Stoerungen jenseits der Bruecke** (Familie 18): Aussetzer
+  laenger als 256 Samples physikalische Luecke gelten als Pulsende; bei
+  0.40 breiten Sweeps mit Aussetzern liegt die Grenze bei 10 dB SNR, bei
+  6 dB kippt ein Seed auf `QAM64` bzw. 0.02 im `fc`. Bei extremem
+  Oszillator-Phasenrauschen (0.5 rad/Sample Random Walk) kann ein
+  Seitenband als eigener `OFDM`-Puls gemeldet werden.
 
 ## Neue Szenarien ergaenzen
 

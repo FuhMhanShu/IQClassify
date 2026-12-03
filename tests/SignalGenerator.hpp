@@ -72,6 +72,60 @@ std::vector<cd> applyEnv(const std::vector<cd>& sig, int mode, double depth,
 std::vector<cd> genOfdm(std::mt19937& rng, int nfft, int cp, int nsym,
                         double load = 1.0);
 
+// ---- Stoerungen auf einem Puls (fuer die Robustheitstests) -------------
+//
+// Alle Helfer arbeiten auf dem bereits geformten Puls und sind so gebaut,
+// dass sie die Stoerung reproduzierbar (fester Seed) und physikalisch
+// nachvollziehbar einbringen.
+//
+// Platzierung: die Stoerfenster liegen auf einem gejitterten Raster und
+// ueberlappen sich daher nie. Nur so ist ein Szenario eindeutig beschreibbar
+// ("drei Notches à 160 Samples" = 480 Samples Ausfall, nicht zufaellig 500
+// oder 320) und die Gesamtlaenge der Stoerung steht in Bezug zur
+// Aussetzer-Bruecke der Pipeline (segBridgeSamples/cropBridgeSamples).
+// Passen nicht alle Fenster disjunkt in das Signal, werden die ueberzaehligen
+// verworfen.
+
+// Phasen-Entpackungsspruenge: an `count` Stellen (gejittertes Raster)
+// springt die Phase um 1.1..1.9*pi (Betrag zufaellig) und bleibt um diesen
+// Betrag versetzt. Der Unwrap der Pipeline kann einen Sprung > pi nicht
+// aufloesen und legt ihn falsch aus -> in der Momentanfrequenz entsteht ein
+// Ein-Sample-Ausreisser von etwa +-1 Zyklus/Sample. Das ist der
+// Normalfall bei niedrigem SNR, bei ADC-Dropouts und bei sehr steilen
+// Sweeps.
+std::vector<cd> addPhaseSlips(std::mt19937& rng, const std::vector<cd>& sig,
+                              int count);
+
+// Amplituden-Einbrueche (Notches): `count` Fenster der Laenge `width`
+// werden auf `depth` (linear, z. B. 0.01 = -40 dB) gedaempft. Dort ist die
+// Phase Zufall; in der Momentanfrequenz entstehen kurze Ausreisserbloecke.
+// Entspricht Interferenz-Ausloeschung, Fading-Notch oder einem
+// DC-Blocker-Einschwingvorgang.
+std::vector<cd> applyNotches(std::mt19937& rng, const std::vector<cd>& sig,
+                             int count, double depth, int width);
+
+// Komplette Aussetzer (Dropouts): `count` Fenster der Laenge `width` werden
+// auf exakt null gesetzt. Die Huellkurve faellt bis auf den Rauschboden;
+// ohne Aussetzer-Bruecke zerfaellt der Puls in Fragmente.
+std::vector<cd> addHoles(std::mt19937& rng, const std::vector<cd>& sig,
+                         int count, int width);
+
+// Frequenz-Einbrueche: in `count` Fenstern der Laenge `width` laeuft die
+// Phase rueckwaerts (Momentanfrequenz springt um -dip und wieder zurueck).
+// Ein "Einbruch" in der f_inst-Kurve, wie ihn z. B. ein Kerbfilter oder
+// eine kurze Stoerung im Band erzeugt. Weil die Momentanfrequenz dabei
+// kurzzeitig weit ausserhalb des Sweep-Bandes liegt, entsteht im Spektrum
+// ein kurzer Nebenanteil - genau der Fall, der ohne Nachbearbeitung als
+// zweiter "Puls" (Chirp/Unknown) gemeldet wurde.
+std::vector<cd> addFreqDips(std::mt19937& rng, const std::vector<cd>& sig,
+                            int count, double dip, int width);
+
+// Oszillator-Phasenrauschen als Random Walk mit Schrittweite sigma (rad).
+// Erzeugt eine stark verrauschte Momentanfrequenz, ohne die Huellkurve zu
+// veraendern (reine Phasenstoerung).
+std::vector<cd> addPhaseNoise(std::mt19937& rng, const std::vector<cd>& sig,
+                              double sigma);
+
 // Frequenzverschiebung um fc (fraktional, Vorzeichen wie die Referenz).
 std::vector<cd> mix(const std::vector<cd>& sig, double fc);
 

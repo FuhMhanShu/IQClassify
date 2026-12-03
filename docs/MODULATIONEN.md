@@ -86,11 +86,41 @@ dominante Moden. Symbol-Takt aus den Umschaltspitzen von `|Delta f_inst|`
 ### Chirp (inkl. P3/P4-Codes)
 Linearer Frequenzsweep: `f_inst` steigt (oder faellt) linear ueber den Puls.
 Der Fit laeuft auf der **geglaetteten** `f_inst` (`finstSm`, gleitendes Mittel
-ueber ~n/32 Samples) — dadurch bleibt die Erkennung auch bei stark verrauschtem
-`f_inst` (niedrigem SNR) stabil: Chirps werden bis ~0 dB erkannt (breiter Hub
-0.40 bis -2 dB, Testsuite Abschnitt 24). Der Hub wird zusaetzlich absolut
-gemessen (`chirpSweepAbs`), damit ein Chirp auch dann erkannt wird, wenn das
-detektierte Band bei niedrigem SNR die ganze Segmentbreite umfasst.
+ueber ~n/32 Samples) und ist **robust** (IRLS mit Tukey-Biweight, Skala aus
+dem Median der absoluten Residuen). Dadurch bleibt die Erkennung auch bei
+stark verrauschtem `f_inst` (niedrigem SNR) stabil: Chirps werden bis ~0 dB
+erkannt (breiter Hub 0.40 bis -2 dB, Testsuite Abschnitt 24). Der Hub wird
+zusaetzlich absolut gemessen (`chirpSweepAbs`), damit ein Chirp auch dann
+erkannt wird, wenn das detektierte Band bei niedrigem SNR die ganze
+Segmentbreite umfasst.
+
+**Gestoerte Momentanfrequenz** (der Praxisfall, Testsuite Abschnitt 25 und
+Qualitaetsmatrix-Familien `chirp-stoerung`/`chirp-abgrenzung`): Phasen-
+Entpackungsspruenge, Frequenz-Einbrueche, Amplituden-Notches, Aussetzer und
+Oszillator-Phasenrauschen sind ausdruecklich abgedeckt:
+
+- Der robuste Fit laesst Ausreisser (Spruenge, Einbrueche, Notches) mit
+  Gewicht 0 in die Gerade eingehen; R^2 und Steigung kommen aus den Inliern.
+  Zusaetzlich meldet `chirpInliers` die *Stuetzmasse* der Geraden (Anteil der
+  Inlier) und die Entscheidung verlangt mindestens 0.70 - die Gerade muss den
+  Grossteil des Pulses erklaeren.
+- **Aussetzer** (Blanking, Dropout, tiefe Notches) zerlegen den Puls nicht
+  mehr in Fragmente: Segmentierung und Crops verschmelzen Luecken bis 256
+  Samples (gleiche Definition in beiden Stufen).
+- **Breite Sweeps** fallen bei einem Aussetzer im Max-Hold-Spektrum in zwei
+  frequenzbenachbarte Baender auseinander (die Luecke ist die Frequenz, die
+  der Sweep waehrend des Aussetzers durchlaufen haette). Die Sweep-Bruecke
+  erkennt den monotonen Durchstimm-Verlauf der Mittenfrequenz und haelt die
+  Baender zusammen.
+- **Frequenz-Einbrueche** erzeugen ein kurzes, leises Signal auf einer
+  anderen Frequenz. Die Nachbearbeitung der Pulsliste entfernt solche
+  transienten Nebenemissionen (leiser, hoechstens ein Viertel so lang, im
+  Zeitfenster des starken Pulses) - vorher kam z. B. `Chirp/Unknown` heraus.
+- Bei der Stufe 2 hat die *lineare* Chirp-Evidenz Vorrang vor den
+  Polyphase-Codes (Frank/P1/P2): eine robuste Gerade ist die staerkere
+  Aussage als ein Matched-Filter-Treffer auf einer gestoerten Treppe. Die
+  *gefaltete* Chirp-Erkennung (Saegezahn, P3/P4) bleibt bewusst dahinter,
+  weil eine Treppe ebenfalls Spruenge hat.
 **P3/P4-Codes** (Laenge M, Chip-Phase ~ pi*m^2/M) sind Chirps; P3 erscheint
 durch die Faltung am Chip-Rand (Phasensprung > pi pro Chip) als **Saegezahn**
 in `f_inst` und wird ueber den gefalteten Chirp-Test erkannt (grosser Abfall
@@ -143,11 +173,24 @@ werden als `Chirp` klassifiziert (siehe oben).
   Wiederholungen (x5..x8) wird der Puls als ein `BarkerCode` erkannt.
 - Frank-Codes hoeherer Ordnung koennen bei niedrigem SNR in Subbaender
   zerfallen (dann mehrere Pulse).
+- Chirps mit starken Stoerungen: Aussetzer bis 256 Samples physikalische
+  Luecke werden gebrueckt, laengere gelten als Pulsende. Frequenz-Einbrueche
+  bis ~0.35 cycles/sample und Phasenrauschen bis ~0.35 rad/Sample (Random
+  Walk) sind abgedeckt; bei 0.40 breiten Sweeps mit Aussetzern liegt die
+  Grenze bei 10 dB SNR (die PSD je Bin ist dort bei 6 dB Gesamt-SNR rund
+  26 dB unter dem Gesamtsignal). Jenseits dieser Grenzen kann die
+  Emitter-Band im Max-Hold-Spektrum zerfallen oder das R^2 unter die
+  Schwelle rutschen.
 
 ## Tests
 
 Die Szenarien 21 (Frank), 22 (P-Codes P1..P4) und 23 (Barker) in
 `tests/test_main.cpp` verankern Erkennung, Frequenzlage, Subtyp/Ordnung und
 die Analyse-APIs; die Negativtests stellen sicher, dass FSK2/Chirp/BPSK nicht
-als PCode/BarkerCode durchgehen. Aktueller Stand: 206/206 Tests der Hauptsuite und 280/302 Faelle der
-Qualitaetsmatrix bestanden (siehe TESTSZENARIEN.md).
+als PCode/BarkerCode durchgehen. Szenario 24/25 decken den Chirp bei
+niedrigem SNR und mit gestoerter Momentanfrequenz ab (Spruenge, Notches,
+Aussetzer, Einbrueche, Phasenrauschen, Kombinationen) samt strukturellem
+Ergebnisvertrag (genau ein Puls, R^2, Inlieranteil, Zeitlage, Mittenfrequenz)
+und einem direkten Test des robusten Geradenfits. Aktueller Stand:
+354/354 Tests der Hauptsuite und 395/418 Faelle der Qualitaetsmatrix
+bestanden (siehe TESTSZENARIEN.md).

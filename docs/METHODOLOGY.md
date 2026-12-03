@@ -42,8 +42,26 @@ Kanal-Fragmente zerlegt. Die öffentliche Schnittstelle
   (Median <= 1e-20) werden übersprungen; sie würden den Boden auf null
   drücken.
 - Hysterese 8 dB (Ein) / 5 dB (Aus) über dem Boden, Sicherheitsrand 64
-  Samples, Mindestpuls 400 Samples. Direkt anschließende Segmente werden
-  verschmolzen (Flickerschutz).
+  Samples, Mindestpuls 400 Samples.
+- Die Detektion läuft intern auf dem **Blockraster** (`[startBlock,
+  endBlock)`) und wird erst nach dem Verschmelzen in Samples umgerechnet.
+  Nur so ist die Lücke zwischen zwei Segmenten exakt bekannt: auf dem
+  Raster ist sie `(startBlock - endBlock) * segWin`, unabhängig davon, ob
+  ein Sicherheitsrand am Pufferanfang abgeschnitten wurde.
+- **Aussetzer-Brücke**: Segmente mit einer physikalischen Lücke bis
+  `segBridgeSamples` (Default 256 Samples) werden verschmolzen. Ein kurzer
+  Einbruch bis auf den Rauschboden — ein Interferenz-Blanking, ein
+  Fading-Notch, ein ADC-Dropout — ist **kein Pulsende**; ungebrückt
+  entstehen aus einem Puls
+  mehrere Fragmente, die einzeln und dann falsch klassifiziert werden
+  (gemessen: ein 150-Sample-Loch in einem 4000-Sample-Chirp ergab
+  QAM256/Unknown/Chirp statt eines Chirps).
+- Die Mindestlänge (`minPulseLen`) wird **nach** dem Verschmelzen geprüft:
+  zwei 250-Sample-Fragmente eines gebrückten Pulses sind zusammen ein
+  gültiger Puls.
+- Die Brücke ist eine feste Länge, **keine Quote der Pulslänge**: eine
+  Quote würde bei langen Pulsen echte Pulsfolgen (PRI rund 1000 Samples)
+  verschmelzen.
 
 ## Phase 1: Banddetektion und Basisbandextraktion
 
@@ -56,7 +74,30 @@ zyklischen Koordinaten ab dem jeweils stillsten Bin.
 Bandkriterien: Flanke 12 dB, Peak 16 dB, Mittel 9 dB über Boden;
 Mindestbreite max(8, nft/512) Bins; Lücken <= max(4, nft/512) Bins
 verschmelzen. Schmale starke Bänder (Peak > Boden + 31 dB) umgehen die
-Breiten-Grenzen (CW-Ton).
+Breiten-Grenzen (CW-Ton). Eine Low-SNR-Brücke verschmilzt zwei Läufe,
+wenn das mittlere PSD in der Lücke noch mindestens 6 dB über dem Boden
+liegt (dort ist Signal, kein Rauschen).
+
+**Sweep-Brücke** (`chirpBandBridge`): Ein breiter Chirp durchläuft
+während des Pulses einen ganzen Frequenzbereich. Fällt er zwischendurch
+aus, fehlt im Max-Hold-Spektrum genau der Bereich, den der Sweep während
+des Aussetzers durchlaufen hätte. Die Lücke ist echtes Rauschen, die
+Low-SNR-Brücke greift also nicht, und der eine Emitter zerfällt in zwei
+frequenzbenachbarte Bänder (gemessen: 4000-Sample-Chirp, bw 0.40, ein
+150-Sample-Loch bei 10 dB SNR ergab drei Chirp-Pulse mit 0.21/0.05/0.13
+Bandbreite). Ein Sweep ist aber **zeitlich geordnet**: seine Mittenfrequenz
+wandert monoton. Eine kurze Zeit-Frequenz-Trajektorie (16 Hann-Block-FFTs,
+zirkulärer Leistungsschwerpunkt je Block, über den Rauschboden-
+Überschuss) misst genau das. Verschmolzen wird nur, wenn **alle** Kriterien
+zutreffen: genügend gültige Blöcke und gleichsinnige Schritte (ein
+einzelner Sprung zwischen zwei Emitterlagen zählt nicht), hoher Anteil
+gleichsinniger Schritte (0.70), Mindestdrift (2 % von `nft`) und kein
+Einzelschritt größer als die Hälfte der Drift. Zwei zeitgleiche Emitter
+in getrennten Bändern und eine Pulsfolge im selben Segment haben eine
+konstante Mittenfrequenz bzw. einen einzigen Sprung und bleiben getrennt.
+Die Trajektorie wird nur gerechnet, wenn ein Segment mehr als ein Band hat;
+die Kosten (16 kurze FFTs) sind gegenüber der Detektions-FFT
+vernachlässigbar.
 
 Satellitenverschmelzung: Phasen-/Frequenz-Keying erzeugt spektrale
 Satelliten etwa eine Symbolrate neben dem Hauptzipfel; tiefe Einbrüche
@@ -190,14 +231,37 @@ Auf jedem (Band, Crop):
   einem Chirp. Trennt weiterhin BPSK (Phasensprünge mitteln den Zeiger
   weg) vom unmodulierten Träger.
 - Momentanfrequenz: kontinuierliche Phase, Median-Restträger-Entfernung.
-- Chirp-Fit: lineare Regression auf der geglaetteten f_inst (`finstSm`,
-  gleitendes Mittel über ~n/32 Samples, O(n)) — robust gegen Ausreißer/
-  Entpackungsfehler bei stark verrauschtem f_inst; hüllkurven²-gewichtet,
-  mittlere 80 % des Pulses. Ausgabe: r², Hub/Bandbreite (`chirpSweep`)
-  und Hub absolut (`chirpSweepAbs`, greift wenn das Band die ganze
-  Segmentbreite umfasst, z. B. Fallback-Band bei niedrigem SNR).
-  Gefaltener Chirp (P3): Saegezahn-Erkennung (größter Abfall auf rohem
-  f_inst, Auslenkung aus geglaettetem), zwei lineare Haelften auf finstSm.
+- Chirp-Fit: **robuste Geradenanpassung** (`robustLineFit`, IRLS mit
+  Tukey-Biweight, c = 4.685, Skala = 1.4826 * MAD der Residuen) auf der
+  geglaetteten f_inst (`finstSm`, gleitendes **Mittel** über ~n/32
+  Samples, O(n)), hüllkurven²-gewichtet, mittlere 80 % des Pulses.
+  Phasen-Entpackungssprünge, kurze Frequenz-Einbrüche und
+  Amplituden-Notches (dort ist die Phase Zufall) bekommen Gewicht 0, statt
+  die Gerade zu verbiegen. Ausgabe: r² (nur auf den Inliern, |Residuum| <=
+  3 sigma), Hub/Bandbreite (`chirpSweep`), Hub absolut (`chirpSweepAbs`,
+  greift wenn das Band die ganze Segmentbreite umfasst, z. B. Fallback-Band
+  bei niedrigem SNR) und die **Stützmasse** `chirpInliers` (Anteil der
+  Inlier an der gewichteten Gesamtmasse).
+  - Warum ein gleitendes Mittel und kein Medianfilter: bei niedrigem SNR
+    liegt die Momentanfrequenz oft nahe der Faltgrenze (Phaseninkremente
+    dicht bei +-pi), die Werte häufen sich also an den Rändern. Ein
+    Median bildet dann nicht den Erwartungswert, sondern verschiebt das
+    ganze Kurvenprofil; gemessen brach das r² eines 0.40-Chirps bei 2 dB
+    dadurch von 0.86 auf 0.58 ein. Der Mittelwert ist erwartungstreu,
+    einzelne Ausreißer fängt der robuste Fit ab.
+  - Was `chirpInliers` **nicht** leistet (Messung): FSK2, Frequenz-Treppen
+    (Frank/P1/P2) und OFDM haben trotzdem ~1.00, weil die MAD-Skala des
+    robusten Fits eine Zwei-Lagen-Streuung als „normal“ ansieht. Diese
+    Signale trennt das r² (bei 20 dB gemessen: Frank8 0.24–0.26, FSK2
+    0.01–0.04, CW 0.00–0.05, OFDM ~0.00, QPSK 0.05–0.07), unterstützt
+    vom Hub. Der Inlieranteil verlangt, dass die Gerade den **Großteil des
+    Pulses** erklärt (bei gestörten Chirps gemessen 0.76–0.99; sechs
+    Notches à 160 Samples in 4000 Samples sind 24 % zerstörte Masse).
+  Gefaltener Chirp (P3): Sägezahn-Erkennung über die größte positive
+  Auslenkung der geglaetteten f_inst gegen den globalen robusten
+  Geradenfit (eine Gerade hat dort nur Rauschen, eine Faltung die halbe
+  Sprunghöhe); beide Hälften werden ebenfalls robust gefittet, und ihre
+  Inlieranteile gehen mit ein.
 - f_inst-Moden: Histogramm (24 Bins, nur Hüllkurve > 0.4 * Mittel;
   Randnormalisierung /3 wie Referenz), zusammenhängende Bins über 35 % des
   Maximums bilden eine Mode; Konzentration der Masse um die Top-2-Moden.
@@ -211,9 +275,15 @@ Reihenfolge (jede Regel schließt ab):
    Bandbreite; der Splatter benachbarter Pulse darf einen CW-Puls nicht in
    die Phasenanalyse drängen.
 3. Schmalband (<= 14 Bins): Frequenz-Pfad.
-4. Chirp: r² > 0.65 und (Hub > 0.50 der Bandbreite ODER Hub absolut
-   > 0.06 cycles/sample); gefalteter Chirp (Saegezahn) analog mit
-   r² > 0.50 je Haelfte: Frequenz-Pfad.
+4. Chirp: r² > 0.55 **und** Stützmasse >= 0.70 und (Hub > 0.50 der
+   Bandbreite ODER Hub absolut > 0.06 cycles/sample); gefalteter Chirp
+   (Sägezahn) analog mit r² > 0.50 je Hälfte: Frequenz-Pfad. Das
+   zusätzliche R²-Kriterium ist die Stützmasse: ein robust gefitteter
+   Zwei-Ton-Puls darf nicht als Gerade durchgehen. Das R² wurde von 0.65
+   auf 0.55 gesenkt, weil ein Chirp mit mehreren Einbrüchen durch die
+   Glättung Bestimmtheitsmaß verliert, obwohl die Steigung (und damit
+   der Hub) robust stimmt (gemessen 0.53–0.63 bei bw 0.40, 6 dB SNR und
+   vier Einbrüchen à 0.25).
 5. FSK: mindestens 2 f_inst-Moden mit Konzentration > 0.55.
 6. Flächig: PAPR auf dem Puls-Support > 7 dB und CV auf dem Support
    > 0.47 (OFDM-Gruppe). Beide Bedingungen zusammen trennen die
@@ -272,6 +342,37 @@ Phasen-Pfad (PSK/QAM/OFDM):
    QAM256-Levelabstände brauchen jedes dB), sonst QAM64.
 
 OFDM-Gruppe (flächiges Signal): OFDM mit konfidenzabhängiger Entscheidung.
+
+## Nachbearbeitung der Pulsliste (transiente Nebenemissionen)
+
+Ein Frequenz-Einbruch im Puls (Phasenrücklauf, Kerbfilter-Einschwingen,
+Interferenz-Auslöschung) erzeugt für wenige Samples ein Signal auf einer
+ganz anderen Frequenz. Die Banddetektion arbeitet mit Max-Hold und sieht es
+mit vollem Pegel, also entsteht ein eigenes Band, ein eigener Slice und ein
+zweiter „Puls“ — gemessen z. B. `Chirp/Unknown` bei einem Chirp mit
+zwei Einbrüchen.
+
+`suppressNestedTransients` (nach der Pulsliste, in beiden Pfaden) entfernt
+einen Puls, wenn er **gleichzeitig**
+
+1. mindestens `nestedSuppressDb` (2 dB) leiser ist als ein anderer Puls,
+2. höchstens `nestedMaxLenFrac` (25 %) von dessen Länge hat und
+3. zu mindestens `nestedOverlapFrac` (80 %) in dessen **grober**
+   (Segment-/Crop-)Zeitlage liegt.
+
+Alle drei Bedingungen sind nötig, weil jede für sich eine echte Szene
+zerstört: nur Pegel würde den schwachen Puls der Pegel-Familie
+verschlucken, nur Länge den Kurzpuls neben einem langen Puls, nur
+Überdeckung die zeitgleichen Emitter in getrennten Bändern. Die
+Längenbedingung ist die tragende (skalenfrei, gilt in beide Richtungen);
+der Pegelabstand ist nur eine Eindeutigkeitsbedingung, weil die
+SNR-Schätzung je Band selbst auf 1–2 dB genau ist. Die grobe Zeitlage
+statt der feinen ist Absicht: die feine Lage ist eine Hüllkurven-Schwelle
+und liegt bei Einbrüchen bis zu mehrere hundert Samples neben der groben.
+
+**Dokumentierte Grenze**: ein echter zweiter Sender, der nur während eines
+Viertels eines anderen Pulses, zu mindestens 80 % in dessen Zeitfenster und
+nicht stärker als dieser sendet, wird als Nebenemission verworfen.
 
 ## Konfiguration
 
@@ -424,6 +525,16 @@ identisch (Abschnitt 19). Messung: docs/PERFORMANCE.md (~2,5-3× bei 2M Samples)
   ruhige Teilphase im Puffer: ein durchgehendes Signal ohne jede
   Schweigephase liefert keinen Rauschboden und damit keinen Puls.
 - Symbolraten außerhalb 1.6..n/12 Samples/Symbol werden nicht verfolgt.
+- Chirp mit gestoerter Momentanfrequenz: Phasen-Entpackungsspruenge,
+  Frequenz-Einbrueche, Amplituden-Notches, Aussetzer und Oszillator-
+  Phasenrauschen sind bis zu den in docs/TESTSZENARIEN.md dokumentierten
+  Grenzen abgedeckt (Aussetzer bis 256 Samples physikalische Luecke,
+  Einbrueche bis 0.35 cycles/sample, Phasenrauschen bis 0.35 rad/Sample
+  Random Walk, bw 0.40 mit Aussetzern ab 10 dB SNR). Darueber hinaus
+  zerfaellt die Emitter-Band im Max-Hold-Spektrum oder die
+  PSD-je-Bin reicht nicht mehr fuer eine stabile Bandkante (bei bw 0.40
+  liegt die PSD je Bin bei 6 dB Gesamt-SNR rund 26 dB unter dem
+  Gesamtsignal).
 - Amplitudenschwankungen: langsame Fades (z. B. 6 dB Sinus, gauss'scher
   Mitteneinbruch bis -20 dB bei hohem SNR) und pro-Sample-Zufallsamplitude
   (0.3..1) bleiben ein Puls und werden korrekt klassifiziert. Ein Fade, der

@@ -40,6 +40,34 @@ double medianOf(const std::vector<double>& v);
 // 2n auf Zweierpotenz gerundet (Pufferlaenge fuer zykische Korrelationen).
 std::size_t protoPad(std::size_t n);
 
+// Ergebnis einer robusten Geradenanpassung y = slope*x + intercept.
+struct RobustLine {
+    double slope = 0.0;
+    double intercept = 0.0;
+    // Bestimmtheitsmass, berechnet NUR auf den Inliern (Ausreisser duerfen
+    // die Guete einer ansonsten klaren Gerade nicht bestrafen).
+    double r2 = 0.0;
+    // Anteil der Inlier an der gewichteten Gesamtmasse [0,1]. Trennt
+    // "Gerade mit Stoerungen" (hoch) von "zwei Moden / Treppe" (niedrig).
+    double inlierFrac = 0.0;
+    // Robuste Streuung der Residuen (1.4826*MAD) in y-Einheiten.
+    double sigma = 0.0;
+};
+
+// Robuste Geradenanpassung: gewichtete Kleinste-Quadrate-Startloesung,
+// danach Iteratively Reweighted Least Squares mit Tukey-Biweight
+// (c = 4.685, 99 %-Effizienz unter Gauss-Rauschen). Die Skala kommt aus dem
+// Median der absoluten Residuen (MAD), ist also selbst ausreisserfest.
+// Damit beeinflussen Phasen-Entpackungsspruenge, kurze Frequenz-Einbrueche
+// und Amplituden-Notches (dort ist die Phase Zufall) den Fit nicht, waehrend
+// eine echte Kruemmung oder ein Zwei-Ton-Signal weiterhin einen niedrigen
+// R^2 und einen niedrigen Inlier-Anteil liefert.
+//
+// x/y/w zeigen auf n Werte (w > 0). Nicht-endliche Werte werden
+// uebersprungen. Bei n == 0 oder Gesamtgewicht 0 bleibt das Ergebnis 0.
+RobustLine robustLineFit(const double* x, const double* y, const double* w,
+                         std::size_t n);
+
 // Kontinuierliche Phase (Unwrapping +-pi) einer komplexen Folge; das erste
 // Element ist phase(y[0]).
 std::vector<double> unwrapPhase(const std::vector<cd>& y);

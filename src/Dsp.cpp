@@ -88,6 +88,116 @@ double medianOf(const std::vector<double>& v) {
 
 std::size_t protoPad(std::size_t n) { return pow2ceil(2 * n); }
 
+RobustLine robustLineFit(const double* x, const double* y, const double* w,
+                         std::size_t n) {
+    RobustLine r;
+    if (x == nullptr || y == nullptr || w == nullptr || n < 3) return r;
+    // Startloesung: gewichtete Kleinste Quadrate.
+    double sw = 0.0, sx = 0.0, sy = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(x[i]) || !std::isfinite(y[i]) || !(w[i] > 0.0))
+            continue;
+        sw += w[i];
+        sx += w[i] * x[i];
+        sy += w[i] * y[i];
+    }
+    if (!(sw > 0.0)) return r;
+    const double xm = sx / sw;
+    const double ym = sy / sw;
+    double num = 0.0, den = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(x[i]) || !std::isfinite(y[i]) || !(w[i] > 0.0))
+            continue;
+        num += w[i] * (x[i] - xm) * (y[i] - ym);
+        den += w[i] * (x[i] - xm) * (x[i] - xm);
+    }
+    double slope = num / (den > 1e-300 ? den : 1e-300);
+    double intercept = ym - slope * xm;
+    // IRLS mit Tukey-Biweight. Die Skala ist 1.4826*MAD der Residuen
+    // (ausreisserfest); bei (nahezu) exakter Gerade wird sie ueber den
+    // Maschinenepsilon-Boden abgefangen, damit die Gewichte nicht in 0/0
+    // laufen.
+    std::vector<double> res(n, 0.0);
+    for (int it = 0; it < 12; ++it) {
+        std::vector<double> absr;
+        absr.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(x[i]) || !std::isfinite(y[i])) {
+                res[i] = 0.0;
+                continue;
+            }
+            res[i] = y[i] - (slope * x[i] + intercept);
+            absr.push_back(std::abs(res[i]));
+        }
+        const double medAbs = median(absr);
+        double sigma = 1.4826 * medAbs;
+        const double floorSig =
+            1e-12 * (std::abs(ym) > 1.0 ? std::abs(ym) : 1.0);
+        if (sigma < floorSig) sigma = floorSig;
+        r.sigma = sigma;
+        const double c = 4.685;
+        double sw2 = 0.0, sx2 = 0.0, sy2 = 0.0;
+        std::vector<double> wt(n, 0.0);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(x[i]) || !std::isfinite(y[i]) || !(w[i] > 0.0))
+                continue;
+            const double u = res[i] / (c * sigma);
+            double tb = 0.0;
+            if (std::abs(u) < 1.0) {
+                const double a = 1.0 - u * u;
+                tb = a * a;
+            }
+            wt[i] = w[i] * tb;
+            sw2 += wt[i];
+            sx2 += wt[i] * x[i];
+            sy2 += wt[i] * y[i];
+        }
+        if (!(sw2 > 0.0)) break;
+        const double xm2 = sx2 / sw2;
+        const double ym2 = sy2 / sw2;
+        double num2 = 0.0, den2 = 0.0;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!(wt[i] > 0.0)) continue;
+            num2 += wt[i] * (x[i] - xm2) * (y[i] - ym2);
+            den2 += wt[i] * (x[i] - xm2) * (x[i] - xm2);
+        }
+        const double sl = num2 / (den2 > 1e-300 ? den2 : 1e-300);
+        const double ic = ym2 - sl * xm2;
+        const double delta =
+            std::abs(sl - slope) * (std::abs(xm) + 1.0) + std::abs(ic - intercept);
+        slope = sl;
+        intercept = ic;
+        if (delta < 1e-14 * (std::abs(ym) + 1.0)) break;
+    }
+    r.slope = slope;
+    r.intercept = intercept;
+    // Guete auf den Inliern (|Residuum| <= 3*sigma) und Inlier-Anteil.
+    double swIn = 0.0, swAll = 0.0, syIn = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(x[i]) || !std::isfinite(y[i]) || !(w[i] > 0.0))
+            continue;
+        swAll += w[i];
+        if (std::abs(res[i]) <= 3.0 * r.sigma) {
+            swIn += w[i];
+            syIn += w[i] * y[i];
+        }
+    }
+    r.inlierFrac = swAll > 0.0 ? swIn / swAll : 0.0;
+    if (!(swIn > 0.0)) return r;
+    const double ymIn = syIn / swIn;
+    double ssRes = 0.0, ssTot = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(x[i]) || !std::isfinite(y[i]) || !(w[i] > 0.0))
+            continue;
+        if (std::abs(res[i]) > 3.0 * r.sigma) continue;
+        const double rr = y[i] - (slope * x[i] + intercept);
+        ssRes += w[i] * rr * rr;
+        ssTot += w[i] * (y[i] - ymIn) * (y[i] - ymIn);
+    }
+    r.r2 = ssTot > 1e-300 ? 1.0 - ssRes / ssTot : 0.0;
+    return r;
+}
+
 unsigned effectiveThreads(int requested) {
     unsigned hw = std::thread::hardware_concurrency();
     if (hw == 0) hw = 1;

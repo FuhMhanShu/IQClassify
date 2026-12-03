@@ -35,6 +35,51 @@ double meanPower(const std::vector<cd>& v) {
     return p / static_cast<double>(v.size());
 }
 
+// Startpositionen von `count` Stoerfenstern der Breite `width` in einem
+// Signal der Laenge n. Jedes Fenster bekommt ein eigenes Zeitfenster
+// (einen Slot) und liegt darin zufaellig; zwischen zwei Fenstern bleibt
+// mindestens die Breite `width` ungestoertes Signal.
+//
+// Warum nicht einfach `count` Zufallspositionen? Weil sich die Fenster dann
+// ueberlappen oder direkt aneinanderstossen koennen und aus "sechs Notches à
+// 160 Samples" eine einzige Ausloeschung von 500 Samples wird. Das ist ein
+// voellig anderer Fall (die Aussetzer-Bruecke deckt 256 Samples ab) und
+// macht das Szenario nicht mehr reproduzierbar beschreibbar. Mit der
+// Rasterplatzierung gilt garantiert: jedes Fenster ist genau `width` breit,
+// zwei Fenster sind durch mindestens `width` Signal getrennt, und die
+// Gesamtlaenge der Stoerung ist count*width. Passen nicht alle Fenster mit
+// diesem Abstand in das Signal, werden die ueberzaehligen verworfen
+// (Rueckgabewert kann kuerzer als count sein).
+std::vector<std::size_t> spreadStarts(std::mt19937& rng, std::size_t n,
+                                     std::size_t count, std::size_t width) {
+    std::vector<std::size_t> pos;
+    if (n == 0 || count == 0) return pos;
+    if (width == 0) width = 1;
+    const std::size_t stride = 2 * width;  // Fenster + Mindestabstand
+    if (n < stride) return pos;
+    if (count > n / stride) count = n / stride;
+    const std::size_t span = n - width;
+    const std::size_t slot = span / count;
+    // Jitter nur im Bereich, der den Mindestabstand zum Nachbarfenster
+    // erhaelt: ein Fenster belegt `width` des Slots, ein weiteres `width`
+    // bleibt als Abstand zum naechsten Slot. Nur der Rest ist Jitter.
+    // (Ohne die zweite Breite koennen zwei Fenster direkt aneinanderstossen
+    // und zu einer doppelt so langen Ausloeschung verschmelzen - genau der
+    // Fall, den das Szenario ausschliessen will.)
+    const std::size_t room = slot > 2 * width ? slot - 2 * width : 1;
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    for (std::size_t k = 0; k < count; ++k) {
+        const std::size_t base = k * slot;
+        const std::size_t jit = room > 1
+            ? static_cast<std::size_t>(u(rng) * static_cast<double>(room))
+            : 0;
+        std::size_t p = base + jit;
+        if (p > span) p = span;
+        pos.push_back(p);
+    }
+    return pos;
+}
+
 }  // namespace
 
 std::vector<cd> genPsk(std::mt19937& rng, int m, std::size_t nsym, int sps,
@@ -290,6 +335,79 @@ std::vector<cd> genOfdm(std::mt19937& rng, int nfft, int cp, int nsym,
                    x.begin() + static_cast<std::ptrdiff_t>(cp));
     }
     return acc;
+}
+
+std::vector<cd> addPhaseSlips(std::mt19937& rng, const std::vector<cd>& sig,
+                              int count) {
+    std::vector<cd> out = sig;
+    if (out.size() < 4 || count <= 0) return out;
+    std::uniform_real_distribution<double> amp(1.1, 1.9);
+    std::uniform_int_distribution<int> sign(0, 1);
+    const std::vector<std::size_t> pos = spreadStarts(
+        rng, out.size(), static_cast<std::size_t>(count), 1);
+    for (const std::size_t p : pos) {
+        const double a = amp(rng) * kPi * (sign(rng) ? 1.0 : -1.0);
+        for (std::size_t i = p; i < out.size(); ++i)
+            out[i] *= cd(std::cos(a), std::sin(a));
+    }
+    return out;
+}
+
+std::vector<cd> applyNotches(std::mt19937& rng, const std::vector<cd>& sig,
+                             int count, double depth, int width) {
+    std::vector<cd> out = sig;
+    if (width <= 0 || count <= 0) return out;
+    const std::vector<std::size_t> pos = spreadStarts(
+        rng, out.size(), static_cast<std::size_t>(count),
+        static_cast<std::size_t>(width));
+    for (const std::size_t p : pos)
+        for (int i = 0; i < width; ++i)
+            out[p + static_cast<std::size_t>(i)] *= depth;
+    return out;
+}
+
+std::vector<cd> addHoles(std::mt19937& rng, const std::vector<cd>& sig,
+                         int count, int width) {
+    std::vector<cd> out = sig;
+    if (width <= 0 || count <= 0) return out;
+    const std::vector<std::size_t> pos = spreadStarts(
+        rng, out.size(), static_cast<std::size_t>(count),
+        static_cast<std::size_t>(width));
+    for (const std::size_t p : pos)
+        for (int i = 0; i < width; ++i)
+            out[p + static_cast<std::size_t>(i)] = cd(0.0, 0.0);
+    return out;
+}
+
+std::vector<cd> addFreqDips(std::mt19937& rng, const std::vector<cd>& sig,
+                            int count, double dip, int width) {
+    if (width <= 0 || count <= 0) return sig;
+    std::vector<double> extra(sig.size(), 0.0);
+    const std::vector<std::size_t> pos = spreadStarts(
+        rng, sig.size(), static_cast<std::size_t>(count),
+        static_cast<std::size_t>(width));
+    for (const std::size_t p : pos)
+        for (int i = 0; i < width; ++i)
+            extra[p + static_cast<std::size_t>(i)] -= dip;
+    std::vector<cd> out(sig.size());
+    double acc = 0.0;
+    for (std::size_t i = 0; i < sig.size(); ++i) {
+        acc += 2.0 * kPi * extra[i];
+        out[i] = sig[i] * cd(std::cos(acc), std::sin(acc));
+    }
+    return out;
+}
+
+std::vector<cd> addPhaseNoise(std::mt19937& rng, const std::vector<cd>& sig,
+                              double sigma) {
+    std::normal_distribution<double> g(0.0, sigma);
+    std::vector<cd> out(sig.size());
+    double acc = 0.0;
+    for (std::size_t i = 0; i < sig.size(); ++i) {
+        acc += g(rng);
+        out[i] = sig[i] * cd(std::cos(acc), std::sin(acc));
+    }
+    return out;
 }
 
 std::vector<cd> mix(const std::vector<cd>& sig, double fc) {

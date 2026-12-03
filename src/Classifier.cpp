@@ -348,7 +348,15 @@ std::pair<double, double> rsFromCyclic(const std::vector<double>& env2,
         auto localScore = [&](long k) {
             std::vector<double> nb;
             nb.reserve(static_cast<std::size_t>(2 * win));
-            for (long j = k - win; j <= k + win; ++j) {
+            // Das Nachbarschaftsfenster muss im erweiterten K-Bereich
+            // [kLoW, kHiW) bleiben: sonst liest magW(j) unterhalb von kLoW
+            // (Indexunterlauf, mit ASan reproduzierbar bei kurzen Pulsen, wo
+            // win bis zu (kHi-kLo)/6 und kLoW nur kLo/2 ist) bzw. oberhalb
+            // von kHiW. Beide Grenzen sind reine Fensterraender; das Fenster
+            // wird dort verkuerzt, nicht aufgefuellt.
+            const long jLo = std::max(k - win, kLoW);
+            const long jHi = std::min(k + win, kHiW - 1);
+            for (long j = jLo; j <= jHi; ++j) {
                 if (std::abs(j - k) <= 1) continue;
                 nb.push_back(magW(j));
             }
@@ -1320,10 +1328,14 @@ bool stage1(const Features& f, const ClassifierConfig& cfg,
         *out = CoarseClass::FrequencyModulated;
         return true;
     }
-    if ((f.chirpR2 > cfg.tChirpR2 &&
+    // Chirp: robust gefittete Gerade (IRLS/Tukey) mit Mindest-Inlieranteil,
+    // damit Stoerungen (Phasenspruenge, Einbrueche, Notches) die Entscheidung
+    // nicht kippen, ein Zwei-Ton-Signal aber auch nicht als Gerade zaehlt.
+    if ((f.chirpR2 > cfg.tChirpR2 && f.chirpInlierFrac >= cfg.tChirpInliers &&
          (f.chirpSweep > cfg.tChirpSweep ||
           f.chirpSweepAbs > cfg.tChirpSweepAbs)) ||
         (f.chirpFoldR2 > cfg.tChirpFoldR2 &&
+         f.chirpFoldInlierFrac >= cfg.tChirpInliers &&
          (f.chirpFoldSweep > cfg.tChirpSweep ||
           f.chirpFoldSweepAbs > cfg.tChirpSweepAbs))) {
         *out = CoarseClass::FrequencyModulated;
@@ -1570,6 +1582,23 @@ std::pair<ModulationType, double> stage2(const Features& f,
                               y.begin() + static_cast<std::ptrdiff_t>(a1));
             }
         }
+        // Vorrang der *linearen* Chirp-Evidenz vor den Polyphase-Codes
+        // (Frank/P1/P2): eine robuste Gerade mit R^2 nahe 1 ist die
+        // staerkere Aussage, ein Frank-/P-Code erreicht auf dem linearen Fit
+        // nur R^2 ~ 0.0-0.4 (Treppe). Ohne diesen Vorrang "gewinnt" der
+        // Code-Matched-Filter bei Stoerungen: ein Chirp mit zwei kurzen
+        // Aussetzern (Phasensprünge) wurde als FrankCode gemeldet, obwohl
+        // der robuste Chirp-Fit R^2 = 1.00 lieferte.
+        // Die *gefaltete* Chirp-Erkennung bleibt bewusst dahinter: eine
+        // Treppe (Frank) hat ebenfalls Sprünge und würde sonst als
+        // Sägezahn-Chirp durchgehen.
+        if (f.chirpR2 > cfg.tChirpR2 &&
+            f.chirpInlierFrac >= cfg.tChirpInliers &&
+            (f.chirpSweep > cfg.tChirpSweep ||
+             f.chirpSweepAbs > cfg.tChirpSweepAbs)) {
+            return {ModulationType::Chirp,
+                    std::min(0.98, 0.5 + 0.45 * f.chirpR2)};
+        }
         double frankR2 = 0.0;
         double platLen = 0.0;
         const int frankM = detectFrankOrder(f, cfg, &frankR2, &platLen);
@@ -1583,14 +1612,14 @@ std::pair<ModulationType, double> stage2(const Features& f,
             if (law != 0) return {ModulationType::PCode, conf};
             return {ModulationType::FrankCode, conf};
         }
-        if ((f.chirpR2 > cfg.tChirpR2 &&
-         (f.chirpSweep > cfg.tChirpSweep ||
-          f.chirpSweepAbs > cfg.tChirpSweepAbs)) ||
-        (f.chirpFoldR2 > cfg.tChirpFoldR2 &&
-         (f.chirpFoldSweep > cfg.tChirpSweep ||
-          f.chirpFoldSweepAbs > cfg.tChirpSweepAbs))) {
+        // Gefalteter Chirp (Sägezahn, z. B. P3) erst nach den Codes: dort
+        // ist der Sprung Teil der Code-Struktur und nicht der eines Chirps.
+        if (f.chirpFoldR2 > cfg.tChirpFoldR2 &&
+            f.chirpFoldInlierFrac >= cfg.tChirpInliers &&
+            (f.chirpFoldSweep > cfg.tChirpSweep ||
+             f.chirpFoldSweepAbs > cfg.tChirpSweepAbs)) {
             return {ModulationType::Chirp,
-                    std::min(0.98, 0.5 + 0.45 * f.chirpR2)};
+                    std::min(0.98, 0.5 + 0.45 * f.chirpFoldR2)};
         }
         // P1/P2 kleiner Ordnung: die Stufen sind durch die Impulsformung so
         // verschmiert, dass das Histogramm keine Treppe findet — die
@@ -1707,6 +1736,85 @@ void sanitizeSlice(std::vector<cd>& y) {
         if (!std::isfinite(v.real()) || !std::isfinite(v.imag()))
             v = cd(0.0, 0.0);
     }
+}
+
+// Zeitlicher Puls-Support eines Ergebnisses in Original-Samples. Verwendet
+// wird die *grobe* Segment-/Crop-Lage (startSample, numSamples), nicht die
+// feine Huellkurven-Lage: die feine Lage ist eine Schwelle bei 25 % des
+// Crop-Maximums und liegt bei stark gestoerten Pulsen (Einbrueche, Notches)
+// um bis zu mehrere hundert Samples neben der groben Lage. Fuer die Frage
+// "liegt diese Nebenemission im Einschaltfenster des starken Pulses?" ist die
+// grobe Lage robuster und grosszuegiger; eine Nebenemission darf nicht daran
+// scheitern, dass die Huellkurve des starken Pulses am Rand eingebrochen ist.
+void pulseSupport(const PulseResult& p, std::size_t* a, std::size_t* b) {
+    *a = p.startSample;
+    *b = p.startSample + p.numSamples;
+}
+
+// Entfernt transiente Nebenemissionen aus der Pulsliste (naeheres siehe
+// ClassifierConfig::nestedSuppress).
+//
+// Fachlicher Hintergrund: ein Frequenz-Einbruch im Puls (Phasen-
+// ruecklauf, Kerbfilter-Einschwingen, Interferenz-Ausloeschung) erzeugt fuer
+// wenige Samples ein Signal auf einer ganz anderen Frequenz. Die
+// Banddetektion arbeitet mit Max-Hold ueber Hann-Fenster und sieht dieses
+// Signal daher mit vollem Pegel - es wird ein eigenes Band, ein eigener
+// Slice und damit ein eigener "Puls". Physikalisch ist es aber ein
+// Nebenprodukt des starken Pulses, der zur selben Zeit sendet: es ist
+// leiser, viel kuerzer und liegt vollstaendig in dessen Einschaltzeit.
+//
+// Die drei Bedingungen (Pegel, Laenge, Ueberdeckung) sind bewusst alle noetig:
+//   - nur Pegel: ein schwacher, aber eigenstaendiger Sender (Pegel-Familie
+//     der Qualitaetsmatrix) wuerde verschwinden,
+//   - nur Laenge: ein kurzer, gleich starker Puls (Kurzpuls-Familie) wuerde
+//     verschwinden,
+//   - nur Ueberdeckung: zeitgleiche Emitter in getrennten Baendern
+//     (Frequenzdichte-Familie) wuerden verschwinden.
+// Ein echter zweiter Sender, der nur waehrend eines Viertels eines anderen
+// Pulses und mindestens 8 dB leiser sendet, ist dagegen nicht mehr von einem
+// Splatter zu unterscheiden - diese Grenze ist dokumentiert.
+void suppressNestedTransients(std::vector<PulseResult>& results,
+                              const ClassifierConfig& cfg) {
+    if (!cfg.nestedSuppress || results.size() < 2) return;
+    if (!(cfg.nestedSuppressDb > 0.0) || !(cfg.nestedMaxLenFrac > 0.0) ||
+        !(cfg.nestedOverlapFrac > 0.0))
+        return;
+    std::vector<char> drop(results.size(), 0);
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        std::size_t ai = 0, bi = 0;
+        pulseSupport(results[i], &ai, &bi);
+        const double lenI = static_cast<double>(bi > ai ? bi - ai : 0);
+        if (lenI <= 0.0) continue;
+        for (std::size_t j = 0; j < results.size(); ++j) {
+            if (i == j) continue;
+            // i muss der schwaechere Puls sein.
+            if (!(static_cast<double>(results[j].snrDb) -
+                      static_cast<double>(results[i].snrDb) >=
+                  cfg.nestedSuppressDb))
+                continue;
+            std::size_t aj = 0, bj = 0;
+            pulseSupport(results[j], &aj, &bj);
+            const double lenJ = static_cast<double>(bj > aj ? bj - aj : 0);
+            if (lenJ <= 0.0) continue;
+            // i muss deutlich kuerzer sein als der starke Puls.
+            if (!(lenI <= cfg.nestedMaxLenFrac * lenJ)) continue;
+            // i muss zeitlich (weitgehend) in j liegen.
+            const double ov = std::min<double>(static_cast<double>(bi),
+                                               static_cast<double>(bj)) -
+                              std::max<double>(static_cast<double>(ai),
+                                               static_cast<double>(aj));
+            if (!(ov >= cfg.nestedOverlapFrac * lenI)) continue;
+            drop[i] = 1;
+            break;
+        }
+    }
+    std::size_t k = 0;
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (drop[i]) continue;
+        if (k != i) results[k] = std::move(results[i]);
+        ++k;
+    }
+    results.resize(k);
 }
 
 }  // namespace
@@ -1853,6 +1961,10 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
     }
     for (auto& b : buckets)
         for (auto& r : b) results.push_back(std::move(r));
+    // Ein Frequenz-Einbruch erzeugt ein kurzes, leises Signal in einem
+    // anderen Band; die Banddetektion meldet es als zweiten Puls. Diese
+    // Nebenemission gehoert zum starken Puls und wird entfernt.
+    suppressNestedTransients(results, cfg);
     // Deterministische Reihenfolge unabhaengig von der Threadanzahl:
     // feine Zeitlage, dann Frequenz, dann Laenge.
     std::stable_sort(results.begin(), results.end(),
@@ -2002,6 +2114,7 @@ void ModulationClassifier::processSlice(
         r.paprCoreDb = static_cast<float>(roundTo(f.paprDbCore, 1));
         r.paprWindowedCoreDb = static_cast<float>(roundTo(f.paprWDbCore, 1));
         r.chirpR2 = static_cast<float>(roundTo(f.chirpR2, 2));
+        r.chirpInliers = static_cast<float>(roundTo(f.chirpInlierFrac, 2));
         r.chirpSweep = static_cast<float>(f.chirpSweep);
         r.dwellFraction = static_cast<float>(roundTo(f.dwell, 2));
         r.freqModes = f.nfreqModes;
@@ -2039,6 +2152,9 @@ std::vector<PulseResult> ModulationClassifier::classifyLegacy(
                          det.psdDb, band, det.nft, 1, results);
         }
     }
+    // Wie im kanalisierten Pfad: transiente Nebenemissionen eines
+    // Frequenz-Einbruchs entfernen (siehe suppressNestedTransients).
+    suppressNestedTransients(results, cfg);
     return results;
 }
 
