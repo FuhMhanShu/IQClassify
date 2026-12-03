@@ -100,7 +100,7 @@ an innerer Stelle, beide Seiten linear mit gleichsinniger Steigung).
 ### OFDM
 Viele orthogonale Untertraeger: im ZeitbereichAehnlichkeit durch den
 zyklischen Praefix (Autokorrelationsspitze bei tau = Nutzdatenlaenge) oder
-als Fallback fenstergemitteltes PAPR + glaettetes In-Band-Spektrum.
+als Fallback PAPR und CV auf dem Puls-Support + glaettetes In-Band-Spektrum.
 
 ### QAM16 / QAM64 / QAM256
 Amplituden- UND phasenmoduliert: die Symbole bilden ein quadratisches
@@ -149,4 +149,5 @@ werden als `Chirp` klassifiziert (siehe oben).
 Die Szenarien 21 (Frank), 22 (P-Codes P1..P4) und 23 (Barker) in
 `tests/test_main.cpp` verankern Erkennung, Frequenzlage, Subtyp/Ordnung und
 die Analyse-APIs; die Negativtests stellen sicher, dass FSK2/Chirp/BPSK nicht
-als PCode/BarkerCode durchgehen. Aktueller Stand: 162/162 Tests bestanden.
+als PCode/BarkerCode durchgehen. Aktueller Stand: 206/206 Tests der Hauptsuite und 280/302 Faelle der
+Qualitaetsmatrix bestanden (siehe TESTSZENARIEN.md).

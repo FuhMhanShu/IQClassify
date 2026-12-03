@@ -133,7 +133,9 @@ Auch Signale unterhalb von 6 dB SNR müssen erkannt werden, Ziel ~2 dB:
 - Klassenkapselung: alle Verarbeitungsschritte in eigenen Klassen, eine
   öffentliche Fassade, alle Schwellwerte in einer Konfigurationsstruktur.
 - Dokumentation von Anforderungen, Methodik und API in docs/.
-- Deterministische Testsuite ohne externes Testframework.
+- Deterministische Testsuite ohne externes Testframework; zusaetzlich
+  eine Qualitaetsmatrix mit Mindestquoten je Szenariofamilie
+  (docs/TESTSZENARIEN.md).
 
 ## Nicht-Funktionsanforderungen
 

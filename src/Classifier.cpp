@@ -1335,7 +1335,7 @@ bool stage1(const Features& f, const ClassifierConfig& cfg,
     }
     // NoiseLike (OFDM-Verdacht) nur ohne klare 2-PSK-Faltung: BPSK/Barker
     // haben ein Linienspektrum und erhoehten Huellkurven-Spielraum.
-    if (f.paprWDb > cfg.tPaprOfdmDb && f.cv > cfg.tCvOfdm &&
+    if (f.paprDbCore > cfg.tPaprOfdmDb && f.cvCore > cfg.tCvOfdm &&
         fold2Gated(f, cfg) < cfg.tFold2) {
         *out = CoarseClass::NoiseLike;
         return true;
@@ -1442,8 +1442,11 @@ std::pair<ModulationType, double> classifyPhase(const Features& f,
     }
     // OFDM-Fallback: Hoellkurven-Spielraum + glaettendes Spektrum. Nicht bei
     // klarer 2-PSK-Faltung: BPSK/Barker haben ein Linienspektrum (niedriges
-    // flatDb) und duerfen nicht als OFDM fehlgehen.
-    if (f.paprWDb > cfg.tPaprOfdmDb &&
+    // flatDb) und duerfen nicht als OFDM fehlgehen. Der CV-Gate ist auch
+    // hier noetig: QAM16/64/256 mit RRC-Formung erreicht aehnlich glatte
+    // Spektren und (durch die Mehrpegel-Amplitude) PAPR bis ~7.5 dB, bleibt
+    // aber unter CV ~0.44, waehrend OFDM bei ~0.5 liegt.
+    if (f.paprDbCore > cfg.tPaprOfdmDb && f.cvCore > cfg.tCvOfdm &&
         f.flatDb < cfg.tFlatDb + 1.5 &&
         fold2Gated(f, cfg) < cfg.tFold2) {
         return {ModulationType::OFDM, 0.5};
@@ -1977,17 +1980,27 @@ void ModulationClassifier::processSlice(
             std::lround(base + static_cast<double>(c0 + i0) * tScale));
         r.numSamplesFine =
             static_cast<std::size_t>(std::lround((i1 - i0) * tScale));
+        // Physikalische Grenze: eine belegte Bandbreite kann die
+        // Abtastrate nicht ueberschreiten. Bei niedrigem SNR (<~2 dB)
+        // verschmilzt die Low-SNR-Bruecke des Banddetektors alle Laeufe zu
+        // einem Band ueber das ganze Spektrum; ohne Klemmung entstuende eine
+        // unmoegliche Bandbreite > 1 (z. B. 1.17) und daran anknuepfend
+        // falsche Masken in extractPulse.
+        const double bwOut = std::min(
+            1.0, bwLocal / static_cast<double>(timeMul));
         r.centerFreqRefined = fcRef;
         r.centerFreqNorm =
             static_cast<float>(roundTo(wrap01(fcGlobal), 5));
-        r.bandwidthNorm = static_cast<float>(
-            roundTo(bwLocal / static_cast<double>(timeMul), 5));
+        r.bandwidthNorm = static_cast<float>(roundTo(bwOut, 5));
         r.snrDb = static_cast<float>(roundTo(f.snrDb, 1));
         r.coarse = coarse;
         r.modulation = res.first;
         r.confidence = static_cast<float>(roundTo(res.second, 2));
         r.envelopeCv = static_cast<float>(roundTo(f.cv, 3));
         r.paprWindowedDb = static_cast<float>(roundTo(f.paprWDb, 1));
+        r.envelopeCvCore = static_cast<float>(roundTo(f.cvCore, 3));
+        r.paprCoreDb = static_cast<float>(roundTo(f.paprDbCore, 1));
+        r.paprWindowedCoreDb = static_cast<float>(roundTo(f.paprWDbCore, 1));
         r.chirpR2 = static_cast<float>(roundTo(f.chirpR2, 2));
         r.chirpSweep = static_cast<float>(f.chirpSweep);
         r.dwellFraction = static_cast<float>(roundTo(f.dwell, 2));
@@ -2264,7 +2277,8 @@ ChirpParams ModulationClassifier::analyzeChirp(
     r.fStartNorm = wrap01(pulse.centerFreqRefined + fStartRel);
     r.fEndNorm = wrap01(pulse.centerFreqRefined + fEndRel);
     r.centerFreqNorm = pulse.centerFreqRefined;
-    r.bandwidthNorm = std::abs(fEndRel - fStartRel);
+    // Hub kann die Abtastrate nicht ueberschreiten (zyklisches Spektrum).
+    r.bandwidthNorm = std::min(1.0, std::abs(fEndRel - fStartRel));
     r.slopeNorm = slope;
     r.snrDb = pulse.snrDb;
     r.r2 = f.chirpR2;

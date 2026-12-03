@@ -44,6 +44,17 @@ if(IQCLASSIFY_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(iqclassify_tests PRIVATE IQClassify)
     add_test(NAME iqclassify_tests COMMAND iqclassify_tests)
+
+    # Qualitaets-/Stresstestsuite: Szenarienmatrix mit Mindesttrefferquoten
+    # je Familie (Konfusionsmatrix, Lokalisierungsfehler, Invarianten).
+    # Siehe docs/TESTSZENARIEN.md.
+    add_executable(iqclassify_quality
+        tests/SignalGenerator.cpp
+        tests/test_quality.cpp)
+    target_include_directories(iqclassify_quality PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(iqclassify_quality PRIVATE IQClassify)
+    add_test(NAME iqclassify_quality COMMAND iqclassify_quality)
 endif()
 
 # Generator fuer die README-Bilder (docs/images/*.png), aus dem Repo-Root:

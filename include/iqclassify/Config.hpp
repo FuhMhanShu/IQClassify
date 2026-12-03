@@ -101,8 +101,18 @@ struct ClassifierConfig {
     int tBarkerMinLen = 7;       // kleinste Barker-Laenge, die als BarkerCode
                                  // gelabelt wird (kuerzere Folgen sind von
                                  // Zufalls-BPSK nicht unterscheidbar)
-    double tPaprOfdmDb = 6.0;    // Fenstergemitteltes (16) PAPR der OFDM-Gruppe
-    double tCvOfdm = 0.40;       // Hoellkurven-CV der OFDM-Gruppe
+    double tPaprOfdmDb = 7.0;    // PAPR der OFDM-Gruppe, gemessen auf dem
+                                 // Puls-Support (ohne die Polsterung des
+                                 // Crops, ungefenstert): OFDM hat eine
+                                 // komplexe Gauss-Verteilung der Huellkurve
+                                 // (PAPR ~8-11 dB, CV ~0.5), PSK/QAM mit
+                                 // RRC-Formung bleibt unter ~6.6 dB. Die
+                                 // Polsterung des Crops ist bei kurzen
+                                 // Pulsen ein grosser Anteil und wuerde das
+                                 // PAPR laengenabhaengig aufblaehen.
+    double tCvOfdm = 0.47;       // Hoellkurven-CV der OFDM-Gruppe (auf dem
+                                 // Puls-Support); QAM16/64/256 mit RRC-Formung
+                                 // bleiben unter ~0.44, OFDM liegt bei ~0.5
 
     // ---- OFDM: zyklisches Praefix
     long ofdmTauMin = 16;        // kleinste Kandidatenlaenge des Nutzteils
@@ -170,9 +180,11 @@ struct ClassifierConfig {
         c.minAnalyzeLen = 64;
         c.tRsProm = 3.0;
         c.rsBwDivLo = 2.0;  // kurze Pulse: Band relativ breit gegen Symbolrate
-        // Das fenstergemittelte PAPR kurzer Pulse ist durch die Pulsflanken
-        // natuerlich erhoeht; die OFDM-Schwelle wird daher angehoben, damit
-        // kurze PSK-Pulse nicht als NoiseLike (OFDM) durchgereicht werden.
+        // Kurze Pulse werden auf dem Puls-Support gemessen (kein Einfluss der
+        // Crop-Polsterung); die OFDM-Schwelle wird fuer dieses Profil
+        // zusaetzlich angehoben, weil ein kurzer Ausschnitt die
+        // Rayleigh-Statistik der Huellkurve nicht sicher ausbildet - lieber
+        // "keine OFDM-Aussage" als ein Fehlalarm auf einem kurzen PSK-Puls.
         c.tPaprOfdmDb = 9.0;
         return c;
     }

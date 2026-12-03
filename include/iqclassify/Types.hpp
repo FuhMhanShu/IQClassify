@@ -74,6 +74,14 @@ struct PulseResult {
     // Diagnosemerkmale (Stufe-1-/Stufe-2-Zwischengroessen, see docs/API.md)
     float envelopeCv = 0.0f;       // Variationskoeffizient der Hoellkurve
     float paprWindowedDb = 0.0f;   // PAPR, Fensterlaenge 16
+    // Dieselben Masse, gemessen nur auf dem Puls-Support (Bereich oberhalb
+    // 25 % des Crop-Maximums, also ohne die Polsterung des Crops). Sie sind
+    // laengen- und polsterunabhaengig und tragen die OFDM-Entscheidung: ein
+    // OFDM-Signal hat eine komplexe Gauss-Verteilung der Huellkurve
+    // (CV ~0.5, PAPR ~8-10 dB), PSK/QAM mit RRC-Formung deutlich weniger.
+    float envelopeCvCore = 0.0f;   // CV auf dem Puls-Support
+    float paprCoreDb = 0.0f;       // PAPR auf dem Support (ohne Fensterung)
+    float paprWindowedCoreDb = 0.0f;  // fenstergemitteltes PAPR auf dem Support
     float chirpR2 = 0.0f;          // Chirp-Fitbestimmtheitsmass
     float chirpSweep = 0.0f;       // Chirp-Hub relativ zur Bandbreite
     float dwellFraction = 0.0f;   // Anteil der Samples mit hohem |f_inst|

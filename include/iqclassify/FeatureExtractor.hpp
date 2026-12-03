@@ -1,7 +1,8 @@
 // IQClassify - Merkmalsextraktion und zeitliche Crops.
 //
 // Merkmale eines Basisband-Slices: Hoellkurvenstatistik (CV, PAPR,
-// fenstergemitteltes PAPR), Traegerkohaerenz, momentane Frequenz (gepoolt
+// fenstergemitteltes PAPR - jeweils ueber den ganzen Crop und ueber den
+// Puls-Support, siehe Features::cvCore), Traegerkohaerenz, momentane Frequenz (gepoolt
 // um den Resttraeger), Chirp-Fit (hoellkurven^2-gewichtet, mittlere
 // 80 % des Pulses), Dwell-Statistik und die dominanten f_inst-Moden
 // (Histogramm der hohen Hoellkurve).
@@ -42,6 +43,21 @@ struct Features {
     double cv = 0.0;
     double paprDb = 0.0;
     double paprWDb = 0.0;
+    // Polsterungsrobuste Huellkurvenmasse. Der Crop ist bewusst gepolstert
+    // (Sicherheitsrand, Blockraster der Segmentierung); diese Polsterung ist
+    // Stille/Rauschen und bei kurzen Pulsen ein grosser Anteil des Crops.
+    // CV/PAPR ueber den ganzen Crop wachsen dadurch mit der relativen
+    // Polsterbreite und nicht mit der Modulation (ein 200-Sample-QPSK-Puls
+    // sah wie OFDM aus). Die "Core"-Werte werden daher nur auf dem
+    // Puls-Support gemessen: zusammenhaengender Bereich oberhalb 25 % des
+    // Crop-Maximums (dieselbe Definition wie die feine Zeitlage
+    // startSampleFine/numSamplesFine). Der Support ist laengen- und
+    // polsterunabhaengig, damit sind die OFDM-Gates
+    // (paprDbCore/cvCore) fuer jede Pulslaenge vergleichbar.
+    double cvCore = 0.0;
+    double paprDbCore = 0.0;
+    double paprWDbCore = 0.0;
+    std::size_t coreLen = 0;
     double chirpR2 = 0.0;
     double chirpSweep = 0.0;      // Hub relativ zur Bandbreite
     double chirpSweepAbs = 0.0;   // Hub absolut (cycles/sample) — fuer den

@@ -39,19 +39,32 @@ Ergebnis je erkanntem Puls:
 | numSamplesFine | size_t | samplegenaue Pulslänge (Wiederfinden) |
 | centerFreqNorm | float | Bandmitte auf dem FFT-Raster, fraktional, zyklisch in [0,1) |
 | centerFreqRefined | double | Sub-Bin-Mittenfrequenz (In-Band-Schwerpunkt), zyklisch in [0,1) |
-| bandwidthNorm | float | Bandbreite inkl. Masken-Wächter, fraktional |
+| bandwidthNorm | float | Bandbreite inkl. Masken-Wächter, fraktional; physikalisch auf (0,1] begrenzt |
 | snrDb | float | geschätzte Spektraldichte-SNR des Pulses |
 | coarse | CoarseClass | Stufe-1-Entscheidung |
 | modulation | ModulationType | Stufe-2-Entscheidung |
 | confidence | float | Konfidenz der Stufe-2-Entscheidung in [0,1] |
-| envelopeCv | float | Variationskoeffizient der Hüllkurve |
-| paprWindowedDb | float | PAPR, Fensterlänge 16 |
+| envelopeCv | float | Variationskoeffizient der Hüllkurve (ganzer Crop inkl. Polsterung) |
+| paprWindowedDb | float | PAPR, Fensterlänge 16 (ganzer Crop) |
+| envelopeCvCore | float | CV der Hüllkurve auf dem Puls-Support (ohne Crop-Polsterung) |
+| paprCoreDb | float | PAPR auf dem Puls-Support, ungefenstert (trägt die OFDM-Entscheidung) |
+| paprWindowedCoreDb | float | fenstergemitteltes PAPR auf dem Puls-Support |
 | chirpR2 | float | Chirp-Fit-Bestimmtheitsmaß |
 | chirpSweep | float | Chirp-Hub relativ zur Bandbreite |
 | dwellFraction | float | Anteil der Samples mit hohem |f_inst| |
 | freqModes | int | Anzahl dominanter f_inst-Moden |
 | spectralFlatnessDb | float | Standardabweichung der in-band-PSD |
 | bandBins | size_t | Breite des detektierten Bandes (FFT-Bins) |
+
+Die `*Core`-Merkmale werden nur auf dem Puls-Support gemessen (zusammenhängender
+Bereich oberhalb 25 % des Crop-Maximums, dieselbe Definition wie
+`startSampleFine`/`numSamplesFine`). Sie sind damit unabhängig von der
+Crop-Polsterung und von der Pulslänge; die OFDM-Entscheidung beruht auf
+ihnen (ein OFDM-Signal hat eine komplexe Gauß-Verteilung der Hüllkurve:
+CV ≈ 0.5, PAPR ≈ 8–11 dB). Ein Vergleich der beiden Merkmalspaare
+(`envelopeCv`/`paprWindowedDb` gegen `envelopeCvCore`/`paprCoreDb`) zeigt,
+wie viel der Crop-Polsterung zuzurechnen ist; bei langen Pulsen sind sie
+nahezu gleich.
 
 ## ModulationClassifier
 
