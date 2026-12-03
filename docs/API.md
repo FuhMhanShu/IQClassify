@@ -95,6 +95,24 @@ nahezu gleich.
         SymbolStream extractSymbolsF(const std::complex<float>* iq,
                                      std::size_t n,
                                      const PulseResult& pulse) const;
+        ModulationParams analyzeParameters(const std::complex<double>* iq,
+                                           std::size_t n,
+                                           const PulseResult& pulse) const;
+        ModulationParams analyzeParametersF(const std::complex<float>* iq,
+                                            std::size_t n,
+                                            const PulseResult& pulse) const;
+        std::vector<ModulationParams> analyzeAll(
+            const std::complex<double>* iq, std::size_t n,
+            const std::vector<PulseResult>& pulses) const;
+        std::vector<ModulationParams> analyzeAllF(
+            const std::complex<float>* iq, std::size_t n,
+            const std::vector<PulseResult>& pulses) const;
+        DemodResult demodulate(const std::complex<double>* iq, std::size_t n,
+                               const PulseResult& pulse,
+                               const DemodOptions& opts = DemodOptions{}) const;
+        DemodResult demodulateF(const std::complex<float>* iq, std::size_t n,
+                                const PulseResult& pulse,
+                                const DemodOptions& opts = DemodOptions{}) const;
         const ClassifierConfig& config() const;
     };
 
@@ -247,6 +265,115 @@ Schwerpunkt, so breit wie der Bereich inkl. Waechter).
   (Samples pro Chip), `carrierFreqNorm`, `snrDb`. Erkennung: Barker-Match
   direkt auf dem Slice (Symboltakt fein gesucht, alle Rotationen/Vorzeichen).
   `analyzeBarkerF` ist die float-Variante.
+
+## Modulationsparameter und Demodulation
+
+Die vollstaendige Beschreibung (Herleitung, Robustheit, Grenzen, Tutorial)
+steht in [DEMODULATION.md](DEMODULATION.md).
+
+    struct FskParams {          // FSK2
+        bool valid;
+        double sps, symbolRateNorm, timingOffset;
+        std::size_t numSymbols;
+        double toneLowNorm, toneHighNorm;    // Toene relativ zur Pulsmitte
+        double deviationNorm, toneSpacingNorm;
+        double separationDb;                 // Ton-Trennschaerfe
+    };
+
+    struct OfdmParams {         // OFDM
+        bool valid;
+        std::size_t fftSize, cpLen, symbolPeriod;
+        double subcarrierSpacingNorm, cpRatio;
+        double numSymbols;                   // Nutzlaenge / (N + G)
+        double cpPeak;                       // normierte CP-Korrelation
+    };
+
+    struct ModulationParams {
+        bool valid;
+        ModulationType type;
+        std::size_t startSample, numSamples;
+        double carrierFreqNorm, carrierPhaseAtStart, freqOffsetNorm;
+        double sps, symbolRateNorm, timingOffset;
+        std::size_t numSymbols;
+        int order, bitsPerSymbol;
+        double amplitudeRms, powerDb, bandwidthNorm, excessBandwidth;
+        double snrDb, evmRmsPercent, merDb, snrSymbolDb;
+        double dcOffsetNorm;
+        bool iqImbalanceValid;
+        double iqGainImbalanceDb, iqQuadratureErrorDeg;
+        FskParams fsk;  OfdmParams ofdm;
+        ChirpParams chirp;  FrankParams frank;  PcodeParams pcode;
+        BarkerParams barker;
+    };
+
+    struct DemodOptions {
+        int ambiguityIndex = 0;       // 0..candidates-1
+        bool decisionDirected = true; // robuste Nachregelung
+        int maxIterations = 5;
+        double outlierRad = 0.45;     // Ausreisser-Mindestschwelle
+    };
+
+    struct DemodResult {
+        bool valid;
+        ModulationType type;
+        std::size_t startSample, numSamples;
+        double sps, symbolRateNorm, timingOffset;
+        double carrierFreqNorm, carrierPhaseAtStart;
+        int order, bitsPerSymbol;
+        int ambiguityCandidates, ambiguityIndex;
+        double ambiguityStepRad;
+        std::vector<std::complex<double>> symbols;    // entzerrt (Leistung 1)
+        std::vector<std::complex<double>> decisions;  // ideale Punkte
+        std::vector<int> symbolIndex;                 // Gray-Index je Symbol
+        std::vector<std::uint8_t> bits;               // MSB zuerst, Gray
+        std::vector<double> symbolFreqs;              // FSK2
+        std::vector<int> fskTone;                     // FSK2
+        double evmRmsPercent, merDb, snrEstDb;
+        double confidence;                            // Heuristik 1 - EVM
+    };
+
+- `analyzeParameters` liefert fuer **jede** Modulationsart einen Parametersatz.
+  Die typabhaengigen Bloecke (`fsk`, `ofdm`, `chirp`, `frank`, `pcode`,
+  `barker`) sind nur fuer ihre Art `valid`; die gemeinsamen Felder
+  (Traeger, Symboltakt, Ordnung, Pegel, SNR/MER/EVM, IQ-Diagnose) werden
+  fuer alle Arten gefuellt, soweit sie definiert sind (CW/Chirp/OFDM/Codes
+  haben z. B. `symbolRateNorm == 0`).
+- `analyzeAll` ist die Komfortvariante fuer eine Pulsliste aus `classify`
+  (gleiche Reihenfolge, ein Eintrag je Puls).
+- `demodulate` unterstuetzt `BPSK`, `QPSK`, `QAM16`, `QAM64`, `QAM256`,
+  `FSK2` und `BarkerCode` und liefert entzerrte Symbole, Entscheidungen,
+  Konstellationsindizes und die Bits (Gray-Konventionen in
+  [DEMODULATION.md](DEMODULATION.md), Abschnitt 3.1). Fuer `Unmodulated`,
+  `Chirp`, `OFDM`, `FrankCode` und `PCode` ist `valid == false`.
+- Zeitbezug: Symbol `k` liegt bei
+  `startSample + timingOffset + k * sps`; `bits` enthaelt
+  `bitsPerSymbol` Bits je Symbol in der Reihenfolge von `symbolIndex`.
+  `carrierFreqNorm * fs` ist die absolute Traegerfrequenz.
+- Die absolute Phase ist bei allen unterstuetzten Konstellationen
+  symmetrisch (BPSK: pi, QPSK/QAM: pi/2). `DemodOptions::ambiguityIndex`
+  waehlt den Kandidaten; `ambiguityCandidates`/`ambiguityStepRad` berichten
+  die Gruppe.
+- Robustheit: Amplitudenskalierung beliebig (Normierung je Puls),
+  Resttraeger bis Bruchteile der Symbolrate, beliebige konstante Phase,
+  Symboltakt untersample-genau geschaetzt, robuste Regression gegen
+  Ausreisser (Dropouts, Fading-Einbrueche). Kein Einschwingvorgang.
+- Haertung: Nullzeiger/leere Eingabe liefern ein leeres/invalides Ergebnis;
+  `ModulationType::Unknown` ist immer ungueltig; NaN/Inf-Samples wirken wie
+  Ausfaelle (der Puls bleibt analysierbar).
+- Grenzen: Rand-Symbole eines Pulses (Fensterung), OFDM ohne Bitausgabe,
+  sehr kurze Pulse (< ~30 Symbole) bei der Ratenschaetzung, QAM256 erst ab
+  ~30 dB SNR. Details in [DEMODULATION.md](DEMODULATION.md), Abschnitt 8.
+
+Beispiel:
+
+    const auto pulses = clf.classifyF(iq.data(), iq.size());
+    for (const auto& p : pulses) {
+        const auto pm = clf.analyzeParametersF(iq.data(), iq.size(), p);
+        const auto dm = clf.demodulateF(iq.data(), iq.size(), p);
+        std::printf("%s: Rs=%.6f fs, M=%d, MER=%.1f dB, %zu Bits\n",
+                    iqclassify::toString(pm.type), pm.symbolRateNorm,
+                    pm.order, pm.merDb, dm.bits.size());
+    }
 
 ## ClassifierConfig
 

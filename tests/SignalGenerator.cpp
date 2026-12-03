@@ -37,14 +37,21 @@ double meanPower(const std::vector<cd>& v) {
 
 }  // namespace
 
-std::vector<cd> genPsk(std::mt19937& rng, int m, std::size_t nsym, int sps,
-                       double alpha) {
+namespace {
+
+// Gemeinsamer Kern von genPsk/genPskSymbols. idxOut (optional) erhaelt den
+// gesendeten Konstellationsindex.
+std::vector<cd> pskCore(std::mt19937& rng, int m, std::size_t nsym, int sps,
+                        double alpha, std::vector<int>* idxOut) {
     std::uniform_int_distribution<int> pick(0, m - 1);
     const std::size_t guard = static_cast<std::size_t>(8 * sps);
     std::vector<cd> up(nsym * static_cast<std::size_t>(sps) + guard,
                        cd(0.0, 0.0));
+    if (idxOut) idxOut->clear();
     for (std::size_t i = 0; i < nsym; ++i) {
-        const double a = 2.0 * kPi * pick(rng) / m;
+        const int k = pick(rng);
+        if (idxOut) idxOut->push_back(k);
+        const double a = 2.0 * kPi * k / m;
         up[i * static_cast<std::size_t>(sps) +
            static_cast<std::size_t>(4 * sps)] = cd(std::cos(a), std::sin(a));
     }
@@ -60,16 +67,21 @@ std::vector<cd> genPsk(std::mt19937& rng, int m, std::size_t nsym, int sps,
     return y;
 }
 
-std::vector<cd> genQam(std::mt19937& rng, int m, std::size_t nsym, int sps,
-                       double alpha) {
+// Gemeinsamer Kern von genQam/genQamSymbols.
+std::vector<cd> qamCore(std::mt19937& rng, int m, std::size_t nsym, int sps,
+                        double alpha, std::vector<int>* idxOut) {
     const int L = static_cast<int>(std::lround(std::sqrt(static_cast<double>(m))));
     std::vector<int> lv(static_cast<std::size_t>(L));
     for (int i = 0; i < L; ++i) lv[static_cast<std::size_t>(i)] = 2 * i - (L - 1);
     std::uniform_int_distribution<int> pick(0, L - 1);
     std::vector<cd> syms(nsym);
+    if (idxOut) idxOut->clear();
     for (std::size_t i = 0; i < nsym; ++i) {
-        const double re = lv[static_cast<std::size_t>(pick(rng))];
-        const double im = lv[static_cast<std::size_t>(pick(rng))];
+        const int iI = pick(rng);
+        const int iQ = pick(rng);
+        if (idxOut) idxOut->push_back(iI * L + iQ);
+        const double re = lv[static_cast<std::size_t>(iI)];
+        const double im = lv[static_cast<std::size_t>(iQ)];
         syms[i] = cd(re, im);
     }
     const double p = meanPower(syms);
@@ -94,21 +106,62 @@ std::vector<cd> genQam(std::mt19937& rng, int m, std::size_t nsym, int sps,
     return y;
 }
 
-std::vector<cd> genFsk2(std::mt19937& rng, std::size_t nsym, int sps,
-                        double sep) {
+}  // namespace
+
+std::vector<cd> genPsk(std::mt19937& rng, int m, std::size_t nsym, int sps,
+                       double alpha) {
+    return pskCore(rng, m, nsym, sps, alpha, nullptr);
+}
+
+std::vector<cd> genPskSymbols(std::mt19937& rng, int m, std::size_t nsym,
+                              int sps, std::vector<int>& indexOut,
+                              double alpha) {
+    return pskCore(rng, m, nsym, sps, alpha, &indexOut);
+}
+
+std::vector<cd> genQam(std::mt19937& rng, int m, std::size_t nsym, int sps,
+                       double alpha) {
+    return qamCore(rng, m, nsym, sps, alpha, nullptr);
+}
+
+std::vector<cd> genQamSymbols(std::mt19937& rng, int m, std::size_t nsym,
+                              int sps, std::vector<int>& indexOut,
+                              double alpha) {
+    return qamCore(rng, m, nsym, sps, alpha, &indexOut);
+}
+
+namespace {
+
+std::vector<cd> fskCore(std::mt19937& rng, std::size_t nsym, int sps,
+                        double sep, std::vector<int>* bitsOut) {
     std::uniform_real_distribution<double> u01(0.0, 1.0);
     double ph = u01(rng) * 2.0 * kPi;
     const double d = sep / 2.0;
+    if (bitsOut) bitsOut->clear();
     std::vector<cd> out;
     out.reserve(nsym * static_cast<std::size_t>(sps));
     for (std::size_t i = 0; i < nsym; ++i) {
-        const double f = u01(rng) < 0.5 ? d : -d;
+        const bool up = u01(rng) < 0.5;
+        if (bitsOut) bitsOut->push_back(up ? 1 : 0);
+        const double f = up ? d : -d;
         for (int k = 0; k < sps; ++k) {
             out.push_back(cd(std::cos(ph), std::sin(ph)));
             ph += 2.0 * kPi * f;
         }
     }
     return out;
+}
+
+}  // namespace
+
+std::vector<cd> genFsk2(std::mt19937& rng, std::size_t nsym, int sps,
+                        double sep) {
+    return fskCore(rng, nsym, sps, sep, nullptr);
+}
+
+std::vector<cd> genFsk2Bits(std::mt19937& rng, std::size_t nsym, int sps,
+                            std::vector<int>& bitsOut, double sep) {
+    return fskCore(rng, nsym, sps, sep, &bitsOut);
 }
 
 std::vector<cd> genFrank(std::mt19937& rng, int m, int sps, double alpha) {

@@ -121,6 +121,28 @@ Auch Signale unterhalb von 6 dB SNR müssen erkannt werden, Ziel ~2 dB:
   für FSK2 Frequenz/Ton-Entscheidung pro Symbol (inkl. Symboltakt), als
   Ausgangspunkt für die spätere Symbolgewinnung.
 
+## Modulationsparameter und Demodulation
+
+- `analyzeParameters`/`analyzeAll` liefern je erkanntem Puls einen
+  vollstaendigen Parametersatz: Traegerfrequenz und -phase, Symboltakt
+  (fraktional, untersample-genau), Konstellationsordnung, Pegel, SNR/MER/EVM,
+  IQ-Imbalance und DC-Anteil; typabhaengig zusaetzlich FSK-Toene und -Hub,
+  OFDM-FFT-/CP-Laenge, Chirp-, Frank-, P-Code- und Barker-Parameter.
+- `demodulate` liefert fuer BPSK, QPSK, QAM16/64/256, FSK2 und Barker-Codes
+  entzerrte Symbole, Konstellationsindizes und Bits (Gray-codiert, MSB
+  zuerst) samt Phasenambiguitaet (`ambiguityCandidates`, `ambiguityStepRad`,
+  `DemodOptions::ambiguityIndex`).
+- Robustheit: beliebige Amplitudenskalierung, Resttraeger, konstante Phase,
+  Timingfehler, Ausreisser (Dropouts/Fading); keine Regelschleife, kein
+  Einschwingvorgang. Deterministisch.
+- Grenzen (dokumentiert): Rand-Symbole durch die Pulsfensterung, OFDM ohne
+  Bitausgabe, sehr kurze Pulse bei der Ratenschaetzung, QAM256 erst ab
+  ~30 dB SNR. Details: docs/DEMODULATION.md.
+- Testsuite Szenarien 25/26 (Parameter, Symbole/Bits gegen die gesendete
+  Folge mit unabhaengiger Gray-Referenz, Robustheitsvarianten, IQ-Diagnose);
+  Testgeneratoren `iqtest::genPskSymbols`, `genQamSymbols`, `genFsk2Bits`
+  liefern die gesendeten Indizes/Bits mit.
+
 ## Rahmenbedingungen
 
 - Einbindung als statische Bibliothek, unterstützt via CMake

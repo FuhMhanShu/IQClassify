@@ -21,6 +21,7 @@
 #include "Channelizer.hpp"
 #include "Config.hpp"
 #include "FeatureExtractor.hpp"
+#include "ModulationParams.hpp"
 #include "Types.hpp"
 
 namespace iqclassify {
@@ -105,6 +106,43 @@ public:
                                 const PulseResult& pulse) const;
     SymbolStream extractSymbolsF(const std::complex<float>* iq, std::size_t n,
                                  const PulseResult& pulse) const;
+
+    // Modulationsparameter eines erkannten Pulses: Traegerfrequenz/-phase,
+    // Symboltakt (sps, Rate, Timing), Konstellationsordnung, Pegel,
+    // SNR/MER/EVM, IQ-Imbalance/DC-Offset sowie die typabhaengigen Bloecke
+    // (FSK-Toene, OFDM-CP/FFT-Laenge, Chirp-, Frank-, P-Code- und
+    // Barker-Parameter). Die Modulationsart stammt aus dem PulseResult
+    // (Stufe 2); fuer ModulationType::Unknown ist valid == false.
+    ModulationParams analyzeParameters(const std::complex<double>* iq,
+                                       std::size_t n,
+                                       const PulseResult& pulse) const;
+    ModulationParams analyzeParametersF(const std::complex<float>* iq,
+                                        std::size_t n,
+                                        const PulseResult& pulse) const;
+
+    // Komfortvariante: Parameter fuer alle Pulse aus classify() (gleiche
+    // Reihenfolge wie die uebergebene Pulsliste, ein Eintrag je Puls).
+    std::vector<ModulationParams> analyzeAll(
+        const std::complex<double>* iq, std::size_t n,
+        const std::vector<PulseResult>& pulses) const;
+    std::vector<ModulationParams> analyzeAllF(
+        const std::complex<float>* iq, std::size_t n,
+        const std::vector<PulseResult>& pulses) const;
+
+    // Robuste Demodulation eines erkannten Pulses: entzerrte Symbole,
+    // ideale Entscheidungspunkte, Konstellationsindizes und die Bits
+    // (MSB zuerst, Gray-codiert; Konventionen in ModulationParams.hpp).
+    // Unterstuetzt BPSK, QPSK, QAM16/64/256, FSK2 und BarkerCode; fuer CW,
+    // Chirp, OFDM, Frank- und P-Codes ist valid == false (keine bitweis
+    // definierte Modulation). Die Demodulation ist batchweise und robust
+    // gegen Amplitude, Traegerrest, Phase und Timing (siehe
+    // docs/DEMODULATION.md).
+    DemodResult demodulate(const std::complex<double>* iq, std::size_t n,
+                           const PulseResult& pulse,
+                           const DemodOptions& opts = DemodOptions{}) const;
+    DemodResult demodulateF(const std::complex<float>* iq, std::size_t n,
+                            const PulseResult& pulse,
+                            const DemodOptions& opts = DemodOptions{}) const;
 
     const ClassifierConfig& config() const { return cfg_; }
 

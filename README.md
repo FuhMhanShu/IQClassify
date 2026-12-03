@@ -40,6 +40,19 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 - Low-SNR: Detektion bis herunter zu ~2 dB SNR (Default `minSnrDb` = 2 dB;
   Band-Bruecke `bandBridgeDb` verschmilzt Rauschluecken in schwachen
   Breitbandsignalen). Reine Rauschpuffer liefern weiterhin keine Pulse.
+- **Modulationsparameter je Puls**: `analyzeParameters` (bzw. `analyzeAll`
+  fuer alle Pulse) liefert Traegerfrequenz/-phase, Symboltakt (fraktional,
+  untersample-genau), Konstellationsordnung, Pegel, SNR/MER/EVM, IQ-Imbalance
+  und DC-Anteil sowie die typabhaengigen Bloecke: FSK-Toene und -Hub,
+  OFDM-FFT-/CP-Laenge, Chirp-, Frank-, P-Code- und Barker-Parameter.
+- **Robuste Demodulatoren**: `demodulate` liefert fuer BPSK, QPSK,
+  QAM16/64/256, FSK2 und Barker-Codes entzerrte Symbole,
+  Konstellationsindizes und die Bits (Gray-codiert). Batchweise ohne
+  Einschwingvorgang, robust gegen Amplitudenskalierung, Resttraeger,
+  konstante Phase, Timingfehler und Ausreisser (Dropouts/Fading); die
+  Phasenambiguitaet wird berichtet und ueber `DemodOptions::ambiguityIndex`
+  aufgeloest. Tutorial, Konventionen und Grenzen:
+  [docs/DEMODULATION.md](docs/DEMODULATION.md).
 - Analyse-API je Puls: `synchronizePsk` synchronisiert einen PSK-Puls
   phasenrichtig auf den Pulsanfang (Traegerfrequenz/-phase, Symboltakt,
   derotierte Symbole — Batch-Schaetzung, kein Einschwingvorgang),
@@ -48,7 +61,7 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
   Symbol-Schnittstelle fuer PSK und FSK2 bereit.
 - Klassenkapselung: eine Fassade (`ModulationClassifier`), alle
   Schwellwerte konfigurierbar (`ClassifierConfig`).
-- Deterministische Testsuite ohne externes Testframework: 206 Szenarien
+- Deterministische Testsuite ohne externes Testframework: 238 Szenarien
   (SNR-Raster, Oversampling, Frequenzlagen, Chirp-Varianten, Pulslaengen,
   Mehrpuls, Seed-Streuung, Radar-Codes) plus Haertungsfaelle (Nullzeiger,
   leere und NaN-beladene Eingaben, Dropouts im Puls).
@@ -82,7 +95,7 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 
 Einzeln:
 
-    ./build/iqclassify_tests      # Einzelfaelle (206 Szenarien)
+    ./build/iqclassify_tests      # Einzelfaelle (238 Szenarien)
     ./build/iqclassify_quality    # Szenarienmatrix (20 Familien, ~3 s)
 
 ## Bauen mit qmake
@@ -114,6 +127,15 @@ Einbindung in ein qmake-Konsumentenprojekt:
         //   f0 = pulse.centerFreqRefined
         auto slice = clf.extractPulseF(iq.data(), iq.size(), pulse);
         // slice[k] == iq[pulse.startSampleFine + k], auf f0 verschoben
+
+        // Modulationsparameter des Pulses:
+        auto pm = clf.analyzeParametersF(iq.data(), iq.size(), pulse);
+        //   pm.sps, pm.symbolRateNorm, pm.carrierFreqNorm, pm.order,
+        //   pm.merDb, pm.evmRmsPercent, pm.fsk/ofdm/chirp/frank/...
+        // Symbole und Bits (BPSK/QPSK/QAM/FSK2/Barker):
+        auto dm = clf.demodulateF(iq.data(), iq.size(), pulse);
+        //   dm.symbolIndex[k], dm.symbols[k], dm.decisions[k], dm.bits
+        //   Symbol k liegt bei startSample + timingOffset + k * sps
     }
 
     // Spektrale Kanalisierung: Kanaele um die Energiebereiche des Spektrums,
@@ -126,7 +148,8 @@ Einbindung in ein qmake-Konsumentenprojekt:
     }
 
 Alle Frequenzen sind auf die Abtastrate normiert (fs = 1). Alle Ergebnisse
-(`PulseResult`, `PskSync`, `ChirpParams`, `SymbolStream`) beziehen sich auf
+(`PulseResult`, `PskSync`, `ChirpParams`, `SymbolStream`, `ModulationParams`,
+`DemodResult`) beziehen sich auf
 das Originalsignal — Zeit in Samples des Originalpuffers, Frequenzen zyklisch
 in [0,1) der Originalabtastrate.
 

@@ -20,13 +20,33 @@ using cd = std::complex<double>;
 std::vector<cd> genPsk(std::mt19937& rng, int m, std::size_t nsym, int sps,
                        double alpha = 0.25);
 
+// Wie genPsk, meldet zusaetzlich den gesendeten Konstellationsindex je
+// Symbol in der Konvention der Bibliothek (Bit 0 = +1 bei BPSK; bei QPSK
+// Index = 2*bI + bQ mit bI = (Re < 0), bQ = (Im < 0)). Damit lassen sich
+// Bitfehlerraten der Demodulation pruefen, ohne die Bit-Zuordnung der
+// Bibliothek zu verwenden.
+std::vector<cd> genPskSymbols(std::mt19937& rng, int m, std::size_t nsym,
+                              int sps, std::vector<int>& indexOut,
+                              double alpha = 0.25);
+
 // Quadraturamplitude (16/64/256), gleichverteilig ueber das Levelgitter.
 std::vector<cd> genQam(std::mt19937& rng, int m, std::size_t nsym, int sps,
                        double alpha = 0.25);
 
+// Wie genQam, meldet zusaetzlich den Levelindex je Zweig (iI, iQ) ueber
+// indexOut = iI*side + iQ (side = sqrt(m), Levelindex 0 = kleinster Pegel).
+std::vector<cd> genQamSymbols(std::mt19937& rng, int m, std::size_t nsym,
+                              int sps, std::vector<int>& indexOut,
+                              double alpha = 0.25);
+
 // 2-FSK mit Tonabstand sep (fraktional zur Abtastrate).
 std::vector<cd> genFsk2(std::mt19937& rng, std::size_t nsym, int sps,
                         double sep = 1.0 / 8.0);
+
+// Wie genFsk2, meldet zusaetzlich die gesendeten Bits (0 = unterer Ton,
+// 1 = oberer Ton).
+std::vector<cd> genFsk2Bits(std::mt19937& rng, std::size_t nsym, int sps,
+                            std::vector<int>& bitsOut, double sep = 1.0 / 8.0);
 
 // Linearer Chirp ueber die Bandbreite bw (fraktional).
 std::vector<cd> genChirp(std::size_t nsamp, double bw, bool up = true);

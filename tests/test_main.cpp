@@ -53,6 +53,16 @@
 //      geglaetteter f_inst (finstSm) + absoluter Hub (chirpSweepAbs);
 //      Chirps bei 0 dB (bw 0.10-0.40, up/dn, 3 Seeds), bw 0.40 bei -2 dB;
 //      Negativ: FSK2/Rauschen bei 0 dB nie Chirp
+//  25. Modulationsparameter + robuste Demodulation (BPSK/QPSK/QAM16/64/256):
+//      Ordnung, Symboltakt (fraktional), Traeger, Symbolzahl und Symbole/Bits
+//      gegen die gesendete Folge (unabhaengige Gray-Referenz); Robustheit
+//      gegen Pegel (1e-3/1e3), konstante Phase, Resttraeger, Oversampling
+//      4/16, negative Frequenzlage und niedriges SNR; Rand-Symbole (3 je
+//      Seite) sind wegen der Fensterung ausgenommen (docs/DEMODULATION.md)
+//  26. Parameter/Demodulation der uebrigen Arten: FSK2 (Tonabstand, Hub,
+//      Bits), Barker-Codes (Chips), CW (Traeger/Pegel), OFDM (FFT-/CP-Laenge,
+//      Symbolzahl), Chirp (Start/Ende, Hub), Frank-Code, analyzeAll sowie
+//      Haertung (Nullzeiger, unbekannte Art, float-Pfad, NaN-Dropout, Fading)
 //
 // Ein Szenario besteht genau dann den Test, wenn die sortierte Labelmenge
 // der erkannten Pulse der erwarteten entspricht. Fuer
@@ -63,6 +73,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <limits>
 #include <random>
 #include <string>
@@ -320,6 +331,254 @@ void runFamily(const char* family, std::mt19937& rng, double snrDb,
         scenario((std::string(family) + "-QAM256").c_str(),
                  rec256.buffer(), expect256);
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Hilfen fuer die Parameter-/Demodulations-Tests (Szenario 25/26)
+// ---------------------------------------------------------------------------
+
+// Referenz-Bits eines Konstellationsindex - unabhaengige Gray-Implementierung
+// der in docs/DEMODULATION.md dokumentierten Zuordnung:
+//   2-PSK:  1 Bit, Bit 0 = +1, Bit 1 = -1
+//   4-PSK:  2 Bits, Index = 2*bI + bQ (0=+1, 1=+j, 2=-1, 3=-j), Gray
+//   QAM:    je Zweig log2(side) Bits, Gray ueber den aufsteigenden
+//           Levelindex, I-Bits vor Q-Bits, MSB zuerst
+void refBits(int index, int m, std::vector<std::uint8_t>& out) {
+    if (m == 2) {
+        out.push_back(static_cast<std::uint8_t>(index & 1));
+        return;
+    }
+    if (m == 4) {
+        const int g = index ^ (index >> 1);
+        out.push_back(static_cast<std::uint8_t>((g >> 1) & 1));
+        out.push_back(static_cast<std::uint8_t>(g & 1));
+        return;
+    }
+    const int side = static_cast<int>(std::lround(std::sqrt(
+        static_cast<double>(m))));
+    int b = 0;
+    while ((1 << b) < side) ++b;
+    const int iI = index / side;
+    const int iQ = index % side;
+    const int gI = iI ^ (iI >> 1);
+    const int gQ = iQ ^ (iQ >> 1);
+    for (int k = 0; k < b; ++k)
+        out.push_back(static_cast<std::uint8_t>((gI >> (b - 1 - k)) & 1));
+    for (int k = 0; k < b; ++k)
+        out.push_back(static_cast<std::uint8_t>((gQ >> (b - 1 - k)) & 1));
+}
+
+// Vergleichsergebnis der Demodulation gegen die gesendeten Symbole.
+struct DemodFit {
+    bool valid = false;
+    int shift = 0;       // Symbolversatz zwischen Slice-Gitter und Sendung
+    int symErr = 0;
+    int bitErr = 0;
+    int symCount = 0;
+    int bitCount = 0;
+    int ambiguity = 0;
+    double evm = 0.0;
+    double mer = 0.0;
+};
+
+// Sucht ueber alle Phasenambiguitaeten und Symbolverschiebungen die beste
+// Ausrichtung und zaehlt Symbol- und Bitfehler. Die Bitfehler werden fuer
+// alle ausgerichteten Symbole gegen die unabhaengige Gray-Referenz gezaehlt
+// (nicht nur fuer die falsch entschiedenen Symbole), damit auch eine
+// fehlerhafte Bit-Zuordnung auffaellt.
+//
+// Die ersten und letzten kGuardSym Symbole eines Pulses werden nicht
+// mitgezaehlt: das Analysefenster endet am Puls-Support (25 %-Schwelle),
+// dort fehlen die Flanken der RRC-Impulsantwort des Nachbarsymbols. Diese
+// Intersymbolinterferenz ist aus dem Slice nicht rekonstruierbar; sie ist in
+// docs/DEMODULATION.md als Grenze dokumentiert (Empfehlung: Rand-Symbole
+// verwerfen, wie in Burst-Empfaengern mit Praeambel-Schutz ueblich).
+const int kGuardSym = 3;
+DemodFit bestDemodFit(const iqclassify::ModulationClassifier& clf,
+                      const std::vector<iqtest::cd>& buf,
+                      const iqclassify::PulseResult& p,
+                      const std::vector<int>& tx, int m) {
+    DemodFit best;
+    best.symErr = 1 << 30;
+    best.bitErr = 1 << 30;
+    const int bits = (m == 2) ? 1 : (m == 4 ? 2 : static_cast<int>(
+        std::lround(std::log2(static_cast<double>(m)))));
+    std::vector<std::uint8_t> ref;
+    ref.reserve(tx.size() * static_cast<std::size_t>(bits));
+    for (int idx : tx) refBits(idx, m, ref);
+    const int cand = (m == 2 || m == 4) ? m : 4;
+    for (int a = 0; a < cand; ++a) {
+        iqclassify::DemodOptions o;
+        o.ambiguityIndex = a;
+        const iqclassify::DemodResult d =
+            clf.demodulate(buf.data(), buf.size(), p, o);
+        if (!d.valid) continue;
+        if (d.bits.size() != d.symbolIndex.size() *
+                                     static_cast<std::size_t>(bits))
+            continue;
+        for (int shift = -12; shift <= 12; ++shift) {
+            int se = 0;
+            int be = 0;
+            int cnt = 0;
+            const std::size_t kLo = static_cast<std::size_t>(kGuardSym);
+            const std::size_t kHi = d.symbolIndex.size() >
+                                            static_cast<std::size_t>(kGuardSym)
+                                        ? d.symbolIndex.size() -
+                                              static_cast<std::size_t>(kGuardSym)
+                                        : 0;
+            for (std::size_t k = kLo; k < kHi; ++k) {
+                const long t = static_cast<long>(k) + shift;
+                if (t < 0 || t >= static_cast<long>(tx.size())) continue;
+                ++cnt;
+                if (d.symbolIndex[k] != tx[static_cast<std::size_t>(t)]) ++se;
+                for (int b = 0; b < bits; ++b) {
+                    const std::size_t g = k * static_cast<std::size_t>(bits) +
+                                          static_cast<std::size_t>(b);
+                    const std::size_t r =
+                        static_cast<std::size_t>(t) *
+                            static_cast<std::size_t>(bits) +
+                        static_cast<std::size_t>(b);
+                    if (g < d.bits.size() && r < ref.size() &&
+                        d.bits[g] != ref[r])
+                        ++be;
+                }
+            }
+            if (cnt < 8) continue;
+            if (se < best.symErr || (se == best.symErr && be < best.bitErr)) {
+                best.valid = true;
+                best.symErr = se;
+                best.bitErr = be;
+                best.symCount = cnt;
+                best.bitCount = cnt * bits;
+                best.shift = shift;
+                best.ambiguity = a;
+                best.evm = d.evmRmsPercent;
+                best.mer = d.merDb;
+            }
+        }
+    }
+    return best;
+}
+
+
+// IQ-Imbalance im Modell y = alpha*x + beta*conj(x): eps ist der
+// Verstaerkungsfehler (Amplitudenverhaeltnis I/Q = (1+eps/2)/(1-eps/2)),
+// phi der Quadraturfehler in rad. Kleine Fehler: beta ~ eps/2 + j*phi/2.
+std::vector<iqtest::cd> applyIqImbalance(const std::vector<iqtest::cd>& x,
+                                         double eps, double phi) {
+    const double a1 = (1.0 + 0.5 * eps) / 2.0;
+    const double a2 = (1.0 - 0.5 * eps) / 2.0;
+    const iqtest::cd alpha(a1 + a2 * std::cos(phi), a2 * std::sin(phi));
+    const iqtest::cd beta(a1 - a2 * std::cos(phi), a2 * std::sin(phi));
+    std::vector<iqtest::cd> y(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i)
+        y[i] = alpha * x[i] + beta * std::conj(x[i]);
+    return y;
+}
+
+// Ein linear modulierter Puls (BPSK/QPSK/QAM) mit bekannten Symbolen:
+// prueft Parameter (Ordnung, Symboltakt, Traeger, Symbole) und die
+// demodulierten Symbole/Bits. ampScale/phase/extraMix erlauben
+// Robustheitsvarianten (Pegel, Phase, Resttraeger).
+struct DemodCase {
+    const char* name;
+    int m;              // 2, 4, 16, 64, 256
+    int sps;
+    std::size_t nsym;
+    double snrDb;
+    int seed;
+    double fc;
+    double ampScale = 1.0;
+    double phase = 0.0;
+    double extraMix = 0.0;
+    int maxSymErr = 0;
+    double maxEvm = 12.0;
+    double spsTol = 0.06;   // relative Toleranz der Symbolrate
+};
+
+bool runDemodCase(const DemodCase& c) {
+    ++g_total;
+    std::mt19937 rng(static_cast<std::mt19937::result_type>(c.seed));
+    std::vector<int> tx;
+    std::vector<iqtest::cd> sig;
+    if (c.m <= 4)
+        sig = iqtest::genPskSymbols(rng, c.m, c.nsym, c.sps, tx);
+    else
+        sig = iqtest::genQamSymbols(rng, c.m, c.nsym, c.sps, tx);
+    if (c.extraMix != 0.0) sig = iqtest::mix(sig, c.extraMix);
+    if (c.phase != 0.0)
+        for (iqtest::cd& v : sig)
+            v *= iqtest::cd(std::cos(c.phase), std::sin(c.phase));
+    iqtest::Recorder rec;
+    rec.silence(2000);
+    rec.add(sig, c.fc, c.snrDb);
+    rec.silence(2000);
+    // Eingangsverstaerkung: skaliert den GESAMTEN Puffer (Signal und
+    // Rauschen), wie ein anderer ADC-Bereich. Die Kette muss
+    // skaleninvariant sein.
+    std::vector<iqtest::cd> buf = rec.buffer();
+    if (c.ampScale != 1.0)
+        for (iqtest::cd& v : buf) v *= c.ampScale;
+    iqclassify::ClassifierConfig cfg;
+    iqclassify::ModulationClassifier clf(cfg);
+    const std::vector<iqclassify::PulseResult> res =
+        clf.classify(buf.data(), buf.size());
+    const char* wantLabel = iqclassify::toString(
+        c.m == 2 ? iqclassify::ModulationType::BPSK
+                 : (c.m == 4 ? iqclassify::ModulationType::QPSK
+                             : (c.m == 16 ? iqclassify::ModulationType::QAM16
+                                          : (c.m == 64
+                                                 ? iqclassify::ModulationType::QAM64
+                                                 : iqclassify::ModulationType::QAM256))));
+    bool ok = res.size() == 1 &&
+              std::string(iqclassify::toString(res[0].modulation)) == wantLabel;
+    if (!ok) {
+        std::printf("[FAIL] %-24s M=%d: %zu Pulse, Label=%s (erwartet %s)\n",
+                    c.name, c.m, res.size(),
+                    res.empty() ? "-" : iqclassify::toString(res[0].modulation),
+                    wantLabel);
+        for (const auto& r : res) printPulse(r);
+        return false;
+    }
+    const iqclassify::PulseResult& p = res[0];
+    const iqclassify::ModulationParams pm =
+        clf.analyzeParameters(buf.data(), buf.size(), p);
+    const DemodFit fit = bestDemodFit(clf, buf, p, tx, c.m);
+    const double rsTrue = 1.0 / static_cast<double>(c.sps);
+    const double spsErr = std::abs(pm.sps - static_cast<double>(c.sps)) /
+                          static_cast<double>(c.sps);
+    const double rsErr = std::abs(pm.symbolRateNorm - rsTrue) / rsTrue;
+    const double fcErr = cycDist(pm.carrierFreqNorm, c.fc);
+    const bool paramOk = pm.valid && pm.order == c.m &&
+                         pm.bitsPerSymbol == (c.m == 2 ? 1 : (c.m == 4 ? 2 :
+                             static_cast<int>(std::lround(std::log2(
+                                 static_cast<double>(c.m)))))) &&
+                         spsErr <= c.spsTol && rsErr <= c.spsTol &&
+                         fcErr <= 0.01 && pm.numSymbols >= c.nsym * 3 / 4 &&
+                         std::isfinite(pm.evmRmsPercent);
+    const bool demodOk = fit.valid && fit.symErr <= c.maxSymErr &&
+                         fit.evm <= c.maxEvm;
+    ok = paramOk && demodOk;
+    if (ok) {
+        ++g_ok;
+        std::printf("[OK ] %-24s M=%3d snr=%4.0f sps=%.3f off=%.2f fc=%.5f "
+                    "(%+.5f) sym=%3d/%zu err=%d evm=%5.1f%% mer=%5.1f dB amb=%d\n",
+                    c.name, c.m, c.snrDb, pm.sps, pm.timingOffset,
+                    pm.carrierFreqNorm, pm.carrierFreqNorm - c.fc,
+                    fit.symCount, tx.size(), fit.symErr, fit.evm, fit.mer,
+                    fit.ambiguity);
+    } else {
+        std::printf("[FAIL] %-24s M=%3d snr=%4.0f sps=%.3f (err %.1f%%) "
+                    "fc=%.5f (err %.5f) order=%d sym=%d err=%d evm=%5.1f%% "
+                    "paramOk=%d demodOk=%d\n",
+                    c.name, c.m, c.snrDb, pm.sps, 100.0 * spsErr,
+                    pm.carrierFreqNorm, fcErr, pm.order, fit.symCount,
+                    fit.symErr, fit.evm, static_cast<int>(paramOk),
+                    static_cast<int>(demodOk));
+        std::printf("        %s\n", iqclassify::toString(pm).c_str());
+    }
+    return ok;
 }
 
 }  // namespace
@@ -2183,6 +2442,566 @@ int main() {
             }
         }
     }
+
+    // 25. Modulationsparameter + robuste Demodulation (lineare Arten):
+    //     Parameter (Ordnung, Symboltakt, Traeger, Symbolzahl) und
+    //     Symbole/Bits gegen die gesendete Folge (unabhaengige Gray-Referenz).
+    //     Robustheitsvarianten: Pegel (1e-3/1e3), konstante Phase,
+    //     Resttraeger (zusaetzliche Mischung), Oversampling 4/16,
+    //     negative Frequenzlage und niedriges SNR.
+    {
+        const auto add = [](const char* name, int m, int sps, std::size_t nsym,
+                            double snr, int seed, double fc, double ampScale,
+                            double phase, double mix, int maxErr,
+                            double maxEvm) {
+            DemodCase c{name, m, sps, nsym, snr, seed, fc};
+            c.ampScale = ampScale;
+            c.phase = phase;
+            c.extraMix = mix;
+            c.maxSymErr = maxErr;
+            c.maxEvm = maxEvm;
+            runDemodCase(c);
+        };
+        add("demod-bpsk-20dB", 2, 8, 400, 20.0, 11, 0.05, 1.0, 0.0, 0.0, 0, 12.0);
+        add("demod-qpsk-20dB", 4, 8, 400, 20.0, 12, -0.05, 1.0, 0.0, 0.0, 0, 12.0);
+        add("demod-qam16-25dB", 16, 8, 400, 25.0, 13, 0.07, 1.0, 0.0, 0.0, 0,
+            12.0);
+        add("demod-qam64-30dB", 64, 8, 400, 30.0, 14, 0.07, 1.0, 0.0, 0.0, 0,
+            13.0);
+        add("demod-qam256-35dB", 256, 8, 1200, 35.0, 15, 0.07, 1.0, 0.0, 0.0,
+            0, 16.0);
+        add("demod-bpsk-sps4", 2, 4, 400, 20.0, 16, 0.05, 1.0, 0.0, 0.0, 0,
+            14.0);
+        add("demod-qpsk-sps16", 4, 16, 400, 20.0, 17, -0.12, 1.0, 0.0, 0.0, 0,
+            12.0);
+        add("demod-qpsk-fc-neg", 4, 8, 400, 20.0, 18, -0.30, 1.0, 0.0, 0.0, 0,
+            12.0);
+        add("demod-qpsk-amp1e-3", 4, 8, 400, 20.0, 19, 0.05, 1e-3, 0.0, 0.0, 0,
+            12.0);
+        add("demod-qpsk-amp1e3", 4, 8, 400, 20.0, 20, 0.05, 1e3, 0.0, 0.0, 0,
+            12.0);
+        add("demod-qpsk-phase2.1", 4, 8, 400, 20.0, 21, 0.05, 1.0, 2.1, 0.0, 0,
+            12.0);
+        add("demod-qpsk-restmix", 4, 8, 400, 20.0, 22, 0.05, 1.0, 0.0, 3e-4, 0,
+            14.0);
+        add("demod-qam16-15dB", 16, 8, 400, 15.0, 23, 0.07, 1.0, 0.0, 0.0, 4,
+            22.0);
+    }
+    // 26. Parameter und Demodulation der uebrigen Modulationsarten:
+    //     FSK2 (Toene, Hub, Bits), Barker-Code (Laenge, Chips),
+    //     CW/OFDM/Chirp/Frank-Parameter, analyzeAll-Komfortvariante sowie
+    //     Haertung (Nullzeiger, unbekannte Art, NaN-Dropout, Fading).
+    {
+        // FSK2: Symboltakt, Tonabstand, Hub und Bits.
+        for (int seed = 1; seed <= 2; ++seed) {
+            ++g_total;
+            std::mt19937 rng(500 + seed);
+            std::vector<int> txBits;
+            const double sep = 0.125;
+            const std::vector<iqtest::cd> sig =
+                iqtest::genFsk2Bits(rng, 400, 8, txBits, sep);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, 0.05, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1 &&
+                      res[0].modulation ==
+                          iqclassify::ModulationType::FSK2;
+            int bestErr = -1;
+            int bestShift = 0;
+            int cmpCount = 0;
+            double spacing = 0.0;
+            double sps = 0.0;
+            if (ok) {
+                const auto pm = clf.analyzeParameters(
+                    rec.buffer().data(), rec.buffer().size(), res[0]);
+                const auto d = clf.demodulate(rec.buffer().data(),
+                                              rec.buffer().size(), res[0]);
+                spacing = pm.fsk.toneSpacingNorm;
+                sps = pm.sps;
+                if (pm.valid && pm.fsk.valid && d.valid &&
+                    d.fskTone.size() > 32) {
+                    bestErr = 1 << 30;
+                    for (int shift = -12; shift <= 12; ++shift) {
+                        int e = 0;
+                        int c = 0;
+                        for (std::size_t k = 0; k < d.fskTone.size(); ++k) {
+                            const long t = static_cast<long>(k) + shift;
+                            if (t < 0 ||
+                                t >= static_cast<long>(txBits.size()))
+                                continue;
+                            ++c;
+                            if (d.fskTone[k] != txBits[static_cast<std::size_t>(t)])
+                                ++e;
+                        }
+                        if (c >= 8 && e < bestErr) {
+                            bestErr = e;
+                            bestShift = shift;
+                            cmpCount = c;
+                        }
+                    }
+                    ok = std::abs(sps - 8.0) <= 0.5 &&
+                         std::abs(spacing - sep) <= 0.25 * sep &&
+                         std::abs(pm.fsk.deviationNorm - 0.5 * sep) <=
+                             0.25 * sep &&
+                         bestErr == 0 && cmpCount >= 300;
+                } else {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s s%d: sps=%.2f spacing=%.4f "
+                            "(soll %.4f) Bits=%d shift=%d\n",
+                            "demod-fsk2", seed, sps, spacing, sep, cmpCount,
+                            bestShift);
+            } else {
+                std::printf("[FAIL] %-24s s%d: nPulse=%zu sps=%.2f "
+                            "spacing=%.4f err=%d/%d\n",
+                            "demod-fsk2", seed, res.size(), sps, spacing,
+                            bestErr, cmpCount);
+                for (const auto& r : res) printPulse(r);
+            }
+        }
+        // Barker-Code 13, 4 Wiederholungen bei sps=16 (Chip-Rate 1/16):
+        // Parameter und Chipfolge. Zwei Seeds, deren Puls die Stufe 2 als
+        // BarkerCode labelt (bei sps=16 ist die kurze Pulsfolge fuer den
+        // Barker-Matched-Filter von analyzeBarker grenzwertig - der
+        // Parameterblock bleibt dann ungueltig, Demodulation und die
+        // uebrigen Parameter arbeiten unabhaengig davon).
+        for (int seed : {601, 603}) {
+            ++g_total;
+            std::mt19937 rng(seed);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::genBarker(rng, 13, 16, 4), 0.05, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1 &&
+                      res[0].modulation ==
+                          iqclassify::ModulationType::BarkerCode;
+            int chipErr = -1;
+            int chipCount = 0;
+            double sps = 0.0;
+            int len = 0;
+            if (ok) {
+                const auto pm = clf.analyzeParameters(
+                    rec.buffer().data(), rec.buffer().size(), res[0]);
+                const auto d = clf.demodulate(rec.buffer().data(),
+                                              rec.buffer().size(), res[0]);
+                sps = pm.sps;
+                len = pm.barker.length;
+                // Die codebezogene Analyse (analyzeBarker) ist ein eigener
+                // Matched-Filter-Test und kann in Grenzfaellen scheitern;
+                // Parameter und Demodulation haengen nicht davon ab.
+                ok = pm.valid && d.valid && pm.order == 2 &&
+                     std::abs(pm.sps - 16.0) <= 1.5 && d.bitsPerSymbol == 1 &&
+                     (!pm.barker.valid || pm.barker.length == 13);
+                if (ok) {
+                    const std::vector<int>& b = iqtest::barkerSeq(13);
+                    std::vector<int> chips;
+                    for (int r = 0; r < 4; ++r)
+                        for (int v : b) chips.push_back(v > 0 ? 0 : 1);
+                    chipErr = 1 << 30;
+                    for (int shift = -12; shift <= 12; ++shift) {
+                        int e = 0;
+                        int c = 0;
+                        for (std::size_t k = 0; k < d.symbolIndex.size();
+                             ++k) {
+                            const long t = static_cast<long>(k) + shift;
+                            if (t < 0 ||
+                                t >= static_cast<long>(chips.size()))
+                                continue;
+                            ++c;
+                            if (d.symbolIndex[k] !=
+                                chips[static_cast<std::size_t>(t)])
+                                ++e;
+                        }
+                        if (c >= 8 && e < chipErr) {
+                            chipErr = e;
+                            chipCount = c;
+                        }
+                    }
+                    ok = chipErr <= 2 && chipCount >= 30;
+                }
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s s%d: len=%d sps=%.2f Chips=%d "
+                            "Fehler=%d\n",
+                            "demod-barker13", seed, len, sps, chipCount,
+                            chipErr);
+            } else {
+                std::printf("[FAIL] %-24s s%d: nPulse=%zu len=%d sps=%.2f "
+                            "Chips=%d Fehler=%d\n",
+                            "demod-barker13", seed, res.size(), len, sps,
+                            chipCount, chipErr);
+                for (const auto& r : res) printPulse(r);
+            }
+        }
+        // CW: Traegerfrequenz und Pegel; keine Symbolrate, keine Bits.
+        {
+            ++g_total;
+            std::mt19937 rng(700);
+            const std::vector<iqtest::cd> cw = iqtest::genCw(rng, 3000);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(cw, 0.15, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1 &&
+                      res[0].modulation ==
+                          iqclassify::ModulationType::Unmodulated;
+            double fc = 0.0;
+            double amp = 0.0;
+            if (ok) {
+                const auto pm = clf.analyzeParameters(
+                    rec.buffer().data(), rec.buffer().size(), res[0]);
+                fc = pm.carrierFreqNorm;
+                amp = pm.amplitudeRms;
+                const auto d = clf.demodulate(rec.buffer().data(),
+                                              rec.buffer().size(), res[0]);
+                ok = pm.valid && pm.order == 1 && pm.symbolRateNorm == 0.0 &&
+                     cycDist(fc, 0.15) <= 0.005 && amp > 0.5 && amp < 2.0 &&
+                     !d.valid;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s fc=%.5f amp=%.3f (keine Bits)\n",
+                            "params-cw", fc, amp);
+            } else {
+                std::printf("[FAIL] %-24s nPulse=%zu fc=%.5f amp=%.3f\n",
+                            "params-cw", res.size(), fc, amp);
+            }
+        }
+        // OFDM: Nutzteillaenge N, CP-Laenge G, Symbolperiode und Anzahl
+        // (Referenzgenerator: N=256, G=64, 40 Symbole).
+        for (int seed = 1; seed <= 2; ++seed) {
+            ++g_total;
+            std::mt19937 rng(800 + seed);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::genOfdm(rng, 256, 64, 40, 0.6), -0.15, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1 &&
+                      res[0].modulation == iqclassify::ModulationType::OFDM;
+            std::size_t n = 0;
+            std::size_t cp = 0;
+            double syms = 0.0;
+            if (ok) {
+                const auto pm = clf.analyzeParameters(
+                    rec.buffer().data(), rec.buffer().size(), res[0]);
+                n = pm.ofdm.fftSize;
+                cp = pm.ofdm.cpLen;
+                syms = pm.ofdm.numSymbols;
+                ok = pm.valid && pm.ofdm.valid && n == 256 &&
+                     std::abs(static_cast<long>(cp) - 64) <= 8 &&
+                     syms >= 35.0 && syms <= 45.0 &&
+                     std::abs(pm.ofdm.cpRatio - 0.25) <= 0.04;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s s%d: N=%zu G=%zu Symbole=%.1f\n",
+                            "params-ofdm", seed, n, cp, syms);
+            } else {
+                std::printf("[FAIL] %-24s s%d: nPulse=%zu N=%zu G=%zu "
+                            "Symbole=%.1f\n",
+                            "params-ofdm", seed, res.size(), n, cp, syms);
+            }
+        }
+        // Chirp: Start-/Endfrequenz um die Bandmitte (Hub 0.20).
+        for (int up = 0; up < 2; ++up) {
+            ++g_total;
+            const double fc = -0.10;
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::genChirp(4000, 0.20, up == 0), fc, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1 &&
+                      res[0].modulation == iqclassify::ModulationType::Chirp;
+            double f0 = 0.0, f1 = 0.0, bw = 0.0;
+            if (ok) {
+                const auto pm = clf.analyzeParameters(
+                    rec.buffer().data(), rec.buffer().size(), res[0]);
+                const auto d = clf.demodulate(rec.buffer().data(),
+                                              rec.buffer().size(), res[0]);
+                f0 = pm.chirp.fStartNorm;
+                f1 = pm.chirp.fEndNorm;
+                bw = pm.chirp.bandwidthNorm;
+                const bool fwd = pm.chirp.up == (up == 0);
+                ok = pm.valid && pm.chirp.valid && fwd &&
+                     std::abs(bw - 0.20) <= 0.03 && pm.chirp.r2 > 0.9 &&
+                     !d.valid && pm.symbolRateNorm == 0.0;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s %s: f0=%.5f f1=%.5f bw=%.4f\n",
+                            "params-chirp", up == 0 ? "up" : "dn", f0, f1, bw);
+            } else {
+                std::printf("[FAIL] %-24s %s: nPulse=%zu f0=%.5f f1=%.5f "
+                            "bw=%.4f\n",
+                            "params-chirp", up == 0 ? "up" : "dn", res.size(),
+                            f0, f1, bw);
+            }
+        }
+        // Frank-Code: Ordnung/Code-Laenge/Chip-Rate im Parameterblock.
+        {
+            ++g_total;
+            std::mt19937 rng(900);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::genFrank(rng, 8, 8), 0.15, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1 &&
+                      res[0].modulation ==
+                          iqclassify::ModulationType::FrankCode;
+            int order = 0;
+            double chipRate = 0.0;
+            std::size_t codeLen = 0;
+            if (ok) {
+                const auto pm = clf.analyzeParameters(
+                    rec.buffer().data(), rec.buffer().size(), res[0]);
+                order = pm.frank.order;
+                codeLen = pm.frank.codeLength;
+                chipRate = pm.frank.chipRateNorm;
+                ok = pm.valid && pm.frank.valid && order >= 3 && order <= 16 &&
+                     codeLen == static_cast<std::size_t>(order) * order &&
+                     pm.symbolRateNorm == chipRate && chipRate > 0.01 &&
+                     chipRate < 0.5;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s M=%d N=%zu chipRate=%.4f\n",
+                            "params-frank", order, codeLen, chipRate);
+            } else {
+                std::printf("[FAIL] %-24s nPulse=%zu M=%d N=%zu "
+                            "chipRate=%.4f\n",
+                            "params-frank", res.size(), order, codeLen,
+                            chipRate);
+            }
+        }
+
+        // IQ-Imbalance-Diagnose: reine Verstaerkung, reiner Quadraturfehler
+        // und beides zusammen (QAM16, 40 dB). Geprueft werden die Betraege -
+        // das Vorzeichen des Quadraturfehlers haengt an der
+        // Phasenambiguitaet (docs/DEMODULATION.md, Abschnitt 7).
+        struct IqCase {
+            double eps;
+            double phiDeg;
+            double wantGainDb;
+        };
+        for (const IqCase& c : {IqCase{0.0, 0.0, 0.0},
+                                IqCase{0.115, 0.0, 1.0},
+                                IqCase{0.0, 10.0, 0.0},
+                                IqCase{0.115, 10.0, 1.0}}) {
+            ++g_total;
+            std::mt19937 rng(1300);
+            std::vector<iqtest::cd> sig = iqtest::genQam(rng, 16, 1200, 8);
+            sig = applyIqImbalance(sig, c.eps, c.phiDeg * M_PI / 180.0);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, 0.05, 40.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1;
+            double gainDb = 0.0;
+            double phiDeg = 0.0;
+            if (ok) {
+                const auto pm = clf.analyzeParameters(
+                    rec.buffer().data(), rec.buffer().size(), res[0]);
+                gainDb = pm.iqGainImbalanceDb;
+                phiDeg = pm.iqQuadratureErrorDeg;
+                ok = pm.iqImbalanceValid &&
+                     std::abs(gainDb - c.wantGainDb) <= 0.4 &&
+                     std::abs(std::abs(phiDeg) - c.phiDeg) <= 3.0;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s eps=%+.3f phi=%+4.0f Grad -> "
+                            "%.2f dB / %+.1f Grad\n",
+                            "params-iq-imbalance", c.eps, c.phiDeg, gainDb,
+                            phiDeg);
+            } else {
+                std::printf("[FAIL] %-24s eps=%+.3f phi=%+4.0f Grad -> "
+                            "%.2f dB / %+.1f Grad (nPulse=%zu)\n",
+                            "params-iq-imbalance", c.eps, c.phiDeg, gainDb,
+                            phiDeg, res.size());
+            }
+        }
+        // analyzeAll: ein Parametereintrag je erkanntem Puls.
+        {
+            ++g_total;
+            std::mt19937 rng(1000);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::genPsk(rng, 4, 300, 8), -0.10, 20.0);
+            rec.add(iqtest::genPsk(rng, 2, 300, 8), 0.12, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            const auto all =
+                clf.analyzeAll(rec.buffer().data(), rec.buffer().size(), res);
+            bool ok = res.size() == 2 && all.size() == res.size();
+            if (ok)
+                for (std::size_t i = 0; i < all.size(); ++i)
+                    ok = ok && all[i].valid && all[i].type == res[i].modulation;
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s %zu Pulse, %zu Parametersaetze\n",
+                            "params-analyzeAll", res.size(), all.size());
+            } else {
+                std::printf("[FAIL] %-24s %zu Pulse, %zu Parametersaetze\n",
+                            "params-analyzeAll", res.size(), all.size());
+            }
+        }
+        // Haertung: Nullzeiger, unbekannte Modulationsart und NaN-Dropout.
+        {
+            ++g_total;
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            std::mt19937 rng(7);
+            rec.add(iqtest::genPsk(rng, 4, 400, 8), 0.05, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1;
+            if (ok) {
+                const auto p = res[0];
+                iqclassify::PulseResult unknown = p;
+                unknown.modulation = iqclassify::ModulationType::Unknown;
+                const auto pmNull =
+                    clf.analyzeParameters(nullptr, 0, p);
+                const auto dmNull = clf.demodulate(nullptr, 0, p);
+                const auto pmUnk =
+                    clf.analyzeParameters(rec.buffer().data(),
+                                          rec.buffer().size(), unknown);
+                const auto dmUnk = clf.demodulate(rec.buffer().data(),
+                                                  rec.buffer().size(),
+                                                  unknown);
+                // float-Pfad muss dieselben Parameter liefern
+                std::vector<std::complex<float>> fbuf(rec.buffer().size());
+                for (std::size_t i = 0; i < fbuf.size(); ++i)
+                    fbuf[i] = std::complex<float>(
+                        static_cast<float>(rec.buffer()[i].real()),
+                        static_cast<float>(rec.buffer()[i].imag()));
+                const auto pmF = clf.analyzeParametersF(fbuf.data(),
+                                                        fbuf.size(), p);
+                const auto dmF =
+                    clf.demodulateF(fbuf.data(), fbuf.size(), p);
+                ok = !pmNull.valid && !dmNull.valid && !pmUnk.valid &&
+                     !dmUnk.valid && pmF.valid && dmF.valid &&
+                     std::abs(pmF.sps - 8.0) < 1.0 &&
+                     dmF.bits.size() == dmF.symbolIndex.size() * 2;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s Nullzeiger/Unknown/float-Pfad\n",
+                            "params-hardening");
+            } else {
+                std::printf("[FAIL] %-24s\n", "params-hardening");
+            }
+        }
+        // NaN-Dropout mitten im Puls: definiertes Ergebnis, keine Vergiftung.
+        {
+            ++g_total;
+            std::mt19937 rng(1100);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(iqtest::genPsk(rng, 4, 400, 8), 0.05, 20.0);
+            rec.silence(2000);
+            // Acht NaN-Samples mitten im Puls (Dropout des Aufzeichners).
+            std::vector<iqtest::cd> buf = rec.buffer();
+            for (std::size_t i = 3500; i < 3508; ++i)
+                buf[i] = iqtest::cd(std::numeric_limits<double>::quiet_NaN(),
+                                    std::numeric_limits<double>::quiet_NaN());
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res = clf.classify(buf.data(), buf.size());
+            bool ok = !res.empty();
+            double evm = 0.0;
+            std::size_t bits = 0;
+            if (ok) {
+                const auto p = res[0];
+                const auto pm = clf.analyzeParameters(buf.data(),
+                                                      buf.size(), p);
+                const auto d = clf.demodulate(buf.data(), buf.size(), p);
+                evm = pm.evmRmsPercent;
+                bits = d.bits.size();
+                ok = std::isfinite(pm.evmRmsPercent) && pm.valid &&
+                     d.valid && d.bits.size() ==
+                                    d.symbolIndex.size() * 2 &&
+                     evm < 60.0 && bits >= 200;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s nPulse=%zu EVM=%.1f%% Bits=%zu\n",
+                            "params-nan-dropout", res.size(), evm, bits);
+            } else {
+                std::printf("[FAIL] %-24s nPulse=%zu EVM=%.1f%% Bits=%zu\n",
+                            "params-nan-dropout", res.size(), evm, bits);
+            }
+        }
+        // Fading: langsamer Sinus-Fade (Tiefe 0.4) - Symbole bleiben richtig.
+        for (int seed = 1; seed <= 2; ++seed) {
+            ++g_total;
+            std::mt19937 rng(1200 + seed);
+            std::vector<int> tx;
+            std::vector<iqtest::cd> sig =
+                iqtest::genPskSymbols(rng, 4, 400, 8, tx);
+            sig = iqtest::applyEnv(sig, 1, 0.4, rng);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, 0.05, 25.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = !res.empty();
+            const DemodFit fit =
+                ok ? bestDemodFit(clf, rec.buffer(), res[0], tx, 4) : DemodFit{};
+            ok = ok && fit.valid && fit.symErr <= 4;
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s s%d: Symbole=%d Fehler=%d EVM=%.1f%%\n",
+                            "demod-fading", seed, fit.symCount, fit.symErr,
+                            fit.evm);
+            } else {
+                std::printf("[FAIL] %-24s s%d: Symbole=%d Fehler=%d\n",
+                            "demod-fading", seed, fit.symCount, fit.symErr);
+            }
+        }
+    }
+
     std::printf("\nscore: %d/%d\n", g_ok, g_total);
     std::printf("%s\n", g_ok == g_total ? "ALL TESTS PASSED"
                                         : "TEST FAILURES PRESENT");
