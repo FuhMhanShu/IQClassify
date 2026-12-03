@@ -1,0 +1,403 @@
+# Testszenarien und Qualitaetsmatrix
+
+Dieses Dokument beschreibt, **wie** IQClassify getestet wird, **warum** die
+Szenarien so gewaehlt sind, **welche** Grenzen dabei sichtbar werden und
+**welche** Mindestquoten die CI erzwingt. Es ergaenzt
+[`METHODOLOGY.md`](METHODOLOGY.md) (Verfahren) und
+[`API.md`](API.md) (Schnittstelle).
+
+## Zwei Suiten mit unterschiedlicher Aufgabe
+
+| Suite | Datei | Charakter | Ergebnis |
+|---|---|---|---|
+| Hauptsuite | `tests/test_main.cpp` | kuratierte Einzelfaelle, je Fall genau richtig/falsch | `iqclassify_tests` |
+| Qualitaetsmatrix | `tests/test_quality.cpp` | Szenariofamilien ueber Raster und Seeds, Quoten + Konfusionsmatrix | `iqclassify_quality` |
+
+    cmake -B build -DCMAKE_BUILD_TYPE=Release
+    cmake --build build
+    ctest --test-dir build --output-on-failure     # beide Suiten
+
+    ./build/iqclassify_tests       # Einzelfaelle, Exitcode 0/1
+    ./build/iqclassify_quality     # Matrix, Exitcode 0/1, Laufzeit ~3 s
+
+Beide Suiten sind deterministisch (feste Seeds, keine Uhrzeitabhaengigkeit)
+und laufen in der CI (`ctest`). Die Qualitaetsmatrix ist bewusst als
+**Gate** gebaut: sie schlaegt fehl, wenn eine Familie ihre Mindestquote
+unterschreitet.
+
+## Warum eine zweite Suite?
+
+Die Hauptsuite prueft je Fall **einen** Puls in einem sonst leeren Puffer
+mit 2000 Samples Stille auf jeder Seite, 20 dB SNR und einem festen Seed.
+Das ist der einfachste denkbare Fall. Die Praxis liefert etwas anderes:
+
+- Pulse sind **kurz** (einige hundert Samples statt einiger tausend),
+- Pulse treten als **Ketten** auf (Radar-Burst, PRF),
+- mehrere Pulse liegen **zeitgleich in Nachbarbaendern**,
+- Pegel unterscheiden sich um **10-30 dB**,
+- Rolloff/Oversampling weichen von der Kalibrierung ab,
+- die Frequenzlage liegt am **Bandrand** (DC, Nyquist).
+
+Durch diese Achsen entstehen Fehler, die ein einzelnes Szenario nicht
+zeigen kann. Genau solche Fehler wurden beim Bau der Matrix gefunden:
+
+1. **Kurze Pulse landeten als OFDM** (250-Sample-QPSK -> `OFDM`, 600-Sample-
+   QAM16 -> `OFDM`). Ursache: CV/PAPR der Stufe 1 wurden auf dem *Crop*
+   gemessen, und der Crop ist um die Segmentierungspolsterung
+   (`segMargin`, Blockraster) breiter als der Puls. Bei kurzen Pulsen ist
+   diese Stille-Polsterung ein grosser Anteil des Crops; CV und PAPR
+   wachsen dann mit der **Polsterbreite** statt mit der Modulation. Ein
+   OFDM-Fehlalarm war die Folge. Behoben durch die `*Core`-Merkmale
+   (Messung auf dem Puls-Support, siehe unten).
+2. **`bandwidthNorm > 1`** bei 2 dB SNR (gemessen 1.17): physikalisch
+   unmoeglich (Bandbreite kann die Abtastrate nicht ueberschreiten). Die
+   Low-SNR-Bruecke verschmilzt dort alle Bandlaeufe. Behoben durch Klemmung.
+3. **QAM16/64 mit 600 Samples -> OFDM**, aber **QAM16/12800 -> OFDM**: der
+   OFDM-Fallback hatte keinen CV-Gate, nur PAPR + Spektralglaette. QAM mit
+   Mehrpegel-Amplitude erreicht PAPR bis ~7.5 dB bei sehr glattem Spektrum.
+   Behoben durch zusaetzlichen CV-Gate im Fallback.
+
+Jeder dieser Punkte hat in der Matrix eine eigene Familie, die einen
+Rueckfall sofort sichtbar macht.
+
+## Aufbau der Matrix
+
+Jede **Familie** ist eine Szenariogruppe mit gemeinsamer physikalischer
+Fragestellung, einer Mindestquote und einer Begruendung im Code. Ein
+**Fall** ist eine konkrete Eingabe mit erwarteter Labelmenge.
+
+Bewertet wird:
+
+- **Labelmenge** (sortiert, z. B. `QPSK/Unmodulated`) statt Einzellabel -
+  damit faellt auch ein verschluckter oder zusaetzlicher Puls auf;
+- **Pulszahl** (exakt, ueber die Labelmenge),
+- **Lage** (samplegenauer Beginn, Sub-Bin-Mittenfrequenz) mit Toleranzen,
+- **Strukturvertrag** (`fc` in `[0,1)`, `0 < bw <= 1`, `0 <= conf <= 1`,
+  Fenster im Puffer, keine Ueberlappung, zeitlich sortiert),
+- **Fehlalarme** (Rauschen, Stille, DC, NaN/Inf muessen 0 Pulse liefern).
+
+Ausgabe: Familientabelle mit Quote/Ziel, **Konfusionsmatrix** (welche
+Klasse wird mit welcher verwechselt), Verteilung des Frequenzfehlers und
+die konkreten Fehlschlaege der verfehlten Familien.
+
+## Familien im Einzelnen
+
+Zahlen = gemessener Ist-Stand mit dem Stand dieses Commits (deterministisch
+reproduzierbar). Ziel = erzwungene Mindestquote.
+
+| # | Familie | Faelle | Ist | Ziel | Fragestellung |
+|---|---|---|---|---|---|
+| 1 | `einzelpuls` | 36 | 100 % | 97 % | Anker: 9 Standardklassen, SNR 20/15 dB, 2 Seeds |
+| 1b | `radarcodes` | 30 | 70 % | 60 % | Frank8/P1/Barker13 ueber SNR 20/15 dB und 5 Seeds |
+| 2 | `pulslaenge` | 32 | 100 % | 90 % | 8 Klassen x 600/1200/3200/8000 Samples |
+| 3 | `kurzpuls` | 12 | 92 % | 80 % | 250-450 Samples, PSK/QAM nie OFDM |
+| 4 | `pulskette` | 6 | 100 % | 80 % | 5 Pulse, PRI 700/1500/3000 |
+| 5 | `pulsabstand` | 14 | 100 % | 85 % | 2 Pulse, Zwischenraum 0..3000 Samples |
+| 5b | `pulsabstand-kurz` | 15 | 87 % | 70 % | dito, kurzer Puls (100 Symbole) |
+| 6 | `frequenzdichte` | 5 | 100 % | 90 % | zeitgleich QPSK+CW, Abstand 0.06..0.30 |
+| 7 | `pegel` | 5 | 100 % | 80 % | schwacher QPSK (-6..-24 dB) neben starkem CW |
+| 8 | `oversampling` | 40 | 100 % | 95 % | sps 4/6/8/12/16, Rolloff 0.20..0.30 |
+| 8b | `rolloff-grenze` | 20 | 85 % | 55 % | Rolloff 0.10/0.35 (ausserhalb der Kalibrierung) |
+| 9 | `lokalisierung` | 24 | 96 % | 90 % | fc-Fehler <= 0.005, Zeitlage <= 96 Samples |
+| 10 | `spektralrand` | 10 | 100 % | 90 % | fc 0/0.001/0.49/-0.49, zyklisches Band |
+| 11 | `low-snr` | 12 | 100 % | 75 % | 2-4 dB: Label + Strukturvertrag |
+| 12 | `invarianten` | 1 | 100 % | 100 % | Sortierung, Ueberlappung, Wertebereiche |
+| 13 | `fehlalarm` | 11 | 100 % | 100 % | Rauschen/Stille/DC/NaN -> 0 Pulse |
+| 14 | `konfiguration` | 4 | 100 % | 100 % | threads/float/upsample/channelize aequivalent |
+| 15 | `pufferrand` | 3 | 100 % | 100 % | Puls ab Sample 0 / bis Pufferende / Referenz |
+| 16 | `fading` | 18 | 67 % | 55 % | Huellkurven-Fading depth 0.5/0.7/0.9 (Grenzfall) |
+| 17 | `dc-offset` | 4 | 100 % | 100 % | DC 0.1/0.3 (zwei Pulse) und 0.5/1.0 (Puls ueberdeckt) |
+
+Summe: **302 Faelle**, **280 Treffer** (Ist-Stand).
+
+### 1 `einzelpuls` - der Anker
+
+Ein Puls, 2000 Samples Stille beidseitig, SNR 20 und 15 dB, zwei Seeds je
+Klasse. Diese Familie ist absichtlich streng (97 %): sie beschreibt keinen
+Grenzfall, sondern die Zusage "wenn ein Puls allein und sauber im Puffer
+liegt, wird er richtig benannt". Faellt sie, ist die Kalibrierung selbst
+defekt.
+
+Die Radar-Codes und die unteren SNR-Bereiche sind **nicht** Teil dieser
+Familie - dort liegen echte Grenzen, die eine eigene Familie (1b, 11)
+dokumentiert.
+
+### 1b `radarcodes` - Frank, P1, Barker13 ueber Seeds und SNR
+
+Polyphase-Codes und Barker-Folgen werden ueber die *Struktur* der
+Momentanfrequenz (Treppe) bzw. der Phasenfolge erkannt. Diese Struktur ist
+im Merkmalsraum schmalbandig:
+
+- 20 dB: 13/15 Faelle richtig (Barker13: 3/5, Frank8 und P1 je 5/5),
+- 15 dB: 8/15 Faelle richtig (Frank8 2/5, P1 4/5, Barker13 2/5).
+
+Die typischen Verwechslungen sind `FrankCode -> Chirp` (die Treppe wird als
+linearer Sweep gelesen), `BarkerCode -> BPSK` (die Folge ist bei wenigen
+Wiederholungen nicht von Zufalls-BPSK zu trennen) und `PCode -> FSK2`.
+
+Das ist eine **dokumentierte Grenze**: die Code-Erkennung ist ab ~15 dB
+nicht mehr seed-stabil. Die Familie friert den erreichten Stand ein
+(60 %), damit eine Verbesserung sichtbar wird und keine Verschlechterung
+unbemerkt bleibt.
+
+### 2 `pulslaenge` - Laengenabhaengigkeit
+
+Acht Klassen bei 600/1200/3200/8000 Samples, je 20 dB. Diese Familie ist
+der **Regressionstest fuer den Kurzpuls-/OFDM-Fehler**: mit dem alten
+Merkmalsbezug (Crop inkl. Polsterung) fielen 600-Sample-QAM16 und
+600-Sample-QAM64 auf `OFDM`, und 600/1200-Sample-OFDM fiel auf
+`Unknown`/`QAM64`.
+
+### 3 `kurzpuls` - 250 bis 450 Samples
+
+Unterhalb von ~50 Symbolen ist die **QAM-Ordnung** physikalisch nicht mehr
+sicher entscheidbar: das Levelgitter braucht Symbole, um sich zu zeigen.
+Deshalb gilt hier:
+
+- Detektion: genau **ein** Puls, richtige Frequenzlage,
+- Klasse: BPSK/QPSK/FSK2 exakt, QAM16 darf in eine QAM-Nachbarklasse
+  fallen (Ordnung unbestimmt),
+- **niemals** `OFDM` fuer einen PSK/QAM-Puls (das war der reale Fehler).
+
+### 4 `pulskette` - Radar-Burst
+
+Fuenf Pulse gleicher Klasse und Frequenz mit festem Pulsintervall
+(PRI 700/1500/3000). Geprueft wird die **exakte Pulszahl** - also dass
+weder ein Puls verschluckt noch ein Puls erfunden wird - und die Klassen.
+Mit dem alten Crop-basierten PAPR fiel der erste Puls einer Kette
+reproduzierbar auf `OFDM`/`FrankCode`, waehrend die spaeteren Pulse richtig
+waren: der Crop des ersten Pulses enthielt andere Anteile Stille. Genau
+solche Positionsabhaengigkeiten deckt diese Familie auf.
+
+### 5 / 5b `pulsabstand` - zwei Pulse, variabler Zwischenraum
+
+QPSK und CW in getrennten Baendern, Zwischenraum von 0 bis 3000 Samples.
+
+- Mit 200 Symbolen (1600 Samples) ist das Ergebnis in allen Abstaenden
+  stabil: zwei Pulse, beide richtig.
+- Mit 100 Symbolen (800 Samples) kippt der kurze Puls in etwa jedem
+  sechsten Fall auf `QAM64`/`QAM16`/`FSK2`, obwohl Detektion und Lage
+  stimmen. Ursache: spektraler Splatter des Nachbarn im Slice bei kleiner
+  Symbolzahl. Dokumentierte Grenze, eigene Familie mit 70 % Ziel.
+
+Direkt aneinanderliegende Pulse in **einem** Band werden bewusst zu einem
+Puls verschmolzen (`cropFadeMergeDb`, dokumentierte Grenze in
+`METHODOLOGY.md`); in getrennten Baendern bleibt die Trennung erhalten -
+das prueft diese Familie.
+
+### 6 `frequenzdichte` - zeitgleiche Pulse
+
+Zwei Pulse im selben Zeitfenster. Ab ~0.10 Mittenabstand werden beide
+Baender getrennt und beide Mittenfrequenzen auf 0.01 genau gefunden. Bei
+0.06 ueberlappen die belegten Baender (QPSK mit Rolloff 0.25 belegt rund
+±0.075); dort ist "ein Puls" die physikalisch richtige Antwort und wird
+als solche geprueft.
+
+### 7 `pegel` - Pegelunterschiede
+
+Der schwache QPSK-Puls ist 0 bis 24 dB schwaecher als der starke CW-Puls.
+Beide muessen erkannt und richtig benannt werden. Bei mehr als ~28 dB
+Pegelunterschied verschwindet der schwache Puls im Rauschboden des
+Nachbarbandes - das ist die dokumentierte Grenze der Bandtrennung.
+
+### 8 / 8b `oversampling`, `rolloff-grenze`
+
+Die Symboltakt-Suche und das Empfangs-RRC sind auf Rolloff ~0.22
+kalibriert.
+
+- Rolloff 0.20-0.30 (Familie 8): Klasse **und** Symboltakt stimmen
+  (|sps_est - sps| <= 0.15) fuer sps 4/6/8/12/16.
+- Rolloff 0.10 oder 0.35 (Familie 8b): die Klasse bleibt ueberwiegend
+  richtig, aber QPSK kippt bei 0.35 auf `QAM16` und der Symboltakt ist
+  unbrauchbar (das fest eingestellte Empfangsfilter passt nicht mehr). Der
+  Symboltakt wird hier deshalb **nicht** geprueft.
+
+### 9 `lokalisierung` - Zeit und Frequenz
+
+Sechs Klassen an vier Frequenzlagen (-0.30, 0, 0.22, 0.45). Geprueft
+werden `|fcRef - fc| <= 0.005`, `|t0 - t_wahr| <= 96 Samples` und
+`fc` in `[0,1)`. Gemessene Verteilung des Frequenzfehlers:
+Median 0.0013, p90 0.0038, Max 0.0065 (der Max-Fall ist der
+fehlgeschlagene Fall der Familie).
+
+Der Fehler ist bei Chirps systematisch richtungsabhaengig (Auf-Chirp
++0.002, Ab-Chirp -0.002 bei Hub 0.30): der Schwerpunkt des PSD wird von
+den Fresnel-Raendern des Chirp-Spektrums leicht verschoben. Bei starkem
+Rauschen (<= 2 dB) wird die Lage ungenau, weil die Low-SNR-Bruecke das
+Band verbreitert (siehe Familie 11).
+
+### 10 `spektralrand` - DC und Nyquist
+
+`fc = 0`, `0.001`, `0.49`, `-0.49`, `0.5` fuer CW und QPSK. Das Spektrum
+ist zyklisch; ein Band an der Naht darf nicht abgeschnitten werden, und
+`fcRef` muss zyklisch korrekt zurueckkommen (0.99 ist 0.01, nicht 0.99
+daneben). Geprueft wird der **zyklische** Abstand.
+
+### 11 `low-snr` - 2 bis 4 dB
+
+Die dokumentierte untere Grenze liegt bei ~2 dB. Auf Label-Ebene haelt sie
+(CW/Chirp 2 dB, QPSK/QAM16 4 dB, je 3 Seeds). Die **Verortung** wird dort
+ungenau; deshalb prueft diese Familie das Label und den
+**Strukturvertrag**:
+
+- `fcRef` in `[0,1)`,
+- `0 < bandwidthNorm <= 1` (die Klemmung verhindert die frueher
+  beobachteten 1.17),
+- `numSamplesFine > 0`, `snrDb` endlich.
+
+Die Positionstoleranz wird hier bewusst nicht geprueft - sie waere eine
+Luege.
+
+### 12 `invarianten` - Struktur der Ausgabe
+
+Zwoelf zufaellige Mehrpuls-Szenen (4 Pulse, wechselnde Klassen und
+Frequenzlagen). Fuer jeden gefundenen Puls gilt:
+
+- zeitlich sortiert,
+- keine Ueberlappung der feinen Fenster,
+- `startSampleFine + numSamplesFine <= n`,
+- `fcRef` in `[0,1)`, `0 < bw <= 1`, `conf` in `[0,1]`.
+
+Verletzungen sind immer Programmfehler (keine Grenzfallfrage) und werden
+mit 100 % erzwungen.
+
+### 13 `fehlalarm` - keine Pulse auf wertlosen Puffern
+
+Sechs Rauschlaengen (4k-16k Samples), digitale Stille, DC-Konstante,
+NaN/Inf-Puffer und Rauschen mit NaN-Sprenkeln muessen **exakt 0** Pulse
+liefern. Ein Klassifikator, der Pulse erfindet, erzeugt im Betrieb Arbeit,
+die niemand abarbeiten kann.
+
+### 14 `konfiguration` - Aequivalenz der Pfade
+
+Dieselbe Eingabe muss unabhaengig von der Konfiguration dieselben
+Ergebnisse liefern:
+
+- `threads = 1` gegen `threads = 4` (Parallelisierung der Kanaele),
+- `classify` (double) gegen `classifyF` (float),
+- kanalisierte Pipeline gegen `channelize = false` (Legacy-Pfad),
+- `upsample = 0` (automatisch) gegen `upsample = 1` (aus) bei einem
+  kurzen Puls.
+
+Ohne diese Zusage sind Messungen, Benchmarks und Fehlerberichte nicht
+vergleichbar.
+
+### 15 `pufferrand` - Puls am Blockrand
+
+Wer einen IQ-Strom blockweise verarbeitet, hat Pulse, die am Blockanfang
+oder -ende abgeschnitten sind. Ein Puls, der (teilweise) im Puffer liegt,
+muss erkannt und benannt werden; die fehlende Haelfte ist eine Eigenschaft
+des Blocks, nicht des Signals. Getestet: Puls ab Sample 0, Puls bis zum
+Pufferende, Puls in der Mitte als Referenz - in allen drei Faellen ein
+`QPSK`-Puls mit korrekter Lage.
+
+### 16 `fading` - Amplitudenschwankung (dokumentierte Grenze)
+
+Ein Puls mit schwankender Huellkurve bleibt durch den Fade-Merge *ein*
+Puls (Hauptsuite, Abschnitt 13). Die **Klassifikation** ist jedoch
+empfindlich: eine langsame, tiefe Amplitudenmodulation erzeugt dieselbe
+Huellkurven-Statistik wie ein flaechiges Signal (CV ~0.5, PAPR ~8 dB).
+Gemessen (20 dB, drei Huellkurven-Muster, Tiefe 0.5/0.7/0.9, QPSK und
+QAM16):
+
+- QPSK: 8/9 richtig (nur das langsame Sinus-Fading bei Tiefe 0.7 kippt auf
+  `OFDM`),
+- QAM16: 4/9 richtig (das Sinus-Muster kippt bei allen Tiefen, das
+  Gauss-Muster bei 0.7/0.9 auf `OFDM`).
+
+Das ist eine physikalische Mehrdeutigkeit der Huellkurve; aufzuloesen waere
+sie nur ueber die Konstellation (ein Fading-sicherer Konstellationsentscheid
+ist nicht Teil dieses Stands). Die Familie haelt den erreichten Stand
+(67 %) fest: eine Verbesserung wird sichtbar, eine Verschlechterung faellt
+auf.
+
+### 17 `dc-offset` - Gleichspannungsanteil
+
+Ein DC-Offset ist im Basisband ein unmodulierter Traeger bei `f = 0` und
+damit selbst ein Pulse (Klasse `Unmodulated`). Getestet:
+
+- DC 0.1/0.3 (relativ zur Signalamplitude): zwei Pulse, `QPSK` + `Unmodulated`,
+- DC 0.5/1.0: der DC-Anteil dominiert den Rauschboden und den Puls, es
+  werden 0 Pulse gemeldet (dokumentierte Grenze).
+
+In der Praxis sollte ein DC-Blocker vor der Klassifikation stehen; die
+Familie dokumentiert, was ohne ihn passiert.
+
+## Merkmalsbezug der OFDM-Gruppe (Kern der Kurzpuls-Korrektur)
+
+Die Stufe 1 entscheidet ueber `NoiseLike` (OFDM-Gruppe) mit
+Hüllkurven-CV und PAPR. Beides wird jetzt **auf dem Puls-Support**
+gemessen: zusammenhaengender Bereich oberhalb 25 % des Crop-Maximums -
+dieselbe Definition, die auch `startSampleFine`/`numSamplesFine` liefert.
+Der Support ist unabhaengig von der Polsterung und damit von der
+Pulslaenge.
+
+Gemessene Werte (20 dB, RRC alpha 0.25, sps 8; Support):
+
+| Signal | CV | PAPR |
+|---|---|---|
+| QPSK | 0.27-0.30 | 4.1-5.7 dB |
+| BPSK | 0.36-0.43 | 4.7-5.2 dB |
+| QAM16 | 0.38-0.41 | 4.6-6.7 dB |
+| QAM64 | 0.38-0.44 | 4.9-7.6 dB |
+| QAM256 | 0.40-0.43 | 5.3-7.2 dB |
+| FSK2 | 0.05-0.08 | 1.1-1.7 dB |
+| **OFDM** (nfft 256, cp 64) | **0.50-0.53** | **8.3-10.7 dB** |
+
+Daraus folgen die Gates `paprCoreDb > tPaprOfdmDb (7.0 dB)` **und**
+`cvCore > tCvOfdm (0.47)` - beide zusammen, in Stufe 1 **und** im
+OFDM-Fallback. Physikalische Begruendung: ein OFDM-Signal mit vielen
+Traegern hat eine komplexe Gauß-Verteilung der Hüllkurve (Rayleigh-Betrag:
+CV = 0.523, PAPR 8-11 dB); ein QAM-Signal mit RRC-Formung hat eine
+deutlich engere Verteilung. Die Trennung ist damit
+modulationsphysikalisch und nicht laengenabhaengig.
+
+## Was die Matrix nicht prueft (bewusst)
+
+- **QAM-Ordnung bei sehr kurzen Pulsen** (< ~50 Symbole): nicht
+  entscheidbar, wird als Nachbarklasse akzeptiert (Familie 3).
+- **Position bei <= 2 dB SNR**: das Band verschmilzt mit dem Rauschen; nur
+  der Strukturvertrag wird geprueft (Familie 11).
+- **Code-Erkennung unter 15 dB** fuer Frank/P/Barker: instabil, eigene
+  Familie mit ehrlicher Quote (1b).
+- **OFDM mit sehr kurzem zyklischem Praefix** (`nfft 128, cp 32`): der
+  CP-Test verlangt `tau >= 48`; solche Signale fallen auf `FSK2`. Die
+  Matrix verwendet die kalibrierte Parametrisierung (`nfft 256, cp 64`).
+- **Verschmelzung direkt aneinanderliegender Pulse in einem Band**: ist
+  gewollt (Fade-Merge) und in `METHODOLOGY.md` als Grenze dokumentiert.
+- **Tiefes, langsames Fading**: die Huellkurve wird dann mehrdeutig
+  (Familie 16); die Klasse kann auf `OFDM` kippen.
+- **Dominanter DC-Anteil** (>= 0.5 der Signalamplitude): der Puls wird
+  ueberdeckt (Familie 17); ein DC-Blocker vor der Klassifikation ist
+  empfehlenswert.
+
+## Neue Szenarien ergaenzen
+
+1. Familie im Abschnitt "Familien" von `tests/test_quality.cpp` anlegen:
+   Generator -> Puffer -> `classify` -> `f.add(name, erwartet, erhalten,
+   ok)`; `rep.confound(erwartet, erhalten)` fuer Einzelpuls-Faelle.
+2. In `main()` registrieren (Reihenfolge = Ausgabereihenfolge).
+3. Mindestquote **aus der Messung** ableiten (Ist-Wert minus Reserve,
+   typisch 5-15 Punkte) und im Code begruenden.
+4. Ist der Fall ein Grenzfall, gehoert er in eine eigene Familie mit
+   sprechendem Namen (`...-grenze`) statt in eine strenge Familie.
+5. Neue Grenze in der Tabelle oben und in `METHODOLOGY.md` dokumentieren.
+
+## Grenzen der Aussagekraft
+
+Alle Szenarien sind **simuliert** (RRC-geformte PSK/QAM, 2-FSK,
+Linear-Chirp, OFDM mit zyklischem Praefix, polyphase Codes, Barker). Reale
+Aufnahmen bringen zusaetzlich:
+
+- Mehrwegeausbreitung und frequenzselektives Fading,
+- Traegerfrequenzversatz mit Drift (Oszillator),
+- Phasenrauschen,
+- nicht-Gaußsches Rauschen (Impulse, Nachbarkanal),
+- Amplitudenbegrenzung (ADC/Clipping),
+- Pulsformen ausserhalb RRC (Rechteck, Gauss, benutzerdefiniert).
+
+Fuer diese Faelle ist die Matrix **kein** Nachweis, sondern eine
+Ausgangsbasis: die Familien (insbesondere `pegel`, `pulskette`,
+`frequenzdichte`) lassen sich mit aufgenommenen Signalen fuellen, ohne den
+Rahmen zu aendern. Ein Fading-Szenario existiert in der Hauptsuite
+(Abschnitt 13).

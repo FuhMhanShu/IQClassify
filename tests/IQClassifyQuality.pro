@@ -1,0 +1,42 @@
+# IQClassify - qmake-Projektdatei der Qualitaetsmatrix (Stresstestsuite).
+#
+#   qmake IQClassifyQuality.pro && make && ./iqclassify_quality
+#
+# Prueft Szenariofamilien ueber Raster und Seeds (Pulsketten, kurze Pulse,
+# Frequenzdichte, Pegel, Oversampling/Rolloff, Lokalisierung, Spektral-
+# raender, Low-SNR, Invarianten, Fehlalarme, Pfadaequivalenz) und erzwingt
+# je Familie eine Mindestquote. Siehe docs/TESTSZENARIEN.md.
+#
+# Kompiliert die Bibliotheksquellen direkt hinein (kein Link-Schritt gegen
+# eine zuvor gebaute Bibliothek noetig).
+
+TARGET      = iqclassify_quality
+TEMPLATE    = app
+CONFIG     += console c++17
+CONFIG     -= app_bundle
+QT         -= core gui
+
+HEADERS += \
+    SignalGenerator.hpp \
+    ../include/iqclassify/iqclassify.hpp \
+    ../include/iqclassify/Types.hpp \
+    ../include/iqclassify/Config.hpp \
+    ../include/iqclassify/Dsp.hpp \
+    ../include/iqclassify/PulseSegmenter.hpp \
+    ../include/iqclassify/BandExtractor.hpp \
+    ../include/iqclassify/Channelizer.hpp \
+    ../include/iqclassify/FeatureExtractor.hpp \
+    ../include/iqclassify/Classifier.hpp \
+    ../third_party/pocketfft/pocketfft_hdronly.h
+
+SOURCES += \
+    SignalGenerator.cpp \
+    test_quality.cpp \
+    ../src/Dsp.cpp \
+    ../src/PulseSegmenter.cpp \
+    ../src/BandExtractor.cpp \
+    ../src/Channelizer.cpp \
+    ../src/FeatureExtractor.cpp \
+    ../src/Classifier.cpp
+
+INCLUDEPATH += . ../include ../third_party/pocketfft

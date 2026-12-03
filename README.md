@@ -48,15 +48,28 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
   Symbol-Schnittstelle fuer PSK und FSK2 bereit.
 - Klassenkapselung: eine Fassade (`ModulationClassifier`), alle
   Schwellwerte konfigurierbar (`ClassifierConfig`).
-- Deterministische Testsuite ohne externes Testframework: 136 Szenarien
-  aus der Qualitaetsmatrix (SNR-Raster, Oversampling, Frequenzlagen,
-  Chirp-Varianten, Pulslaengen, Mehrpuls, Seed-Streuung) plus
-  Haertungsfaelle (Nullzeiger, leere und NaN-beladene Eingaben,
-  Dropouts im Puls).
+- Deterministische Testsuite ohne externes Testframework: 206 Szenarien
+  (SNR-Raster, Oversampling, Frequenzlagen, Chirp-Varianten, Pulslaengen,
+  Mehrpuls, Seed-Streuung, Radar-Codes) plus Haertungsfaelle (Nullzeiger,
+  leere und NaN-beladene Eingaben, Dropouts im Puls).
+- Zusaetzlich eine **Qualitaetsmatrix** (`iqclassify_quality`) als
+  Stresstestsuite: 20 Szenariofamilien mit 302 Faellen ueber Raster und
+  Seeds, je Familie eine erzwungene Mindestquote, Konfusionsmatrix und
+  Fehlerverteilung im Report (Pulsketten, kurze Pulse, Frequenzdichte,
+  Pegelunterschiede, Oversampling/Rolloff, Lokalisierung, Spektralraender,
+  Low-SNR, Invarianten, Fehlalarme, Pfadaequivalenz, Pufferrand, Fading,
+  DC-Offset). Details und die dokumentierten Grenzen:
+  [docs/TESTSZENARIEN.md](docs/TESTSZENARIEN.md).
+- Envelope-Merkmale der OFDM-Gruppe werden auf dem **Puls-Support**
+  gemessen (ohne die Crop-Polsterung). Damit sind CV/PAPR unabhaengig von
+  Pulslaenge und Polsterung; kurze PSK/QAM-Pulse landen nicht mehr
+  faelschlich in der OFDM-Gruppe.
 - Robust gegen Amplitudenschwankungen (Fading): Ein Puls mit schwankender
   Amplitude bleibt durch Fade-Merge ein Puls (solange der Einbruch nicht
-  bis auf den Rauschboden faellt), inkl. korrekter Klassifikation und
-  Lokalisierung.
+  bis auf den Rauschboden faellt) und wird korrekt lokalisiert. Die
+  *Klassifikation* ist bei tiefem, langsamem Fading eingeschraenkt (die
+  Huellkurve wird mehrdeutig, die Klasse kann auf OFDM kippen) - siehe
+  docs/TESTSZENARIEN.md, Familie 16.
 - Haertung der Eingabepfade: NaN/Inf-Samples verhalten sich wie
   Schweigephasen und vergiften weder FFT-Fenster noch Statistiken
   (siehe docs/METHODOLOGY.md).
@@ -65,7 +78,12 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 
     cmake -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build
-    ctest --test-dir build        # Testsuite (Option IQCLASSIFY_BUILD_TESTS)
+    ctest --test-dir build        # beide Suiten (Option IQCLASSIFY_BUILD_TESTS)
+
+Einzeln:
+
+    ./build/iqclassify_tests      # Einzelfaelle (206 Szenarien)
+    ./build/iqclassify_quality    # Szenarienmatrix (20 Familien, ~3 s)
 
 ## Bauen mit qmake
 
@@ -76,6 +94,7 @@ Testsuite:
 
     cd tests
     qmake IQClassifyTests.pro && make && ./iqclassify_tests
+    qmake IQClassifyQuality.pro && make && ./iqclassify_quality
 
 Einbindung in ein qmake-Konsumentenprojekt:
 
@@ -181,6 +200,7 @@ Klassifikationsergebnissen erzeugt (aus dem Repo-Root):
 
 - `docs/REQUIREMENTS.md` Anforderungen und Leistungsumfang
 - `docs/METHODOLOGY.md` Methodik, Schwellwerte, Validierung, Grenzen
+- `docs/TESTSZENARIEN.md` Testszenarien, Qualitaetsmatrix, Grenzen
 - `docs/MODULATIONEN.md` klassifizierbare Modulationsarten mit Bildern
 - `docs/API.md`   Programmierschnittstelle
 
@@ -188,7 +208,8 @@ Klassifikationsergebnissen erzeugt (aus dem Repo-Root):
 
     include/iqclassify/   oeffentliche Header (Schirmheader: iqclassify.hpp)
     src/                  Implementierung
-    tests/                 Testsuite (Signalgeneratoren, Szenarien)
+    tests/                 Testsuiten (Signalgeneratoren, Einzelfaelle,
+                           Qualitaetsmatrix)
     tools/                 Bildgenerator fuer die README-Bilder (docs/images/)
     third_party/pocketfft/ vendorte FFT (BSD-3-Klausel, Max-Planck-Gesellschaft)
     docs/                  Doku (Anforderung, Methodik, API) und Bilder (images/)

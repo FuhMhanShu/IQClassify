@@ -164,7 +164,21 @@ Basisband-Slice des Pulses (Zeitfenster der feinen Lage):
 ## Phase 2: Merkmale
 
 Auf jedem (Band, Crop):
-- Hüllkurve: CV, PAPR, fenstergemitteltes PAPR (Fenster 16).
+- Hüllkurve: CV, PAPR, fenstergemitteltes PAPR (Fenster 16) - sowohl über
+  den ganzen Crop als auch (**maßgeblich für die OFDM-Gruppe**) über den
+  Puls-Support. Der Crop ist um die Segmentierungspolsterung
+  (`segMargin`, Blockraster) breiter als der Puls; diese Polsterung ist
+  Stille bzw. Rauschen. Bei kurzen Pulsen ist sie ein großer Anteil des
+  Crops, und CV/PAPR wachsen dann mit der relativen Polsterbreite statt mit
+  der Modulation (ein 250-Sample-QPSK-Puls erreichte CV 1.19 / PAPR 6.5 dB
+  und landete als OFDM). Der Support ist der zusammenhängende Bereich
+  oberhalb 25 % des Crop-Maximums - dieselbe Definition, die auch die feine
+  Zeitlage (`startSampleFine`/`numSamplesFine`) liefert. Auf dem Support
+  gemessen sind die Maße längen- und polsterunabhängig:
+  QPSK CV 0.27-0.30 / PAPR 4.1-5.7 dB, BPSK 0.36-0.43 / 4.7-5.2 dB,
+  QAM16/64/256 0.38-0.44 / 4.6-7.6 dB, FSK2 0.05-0.08 / 1.1-1.7 dB,
+  OFDM 0.50-0.53 / 8.3-10.7 dB (komplexe Gauß-Verteilung: Rayleigh-Betrag,
+  CV 0.523).
 - Trägerkohärenz carrCoh = |mean(z * e^{-j*2pi*f_res*t})| / mean(|z|):
   Ein reiner Ton hält den Wert nahe 1, jede Modulation mittelt den Zeiger
   weg. Entscheidend ist die vorherige Entfernung des Restträgers
@@ -201,7 +215,12 @@ Reihenfolge (jede Regel schließt ab):
    > 0.06 cycles/sample); gefalteter Chirp (Saegezahn) analog mit
    r² > 0.50 je Haelfte: Frequenz-Pfad.
 5. FSK: mindestens 2 f_inst-Moden mit Konzentration > 0.55.
-6. Flächig: fenstergemitteltes PAPR > 6 dB und CV > 0.40 (OFDM-Gruppe).
+6. Flächig: PAPR auf dem Puls-Support > 7 dB und CV auf dem Support
+   > 0.47 (OFDM-Gruppe). Beide Bedingungen zusammen trennen die
+   Rayleigh-Hüllkurve des OFDM von der engeren Verteilung von QAM mit
+   RRC-Formung; die Messung auf dem Support macht das Kriterium
+   unabhängig von Pulslänge und Crop-Polsterung. Zusätzlich darf keine
+   klare 2-PSK-Faltung vorliegen (BPSK/Barker).
 7. sonst: Phasen-Pfad.
 
 ## Phase 4: Stufe 2
@@ -220,8 +239,11 @@ Phasen-Pfad (PSK/QAM/OFDM):
    Zufallsspitzen sitzen auf abfallenden Rücken). Bei Reinheit >= 0.95
    akzeptiert, sonst dieselbe Lag +-4 in beiden Puls-Slices bestätigt
    (Halbseiten-Konsistenz).
-2. OFDM-Fallback: fenstergemitteltes PAPR > 6 dB bei glattem Spektrum
-   (Flachheit < 2.5 + 1.5 dB).
+2. OFDM-Fallback: PAPR auf dem Puls-Support > 7 dB **und** CV auf dem
+   Support > 0.47 bei glattem Spektrum (Flachheit < 2.5 + 1.5 dB). Der
+   CV-Gate ist auch hier nötig: QAM16/64/256 mit Mehrpegel-Amplitude
+   erreichen PAPR bis ~7.5 dB bei ähnlich glattem Spektrum (Flachheit
+   0.5-1.5 dB), bleiben aber unter CV 0.44.
 3. Symboltiming: Symbolratlinie im zyklischen Leistungsspektrum
    (Kandidatenbereich Bandbreite/1.5 bis /1.05), parabolische Interpolation
    und Sub-Bin-Verfeinerung über die zyklische Kohärenz (biasfrei; ein
@@ -257,12 +279,37 @@ Jeder genannte Wert steht in `ClassifierConfig` (include/Config.hpp) und
 ist dort mit seiner Bedeutung kommentiert. Eine Änderung erfordert eine
  erneute Validierung gegen die Testsuite.
 
+## Validierung II: Qualitaetsmatrix (Stresstestsuite)
+
+Die Hauptsuite prüft kuratierte Einzelfälle; die Qualitaetsmatrix
+(`tests/test_quality.cpp`, `iqclassify_quality`) prüft Szenariofamilien über
+Raster und Seeds und erzwingt Mindestquoten in der CI. Aktueller Stand:
+**20 Familien, 302 Fälle, 280 Treffer**. Die Familien und die Begründung
+jeder Mindestquote stehen in
+[`TESTSZENARIEN.md`](TESTSZENARIEN.md).
+
+Die Matrix hat drei reale Fehler aufgedeckt und abgesichert:
+
+1. Kurze Pulse (250-600 Samples) wurden als `OFDM` gemeldet, weil CV/PAPR
+   auf dem gepolsterten Crop gemessen wurden (siehe Phase 2). Behoben durch
+   die Support-basierten Merkmale.
+2. `bandwidthNorm > 1` (1.17) bei 2 dB SNR, weil die Low-SNR-Brücke alle
+   Bandläufe verschmilzt. Behoben durch Klemmung auf (0, 1].
+3. QAM16/64/256 kippten bei langen Pulsen auf `OFDM`, weil der
+   OFDM-Fallback keinen CV-Gate hatte. Behoben.
+
+Dokumentierte Grenzen aus der Matrix (eigene Familien mit ehrlicher Quote,
+keine "grünen" Erwartungen): Radar-Codes (Frank/P/Barker) sind ab ~15 dB
+nicht seed-stabil; QAM-Ordnung ist unter ~50 Symbolen nicht entscheidbar;
+Rolloff außerhalb 0.20-0.30 macht den Symboltakt unbrauchbar; bei ≤ 2 dB
+SNR stimmt das Label, nicht die Verortung.
+
 ## Validierung (Referenzimplementierung, C++ portiert ohne Änderungen)
 
 Die Referenzimplementierung führt die C++-Pipeline elementweise aus
 (äquivalente Arithmetik) und wurde gegen eine erweiterte Qualitätsmatrix
 aus 168 Szenarien gefahren. Die C++-Testsuite (tests/test_main.cpp,
-136 Szenarien) deckt den verifizierten robusten Bereich ab; jedes Szenario
+inzwischen 206 Szenarien) deckt den verifizierten robusten Bereich ab; jedes Szenario
 der Suite wurde in der Referenz über mindestens drei Seeds bestätigt.
 
 - Basiskalibrierung, SNR 20 dB, sps 8: 9/9 korrekt (BPSK, QPSK, FSK2,
