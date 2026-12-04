@@ -241,7 +241,15 @@ std::pair<double, double> rsFromCyclic(const std::vector<double>& env2,
         auto localScore = [&](long k) {
             std::vector<double> nb;
             nb.reserve(static_cast<std::size_t>(2 * win));
-            for (long j = k - win; j <= k + win; ++j) {
+            // Das Nachbarschaftsfenster muss im erweiterten K-Bereich
+            // [kLoW, kHiW) bleiben: sonst liest magW(j) unterhalb von kLoW
+            // (Indexunterlauf, mit ASan reproduzierbar bei kurzen Pulsen, wo
+            // win bis zu (kHi-kLo)/6 und kLoW nur kLo/2 ist) bzw. oberhalb
+            // von kHiW. Beide Grenzen sind reine Fensterraender; das Fenster
+            // wird dort verkuerzt, nicht aufgefuellt.
+            const long jLo = std::max(k - win, kLoW);
+            const long jHi = std::min(k + win, kHiW - 1);
+            for (long j = jLo; j <= jHi; ++j) {
                 if (std::abs(j - k) <= 1) continue;
                 nb.push_back(magW(j));
             }

@@ -277,7 +277,7 @@ gibt es fuer OFDM keine Bitdemodulation.
 
 ## 5. Robustheit - was die Kette leistet (mit Messwerten)
 
-Alle Zahlen aus der Testsuite (`iqclassify_tests`, Szenarien 25/26),
+Alle Zahlen aus der Testsuite (`iqclassify_tests`, Szenarien 28/29),
 sps = 8, 400 Symbole, RRC-Rolloff 0.25, Rauschbandbreite = Signalbandbreite.
 
 | Bedingung | Ergebnis |
@@ -293,6 +293,10 @@ sps = 8, 400 Symbole, RRC-Rolloff 0.25, Rauschbandbreite = Signalbandbreite.
 | langsames Fading (Tiefe 40 %, 25 dB) | 0 Symbolfehler (EVM 18 % - der Fading-Einbruch ist sichtbar, die Entscheidungen bleiben richtig) |
 | 8 NaN-Samples mitten im Puls | definiertes Ergebnis (Puls erkannt, EVM 10.8 %, Bits vollstaendig) |
 | FSK2 bei 20 dB | alle 399/400 Bits richtig, Tonabstand 0.129 statt 0.125 (3 %) |
+| IQ-Image 1 dB (eps = 0.115) | 0 Symbolfehler, EVM 6.8 %, MER 23.4 dB |
+| Quadraturfehler 10 Grad | 0 Symbolfehler, EVM 9.3 %, MER 20.6 dB |
+| Traegerdrift 1 rad ueber den Puls | 0 Symbolfehler, EVM 8.2 %, MER 21.7 dB |
+| Traegerdrift 3 rad ueber den Puls | 35 von 390 Symbolen falsch (Grenze, EVM 18.7 %) |
 
 Weitere Eigenschaften:
 
@@ -304,6 +308,30 @@ Weitere Eigenschaften:
   Dropouts ziehen weder Phase noch Frequenz weg.
 * **Deterministisch** - gleiche Eingabe, gleiches Ergebnis (keine
   Zufallszahlen, keine Thread-Abhaengigkeit).
+
+### 5.1 Zusammenspiel mit den Empfaenger-Korrekturstufen
+
+`classify` kann melden, dass eine Korrekturstufe das Signal fuer die
+*Klassifikation* ersetzt hat (`correctionDrift`, `correctionEcho`,
+`correctionImageReject`). Die Parameter- und Demodulations-API arbeitet
+bewusst **nicht** auf diesen Kopien, sondern schneidet den Puls wie jede
+andere Auswertung neu aus dem Originalpuffer:
+
+* die Ergebnisse bleiben reproduzierbar und unabhaengig davon, welche
+  Korrekturheuristik gerade angesprungen ist (keine doppelte Korrektur),
+* der Demodulator schaetzt Verstaerkung und Phase je Puls ohnehin neu,
+  die Stoerungen sind also Teil des Modells und nicht des Vorfilters,
+* die Flags sind damit ein **Qualitaetssignal** fuer den Anwender: sie
+  sagen, dass der Puls gestoert war - nicht, dass die Symbole unbrauchbar
+  sind (Messwerte oben: 1 dB IQ-Image und 10 Grad Quadraturfehler kosten
+  keine Symbole).
+
+Die Grenze liegt dort, wo die Stoerung selbst entscheidungsrelevant wird:
+bei 3 rad Traegerdrift ueber den Puls kippen 9 % der Symbole, weil die
+Nachregelung eine konstante Restphase annimmt und keine Chirp-artige
+Drift. Wer solche Pulse erwartet, nimmt `decisionDirected = true`
+(Voreinstellung), prueft `evmRmsPercent`/`merDb` und nutzt
+`correctionDrift` als Hinweis, die Aufnahme zu wiederholen.
 
 ---
 
@@ -461,7 +489,7 @@ Gleichanteil, waehrend der Puls selbst im Slice auf 0 Hz liegt.
 
 ## 10. Tests
 
-Die Szenarien 25 und 26 in `tests/test_main.cpp` pruefen:
+Die Szenarien 28 und 29 in `tests/test_main.cpp` pruefen:
 
 * Parameter (Ordnung, Symboltakt, Traeger, Symbolzahl) und Symbole/Bits
   gegen die **gesendete** Folge - mit einer vom Test unabhaengig

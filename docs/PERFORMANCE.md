@@ -41,6 +41,52 @@ Spärliche Puffer profitieren stärker vom Energie-Gate der Detektion:
 - **SNR-Schätzung ohne `std::set`** (`estimateSnrFlat`): Byte-Markierung O(nft)
   statt O(Bänder × Breite × log) pro Aufruf.
 
+## Kosten des Impuls-Begrenzers
+
+Der Impuls-Begrenzer (`despike`, siehe
+[`METHODOLOGY.md`](METHODOLOGY.md)) laeuft je Segment und braucht einen
+gleitenden Median ueber die Huellkurve (`despikeWin` = 4, also 9 Samples
+Fenster, `O(n * w log w)` pro Segment).
+
+Messung (522 400 Samples, 62 Pulse, `threads=1`, Median aus 3 Laeufen):
+
+| Modus | Zeit | Durchsatz |
+|---|---:|---:|
+| `despike = false` | 229,8 ms | 2,27 MS/s |
+| `despike = true` (Default) | 244,9 ms | 2,13 MS/s |
+
+→ **+6,6 %** Laufzeit. Die Kosten sind pro Segment, nicht pro Puffer: bei
+duennen Puffern (wenige, lange Pulse) faellt der Anteil hoeher aus, bei
+vielen kurzen Pulsen niedriger. Wer die Laufzeit gegen die Stoerfestigkeit
+abwaegen will, kann den Begrenzer abschalten; die Testsuite deckt beide
+Zustaende ab (Abschnitt 26 vergleicht sie bitgenau).
+
+## Kosten der Empfaengerstufen (Drift, zyklische Evidenz, Echo)
+
+Die Empfaengerstufen aus [`METHODOLOGY.md`](METHODOLOGY.md) sind teils
+erheblich und waren der Grund fuer zwei Entwurfsentscheidungen. Messung auf
+dem 2-Mio-Sample-Benchmark (`./build/iqclassify_benchmark`, Zeile
+`2000000 250`, Median aus mehreren Laeufen):
+
+| Stufe | Kosten | Konsequenz |
+|---|---:|---|
+| Zyklische Evidenz (Q_2/Q_4), **unbedingt** | **+80 %** (12 ms -> 21.7 ms) | bedarfsgesteuert ausgewertet: laeuft nur, wenn sie die Entscheidung aendern kann -> **keine** messbaren Kosten mehr |
+| Mehrweg-Entzerrung | **+27 %** (300 ms -> 410 ms) | **standardmaessig aus** (`echoEqualize = false`): kein messbarer Gewinn |
+| Traegerdrift-Autofokus | +2-3 % | bleibt an (nur bei unbefriedigendem Ergebnis, Hub begrenzt) |
+| Burst-Fusion | < 1 % | bleibt an (Gruppierung und Summen, keine FFT) |
+| Impuls-Begrenzer | +6.6 % | siehe oben |
+
+Der Vergleich mit dem Stand vor den Empfaengerstufen ergibt damit **keinen**
+Laufzeitverlust: die Einsparung durch die bedarfsgesteuerte zyklische Evidenz
+(und die abgeschaltete Echo-Stufe) kompensiert Autofokus, Fusion und
+Begrenzer.
+
+**Lehre fuer den Entwurf**: eine Stufe, die "immer" laeuft, muss ihren Preis
+wert sein. Bei beiden teuren Stufen war das nicht der Fall - die zyklische
+Evidenz ist ihren Preis wert, aber nur in den Faellen, in denen sie
+entscheidet; die Echo-Entzerrung ist ihren Preis nicht wert. Beides ist
+gemessen, nicht geschaetzt.
+
 ## Einordnung
 
 - **Skalierung ~linear (O(n))**: ab ~100k Samples konstant ~5 MSamples/s.

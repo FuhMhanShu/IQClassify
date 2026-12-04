@@ -9,6 +9,29 @@ Verallgemeinerung: alle Frequenzen sind fraktional zur Abtastrate (fs = 1).
 Die Pipeline läuft in fünf Phasen, beginnend mit der spektralen
 Kanalisierung.
 
+Ueberblick ueber die Reihenfolge, einschliesslich der Empfaengerstufen, die
+das Signal *vor* der Merkmalsberechnung veraendern koennen (jede gesetzte
+Korrektur wird im Ergebnis protokolliert, siehe `PulseResult`):
+
+```
+Puffer
+  -> Kanalisierung                       (adaptiv um die Energiebereiche)
+  -> Impuls-Begrenzer (despike)          je Segment
+  -> Phase 0  Pulssegmentierung          Energie, Bruecken fuer Aussetzer
+  -> Phase 1  Banddetektion + Extraktion Sweep-Bruecke, Basisband-Slice
+  -> Phase 2  Merkmale
+  -> Phase 3  Stufe 1 (grobe Klasse)
+  -> Phase 4  Stufe 2 (Modulationsart)   inkl. zyklischer Evidenz (Q_2/Q_4,
+                                         bedarfsgesteuert) und IQ-Bildkorrektur
+     |- Rueckfall Traegerdrift-Autofokus (nur wenn unbefriedigend)
+     |- Rueckfall Mehrweg-Entzerrung     (Opt-in, Default aus)
+  -> Lokalisierung (Zeit, Frequenz)
+  -> Nachbearbeitung: Nebenemissionen, Zwillinge
+  -> Sortierung (dokumentierter Vertrag)
+  -> Burst-Fusion                        (Zusatzinformation, aendert die
+                                         Einzelentscheidung nicht)
+```
+
 ## Kanalisierung (erster Schritt, vor Phase 0)
 
 Das Spektrum des ganzen Puffers wird nicht gleichverteilt, sondern adaptiv
@@ -34,6 +57,286 @@ Puls (z. B. Chirp mit Hub 0.40) in einem einzigen Kanal und wird nicht in
 Kanal-Fragmente zerlegt. Die öffentliche Schnittstelle
 (`Channelizer::channelize`) liefert die Kanal-Basisbänder direkt.
 
+## Empfaengerfunktion: Impuls-Begrenzer (vor Phase 0)
+
+Ein Zuend-, ESD- oder Schaltimpuls ist ein bis wenige Samples langer
+Ausreisser und **nicht bandbegrenzt**. Er verfaelscht gleichzeitig drei
+Dinge: die Huellkurvenstatistik (CV/PAPR, also die OFDM-Entscheidung), das
+Spektrum (Bandbreite, Bandaufteilung, SNR) und die Momentanfrequenz
+(Chirp-Entscheidung). Gemessen ohne Gegenmassnahme (9 Standardklassen,
+4 Impulse der Breite 4 mit dreifachem Effektivwert, 20 dB SNR): **1 von 18
+Faellen** wurde richtig klassifiziert (QPSK -> QAM256, Frank8 -> Chirp,
+FSK2 -> zwei Pulse).
+
+`detail::despike` laeuft deshalb **je Segment vor der Banddetektion** (also
+vor allem, was analytisch aus dem Zeitsignal folgt) und interpoliert I und Q
+linear zwischen den Nachbarn eines kurzen Laufs. Das ist die physikalisch
+richtige Rekonstruktion: das Nutzsignal ist bei sps >= 4 ueberabgetastet,
+ein Stoerimpuls von wenigen Samples liegt also innerhalb seiner Bandbreite,
+und ein Empfaenger-Blanker macht genau diese Interpolation. Sie erhaelt
+Betrag **und** Phase - ein blosses Herunterziehen des Betrags laesst die
+(vom Impuls bestimmte) Phase stehen und zerstoert bei PSK/QAM genau die
+Information (gemessen: Barker13 und Frank8 brachen damit zusammen).
+
+Ein Lauf wird nur korrigiert, wenn **alle** Bedingungen halten:
+
+| Bedingung | Zweck | Wert |
+|---|---|---|
+| `env[i] > despikeRatio * median(env)` | Ausreisser gegen den lokalen Median | 3.0 |
+| Lauf <= `despikeMaxRun` | breite Ausreisser sind ein *anderes Signal*, kein Impuls | 8 Samples |
+| `runMax > despikeRatio * nbMax` | Plateau-Abgrenzung: ein geclippter Verlauf hat **ausserhalb** des Laufs dieselbe Amplitude | - |
+| Schulter-Symmetrie | der Lauf steht *mitten* im Signal, nicht an einer Pulsflanke | 0.25 (-12 dB) |
+| Umgebung ueber dem Rauschboden | reine Rauschspitzen sind keine Impulse | +6 dB |
+
+Die **Schulter-Symmetrie** ist die nichttiviale Bedingung. Eine Pulsflanke
+sieht fuer das Median-Kriterium genauso aus wie ein Ausreisser (die
+Fensterhaelfte ausserhalb des Pulses zieht den Median nach unten), hat aber
+zwei voellig ungleiche Schultern: Signal davor, Rauschen danach. Ohne diese
+Bedingung wurde bei einem 280-Sample-Barker-7 die fallende Flanke als Impuls
+"repariert" (Interpolation vom letzten Puls- auf das erste Rauschsample) und
+der Code zerstoert: `BarkerCode` -> `BPSK`.
+
+Gemessen wird die Schulter als **Maximum ueber je `despikeWin` Samples** vor
+und hinter dem Lauf, nicht als einzelner Nachbarwert - ein einzelner
+Nachbar kann selbst Teil des Impulses oder ein Fading-Einbruch sein. Mit
+Einzelwert-Schultern und -6 dB brachen die Impulsstoerungen von 36/36 auf
+18/36 ein; mit Fenstermaximum und -12 dB bleiben sie vollstaendig erhalten,
+waehrend eine Pulsflanke (Schultern ~30 dB auseinander) unangetastet bleibt.
+
+Die **Rauschboden-Bedingung** verhindert, dass der Begrenzer Rauschen
+"repariert". In Rauschen ueberschreiten rund 0.2 % der Samples das Dreifache
+des lokalen Medians (Rayleigh: `P(|n| > 3*med) = exp(-9 ln2) = 0.002`). Das
+ist statistisch normal und darf nicht angetastet werden: gemessen kippte
+genau daran ein Barker-7-Puls (Konfidenz 0.79 -> 0.90, aber falsche Klasse),
+nachdem zwei *Rausch*spitzen im Segmentvorlauf interpoliert worden waren.
+Nur wenn die Umgebung des Laufs mindestens `despikeFloorDb` (6 dB) ueber dem
+Amplituden-Rauschboden des Puffers (`sqrt(noiseFloor)`) liegt, ist der Lauf
+ein Stoerimpuls **auf** einem Puls.
+
+Wirkung (9 Standardklassen, 2 Seeds, 20 dB, Ziel: genau ein Puls mit
+richtigem Label): 133/216 (62 %) ohne Begrenzer, **162/216 (75 %)** mit
+Begrenzer; die beiden Impulsarten gehen von 1/18 bzw. 5/18 auf **18/18**.
+Kosten: +6.6 % Laufzeit (gemessen, 522k Samples, 62 Pulse, threads=1:
+229.8 ms -> 244.9 ms), weil pro Segment ein gleitender Median ueber die
+Huellkurve laeuft.
+
+**Dokumentierte Grenzen**:
+- besteht der Puffer ausschliesslich aus Signal (kein Stilleanteil),
+  schaetzt `noiseFloor` den Boden aus dem Signal selbst; dann unterbleibt
+  die Impulsreparatur (kein Schaden, aber auch kein Nutzen),
+- ein Impuls direkt an der Pulsflanke (innerhalb `despikeWin` Samples) wird
+  bewusst nicht repariert, weil er von der Flanke nicht unterscheidbar ist,
+- ein *breiter* Stoerimpuls (> `despikeMaxRun`) bleibt stehen: er ist von
+  einem zweiten Emitter im selben Band nicht zu unterscheiden.
+
+## Empfaengerfunktion: Traegerdrift-Autofokus (nach Phase 4, als Rueckfall)
+
+Ein Oszillator, der waehrend des Pulses einschwingt, ein Sprung der
+Frequenzsynthese oder die Doppler-Rate eines bewegten Ziels erzeugen eine
+*lineare Frequenzrampe* ueber den Puls. Fuer die Klassifikation ist sie
+verheerend, obwohl ihr Hub winzig ist: bei BPSK/QPSK ist der Empfaenger auf
+einen **konstanten** Traeger kalibriert, die Phasenfaltung `f2`/`f4` bricht
+ein, und der Puls faellt auf "konstanter Modulus ohne Faltstruktur"
+(`Unknown`). Gemessen (9 Standardklassen, 20 dB, 4 Seeds): mit Hub 0.001 sinkt
+die Trefferquote von 96 % auf 67 %, mit Hub 0.004 auf 50 % — BPSK/QPSK/QAM64/CW
+gehen dabei vollstaendig verloren (0/4).
+
+Warum man die Rampe nicht einfach per Regressionsgerade schaetzt: die
+Steigung der Momentanfrequenz ist *strukturell* zu ungenau. Der Rauschboden
+der Kleinste-Quadrate-Steigung liegt bei etwa 5e-7 Zyklen/Sample²; ueber 3700
+Samples ergibt das eine akkumulierte Phase von
+
+```
+pi * 5e-7 * 3700^2  ~ 21 rad
+```
+
+also viele volle Umdrehungen. Eine Korrektur auf dieser Basis wuerde das
+Signal **zerstoeren**. Der Empfaenger braucht die Rate auf etwa 5e-10 genau.
+
+`detail::autofocusChirpRate` findet sie kohaerent, ohne die Phase zu
+entpacken:
+
+1. **Dezimieren** auf hoechstens 256 Punkte (erlaubt, weil das Guetemass ein
+   *Verhaeltnis* von Summen ist; die Skalierung der Rate muss dabei mit
+   `stride²` korrigiert werden, sonst sucht der Autofokus an der falschen
+   Stelle).
+2. **Guetemass** `focusMetric` = Maximum der zyklischen Momente 2. und 4.
+   Ordnung (siehe naechster Abschnitt). Es ist genau dann maximal, wenn
+   Resttraeger *und* Chirprate entfernt sind: BPSK wird ueber Q_2 scharf,
+   QPSK/QAM ueber Q_4.
+3. **Grobraster** in der Rate, Schrittweite feiner als `1/n²` (die Hauptkeule
+   des Guetemasses ist nur etwa `1/n²` breit; mit Schrittweite `1/n²` blieb
+   die Haelfte der gedaempften BPSK-Pulse unentzerrt, Kohaerenz 0.35..0.64
+   statt 0.99). Das Raster wird um **0** zentriert, *nicht* um die
+   LS-Schaetzung — die streute gemessen bis 4.6e-6 und lag damit daneben.
+4. **Bisektion** (12 Schritte) auf der Hauptkeule.
+
+Eingriff (in `processSlice`): der Rueckfall laeuft nur, wenn das Ergebnis
+unbefriedigend ist (`Unknown` oder Score < `autofocusMinConf`) und nur fuer
+Pulse ab 64 Samples. Er entfernt zuerst denselben Resttraeger, den die
+Merkmalsextraktion bestimmt (die zyklische Kohaerenz ist gegen eine
+*konstante* Phasendrehung invariant, nicht gegen einen Resttraeger: bei m = 4
+loescht ein Resttraeger von 1e-4 ueber 3700 Samples bereits 1.5 Umlaeufe des
+Terms y^4 aus). Danach wird die gefundene Rate auf das **unveraenderte**
+Signal angewandt, die Merkmale werden neu berechnet, und das Ergebnis wird nur
+ersetzt, wenn es besser ist (Score, und nicht `Unknown`).
+
+Gemessen ueber die Stoerachsen (12 Klassen, 4 Seeds): Hub 0.001 von 32 auf 42
+Treffer, Hub 0.004 von 24 auf 39; BPSK und QPSK sind danach jeweils 4/4.
+
+**Dokumentierte Grenze**: der Autofokus wirkt auf *konstantmodulierte*
+Signale voll und auf amplitudenmodulierte (QAM) nur teilweise — QAM64 unter
+Hub 0.004 bleibt bei 2/4 (Verwechslung mit QAM256). Unmodulated (CW) kann
+nicht profitieren, weil der Ton-Pfad vor Stufe 2 abkuerzt.
+
+## Zyklostationaere Evidenz (Q_2/Q_4)
+
+Das zyklische Moment m-ter Ordnung
+
+```
+Q_m = max_f | sum_n s[n]^m * exp(-j*2*pi*f*n) | / sum_n |s[n]|^m
+```
+
+misst direkt die **Konstellationssymmetrie**: es ist 1 fuer ein Signal, dessen
+m-te Potenz eine Spektrallinie hat (BPSK: s² ist reell, CW: s selbst),
+und ~0 fuer amplituden- und phasenverteilte Konstellationen. Das Maximum ueber
+`f` macht das Mass invariant gegen Resttraeger, Phasendrehung,
+Amplitudenskalierung und Taktfehler. Gemessen bei 20 dB:
+
+| Klasse | Q_2 | Q_4 |
+|---|---|---|
+| BPSK | 0.95 | 0.97 |
+| QPSK | 0.12 | 0.63 |
+| QAM16 | 0.15 | — |
+| QAM64 | 0.16 | 0.29 |
+| CW | 0.99 | — |
+
+Die Trennung ist gross, deshalb wirkt Q_2/Q_4 als **zusaetzliche** Evidenz
+neben der Phasenfaltung (die auf den entpackten Phasen arbeitet und einen
+sauber entfernten Resttraeger sowie intakte Symbolgrenzen braucht):
+
+* BPSK-Evidenz: `Q_2 > tCyc2` (0.55), zusaetzlich `k42 > tCycK42Min` (1.2) —
+  ohne das Kumulanten-Gate wuerde CW (k42 ~ 1) als BPSK gelten.
+* QPSK-Evidenz: `Q_2 < tCyc2Low` (0.35) **und** `Q_4 > tCyc4` (0.50) **und**
+  konstante Huellkurve. Ohne das Huellkurven-Gate wurde geclipptes QAM256
+  (Q_2 = 0.16, Q_4 = 0.29, k42 ~ 1.4) als QPSK gemeldet (gemessen: 4/4 -> 0/4
+  unter Clip 0 dB und Kompression).
+
+**Aufwand (wichtig)**: jedes Moment kostet ein FFT ueber die ganze Pulslaenge.
+Unbedingt berechnet kostete das gemessen **80 % der Gesamtlaufzeit** des
+2-Mio-Sample-Benchmarks (12 ms -> 21.7 ms). Die Auswertung ist deshalb
+**bedarfsgesteuert**: sie laeuft nur, wenn das Moment die Entscheidung
+ueberhaupt aendern kann — d. h. wenn der Zweig nicht schon durch die
+Phasenfaltung entschieden ist und `k42` im PSK-Bereich liegt. Die Bedingungen
+sind exakt die der Entscheidungszweige; es aendert sich kein Ergebnis, nur der
+Aufwand (gemessen: kein Laufzeitunterschied mehr zum Stand vor der Stufe).
+
+## Empfaengerfunktion: IQ-Bildkorrektur (in der QAM-Ordnungsbestimmung)
+
+Eine Verstaerkungs-/Phasenabweichung zwischen I- und Q-Zweig ist eine
+*widely-lineare* Verzerrung `y = x + alpha*conj(x)`: das Spiegelbild des
+negativen Frequenzanteils liegt dann im Band. Fuer die
+ordnungsbestimmende Konstellation (QAM >= 16, rotationssymmetrisch) ist
+`alpha` direkt messbar und exakt herausrechenbar:
+
+```
+alpha = E[y^2] / (2 * E[|y|^2]),     y' = (y - alpha*conj(y)) / (1 - |alpha|^2)
+```
+
+Der Faktor 2 ist wesentlich: fuer eine zirkulaere Konstellation
+(`E[x^2] = 0`) gilt `E[y^2] = 2*alpha*E[|x|^2]`. Der naheliegende Schaetzer
+`E[y^2]/E[|y|^2]` liefert also den **doppelten** Koeffizienten, und die
+Korrektur fuegt ein Bild ein statt es zu entfernen (gemessen: QAM16 unter
+IQ-Imbalance fiel dadurch von 4/4 auf 1/4).
+
+Der *Stichproben*-Wert von `E[y^2]` ist selbst bei ideal zirkulaerem Signal
+nicht null, sondern streut mit ~1/sqrt(N) (rund 0.05 bei 400 Symbolen).
+Deshalb wird erst ab `qamImageMinAlpha` (0.12) korrigiert — ohne diese
+Schwelle verschiebt die Korrektur auch saubere Signale und die
+Ordnungsentscheidung kippt (gemessen: QAM16 unter IQ-Imbalance 4/4 -> 0/4,
+sauberes QAM64 4/4 -> 1/4). Gemessener Nutzen: IQ-Achse 39 -> 43 Treffer.
+
+## Empfaengerfunktion: Mehrweg-Entzerrung (Opt-in, standardmaessig AUS)
+
+Ein Echo ist ein zweiter Pfad mit Verzoegerung `d` und komplexem Pegel `c`:
+`h(z) = 1 + c*z^-d`. Im Empfaenger ist das eine Intersymbolinterferenz und
+zerstoert die Konstellation.
+
+**Schaetzung.** Die normierte Autokorrelation
+
+```
+r[k] = |sum_n y[n]*conj(y[n-k])| / sum_n |y[n]|^2
+```
+
+hat fuer ein bandbegrenztes moduliertes Signal nur innerhalb etwa einer
+Signalkohaerenzlaenge Energie; ein Echo erzeugt darueber hinaus einen Peak bei
+`k = d`. **Entzerrung**: die exakte Inverse des Zwei-Pfad-Kanals ist die
+geometrische Reihe `1/(1 + c*z^-d) = sum_m (-c)^m z^(-m*d)`, die fuer
+`|c| < 1` konvergiert (bei `|c| = 0.5` ist nach 6 Gliedern der Rest unter
+2 %). Das ist eine *nicht iterative*, deterministische FIR-Entzerrung (kein
+LMS/CMA) und damit reproduzierbar.
+
+**Zwei Tore, ohne die die Stufe schaedigt.** Der naheliegende Ansatz "nimm den
+groessten Peak" ist bei modulierten Signalen strukturell falsch, weil die
+Modulation *selbst* autokorreliert ist. Gemessen auf sauberen Signalen:
+
+| Signal | Peak | \|rho\| | Ursache |
+|---|---|---|---|
+| sps4-FSK2 | k = 3 | 0.526 | Pulsform-Hauptkeule |
+| barker-11 | k = 3 | 0.765 | Pulsform-Hauptkeule |
+| barker-7 (5 Perioden) | k = 56 | 0.766 | Code-Periode (7 Chips x 8) |
+
+Die Entzerrung beschaedigte diese Pulse (barker-7 -> QPSK, sps4-FSK2 -> QPSK,
+barker-11 verlor die Code-Erkennung). Zwei physikalisch hergeleitete Tore
+trennen Echo und Selbstaehnlichkeit:
+
+1. **Obere Schranke `echoMaxRho` (0.52)** aus der Zwei-Pfad-Algebra. Fuer
+   `y[n] = x[n] + c*x[n-d]` mit mittlerer Leistung `s²` und unkorreliertem `x`
+   gilt `r_y(d) = c*s²` und `E|y|² = s²*(1+|c|²)`, also
+
+   ```
+   |rho| = |c| / (1 + |c|^2)  <=  0.5        (Maximum bei |c| = 1)
+   ```
+
+   Ein Peak **oberhalb** von 0.5 kann daher kein Echo mit `|c| <= 1` sein — er
+   stammt zwangslaeufig aus der Selbstaehnlichkeit (wiederholter Code,
+   periodische Huellkurve).
+2. **Untere Schranke `echoCoherenceGap` (1.0)** aus der Fourier-Dualitaet.
+   Belegt ein Signal die Bandbreite `B`, so hat seine Autokorrelation ihr
+   erstes Minimum bei `k = 1/B` (Rechteck-PSD: `sin(pi*B*k)/(pi*B*k)`). Fuer
+   `k < 1/B` ist der Verlauf allein durch die Pulsform bestimmt und traegt
+   keine Kanalinformation. Bei den RRC-Pulsen der Suite (sps 8, alpha 0.25 ->
+   `B = 0.156`) ist das `d >= 7` Samples.
+
+**Modellwahl statt Einzelmaximum.** Der Pulsform-Peak ist typisch *groesser*
+als der Echo-Peak (rho(3) = 0.53 gegen rho(8) = 0.40), ein
+Einzelmaximum-Verfahren waehlt also immer die Pulsform. `estimateEchoCandidates`
+liefert deshalb alle plausiblen Kandidaten (lokale Maxima ausserhalb der
+Kohaerenzlaenge mit rho im Fenster, nach rho sortiert, deterministisch), und
+`processSlice` probiert bis zu `echoCandidates` (3) der Reihe nach durch; der
+erste, dessen Entzerrung das Ergebnis verbessert, wird genommen. Fuer den
+Lag, der das Maximum im Pulsform-Bereich hat, wird bewusst **nicht** auf den
+naechstbesten ausgewichen: bei einem P1-Code (M=8) wurde dadurch eine Korrektur
+auf einen zufaelligen Nebenpeak angewandt und die Subtyp-Erkennung fiel von
+3/3 auf 2/3.
+
+**Messung und Default.** Die Stufe *funktioniert* (der Test `corr-echo` und die
+Familie `empfaenger-korrektur` belegen, dass sie z. B. einen P1-Code unter
+Echo bei 20 Samples korrigiert), aber ihr Nutzen auf der Breite ist null:
+ueber 476 Pulse aller Stoerachsen feuerte sie dreimal (jeweils OFDM), und in
+allen drei Faellen war das Ergebnis ohne sie dasselbe. Zugleich kostet sie
+gemessen **27 % Laufzeit** (410 ms -> 300 ms auf dem 2-Mio-Benchmark). Sie ist
+deshalb **standardmaessig aus** (`echoEqualize = false`) und als Opt-in
+dokumentiert. Das ist dieselbe Vorgehensweise wie beim Begrenzungsmodell der
+QAM-Ordnung (siehe `qamClipModel`): die Mathematik steht, der gemessene
+Nutzen traegt den Default nicht.
+
+**Dokumentierte Grenze**: ein Echo von genau einer Symbollaenge ist
+grundsaetzlich nicht nachweisbar — es liegt innerhalb der
+Autokorrelations-Hauptkeule des Nutzsignals (rho = 0.974/0.938/0.880 bei Lag
+1/2/3, monoton fallend, kein lokales Maximum). Nur laengere Echos sind
+korrigierbar.
+
 ## Phase 0: Pulssegmentierung (Energie)
 
 - Blockenergie über 64-Sample-Fenster.
@@ -42,8 +345,26 @@ Kanal-Fragmente zerlegt. Die öffentliche Schnittstelle
   (Median <= 1e-20) werden übersprungen; sie würden den Boden auf null
   drücken.
 - Hysterese 8 dB (Ein) / 5 dB (Aus) über dem Boden, Sicherheitsrand 64
-  Samples, Mindestpuls 400 Samples. Direkt anschließende Segmente werden
-  verschmolzen (Flickerschutz).
+  Samples, Mindestpuls 400 Samples.
+- Die Detektion läuft intern auf dem **Blockraster** (`[startBlock,
+  endBlock)`) und wird erst nach dem Verschmelzen in Samples umgerechnet.
+  Nur so ist die Lücke zwischen zwei Segmenten exakt bekannt: auf dem
+  Raster ist sie `(startBlock - endBlock) * segWin`, unabhängig davon, ob
+  ein Sicherheitsrand am Pufferanfang abgeschnitten wurde.
+- **Aussetzer-Brücke**: Segmente mit einer physikalischen Lücke bis
+  `segBridgeSamples` (Default 256 Samples) werden verschmolzen. Ein kurzer
+  Einbruch bis auf den Rauschboden — ein Interferenz-Blanking, ein
+  Fading-Notch, ein ADC-Dropout — ist **kein Pulsende**; ungebrückt
+  entstehen aus einem Puls
+  mehrere Fragmente, die einzeln und dann falsch klassifiziert werden
+  (gemessen: ein 150-Sample-Loch in einem 4000-Sample-Chirp ergab
+  QAM256/Unknown/Chirp statt eines Chirps).
+- Die Mindestlänge (`minPulseLen`) wird **nach** dem Verschmelzen geprüft:
+  zwei 250-Sample-Fragmente eines gebrückten Pulses sind zusammen ein
+  gültiger Puls.
+- Die Brücke ist eine feste Länge, **keine Quote der Pulslänge**: eine
+  Quote würde bei langen Pulsen echte Pulsfolgen (PRI rund 1000 Samples)
+  verschmelzen.
 
 ## Phase 1: Banddetektion und Basisbandextraktion
 
@@ -56,7 +377,30 @@ zyklischen Koordinaten ab dem jeweils stillsten Bin.
 Bandkriterien: Flanke 12 dB, Peak 16 dB, Mittel 9 dB über Boden;
 Mindestbreite max(8, nft/512) Bins; Lücken <= max(4, nft/512) Bins
 verschmelzen. Schmale starke Bänder (Peak > Boden + 31 dB) umgehen die
-Breiten-Grenzen (CW-Ton).
+Breiten-Grenzen (CW-Ton). Eine Low-SNR-Brücke verschmilzt zwei Läufe,
+wenn das mittlere PSD in der Lücke noch mindestens 6 dB über dem Boden
+liegt (dort ist Signal, kein Rauschen).
+
+**Sweep-Brücke** (`chirpBandBridge`): Ein breiter Chirp durchläuft
+während des Pulses einen ganzen Frequenzbereich. Fällt er zwischendurch
+aus, fehlt im Max-Hold-Spektrum genau der Bereich, den der Sweep während
+des Aussetzers durchlaufen hätte. Die Lücke ist echtes Rauschen, die
+Low-SNR-Brücke greift also nicht, und der eine Emitter zerfällt in zwei
+frequenzbenachbarte Bänder (gemessen: 4000-Sample-Chirp, bw 0.40, ein
+150-Sample-Loch bei 10 dB SNR ergab drei Chirp-Pulse mit 0.21/0.05/0.13
+Bandbreite). Ein Sweep ist aber **zeitlich geordnet**: seine Mittenfrequenz
+wandert monoton. Eine kurze Zeit-Frequenz-Trajektorie (16 Hann-Block-FFTs,
+zirkulärer Leistungsschwerpunkt je Block, über den Rauschboden-
+Überschuss) misst genau das. Verschmolzen wird nur, wenn **alle** Kriterien
+zutreffen: genügend gültige Blöcke und gleichsinnige Schritte (ein
+einzelner Sprung zwischen zwei Emitterlagen zählt nicht), hoher Anteil
+gleichsinniger Schritte (0.70), Mindestdrift (2 % von `nft`) und kein
+Einzelschritt größer als die Hälfte der Drift. Zwei zeitgleiche Emitter
+in getrennten Bändern und eine Pulsfolge im selben Segment haben eine
+konstante Mittenfrequenz bzw. einen einzigen Sprung und bleiben getrennt.
+Die Trajektorie wird nur gerechnet, wenn ein Segment mehr als ein Band hat;
+die Kosten (16 kurze FFTs) sind gegenüber der Detektions-FFT
+vernachlässigbar.
 
 Satellitenverschmelzung: Phasen-/Frequenz-Keying erzeugt spektrale
 Satelliten etwa eine Symbolrate neben dem Hauptzipfel; tiefe Einbrüche
@@ -217,14 +561,37 @@ Auf jedem (Band, Crop):
   einem Chirp. Trennt weiterhin BPSK (Phasensprünge mitteln den Zeiger
   weg) vom unmodulierten Träger.
 - Momentanfrequenz: kontinuierliche Phase, Median-Restträger-Entfernung.
-- Chirp-Fit: lineare Regression auf der geglaetteten f_inst (`finstSm`,
-  gleitendes Mittel über ~n/32 Samples, O(n)) — robust gegen Ausreißer/
-  Entpackungsfehler bei stark verrauschtem f_inst; hüllkurven²-gewichtet,
-  mittlere 80 % des Pulses. Ausgabe: r², Hub/Bandbreite (`chirpSweep`)
-  und Hub absolut (`chirpSweepAbs`, greift wenn das Band die ganze
-  Segmentbreite umfasst, z. B. Fallback-Band bei niedrigem SNR).
-  Gefaltener Chirp (P3): Saegezahn-Erkennung (größter Abfall auf rohem
-  f_inst, Auslenkung aus geglaettetem), zwei lineare Haelften auf finstSm.
+- Chirp-Fit: **robuste Geradenanpassung** (`robustLineFit`, IRLS mit
+  Tukey-Biweight, c = 4.685, Skala = 1.4826 * MAD der Residuen) auf der
+  geglaetteten f_inst (`finstSm`, gleitendes **Mittel** über ~n/32
+  Samples, O(n)), hüllkurven²-gewichtet, mittlere 80 % des Pulses.
+  Phasen-Entpackungssprünge, kurze Frequenz-Einbrüche und
+  Amplituden-Notches (dort ist die Phase Zufall) bekommen Gewicht 0, statt
+  die Gerade zu verbiegen. Ausgabe: r² (nur auf den Inliern, |Residuum| <=
+  3 sigma), Hub/Bandbreite (`chirpSweep`), Hub absolut (`chirpSweepAbs`,
+  greift wenn das Band die ganze Segmentbreite umfasst, z. B. Fallback-Band
+  bei niedrigem SNR) und die **Stützmasse** `chirpInliers` (Anteil der
+  Inlier an der gewichteten Gesamtmasse).
+  - Warum ein gleitendes Mittel und kein Medianfilter: bei niedrigem SNR
+    liegt die Momentanfrequenz oft nahe der Faltgrenze (Phaseninkremente
+    dicht bei +-pi), die Werte häufen sich also an den Rändern. Ein
+    Median bildet dann nicht den Erwartungswert, sondern verschiebt das
+    ganze Kurvenprofil; gemessen brach das r² eines 0.40-Chirps bei 2 dB
+    dadurch von 0.86 auf 0.58 ein. Der Mittelwert ist erwartungstreu,
+    einzelne Ausreißer fängt der robuste Fit ab.
+  - Was `chirpInliers` **nicht** leistet (Messung): FSK2, Frequenz-Treppen
+    (Frank/P1/P2) und OFDM haben trotzdem ~1.00, weil die MAD-Skala des
+    robusten Fits eine Zwei-Lagen-Streuung als „normal“ ansieht. Diese
+    Signale trennt das r² (bei 20 dB gemessen: Frank8 0.24–0.26, FSK2
+    0.01–0.04, CW 0.00–0.05, OFDM ~0.00, QPSK 0.05–0.07), unterstützt
+    vom Hub. Der Inlieranteil verlangt, dass die Gerade den **Großteil des
+    Pulses** erklärt (bei gestörten Chirps gemessen 0.76–0.99; sechs
+    Notches à 160 Samples in 4000 Samples sind 24 % zerstörte Masse).
+  Gefaltener Chirp (P3): Sägezahn-Erkennung über die größte positive
+  Auslenkung der geglaetteten f_inst gegen den globalen robusten
+  Geradenfit (eine Gerade hat dort nur Rauschen, eine Faltung die halbe
+  Sprunghöhe); beide Hälften werden ebenfalls robust gefittet, und ihre
+  Inlieranteile gehen mit ein.
 - f_inst-Moden: Histogramm (24 Bins, nur Hüllkurve > 0.4 * Mittel;
   Randnormalisierung /3 wie Referenz), zusammenhängende Bins über 35 % des
   Maximums bilden eine Mode; Konzentration der Masse um die Top-2-Moden.
@@ -238,9 +605,15 @@ Reihenfolge (jede Regel schließt ab):
    Bandbreite; der Splatter benachbarter Pulse darf einen CW-Puls nicht in
    die Phasenanalyse drängen.
 3. Schmalband (<= 14 Bins): Frequenz-Pfad.
-4. Chirp: r² > 0.65 und (Hub > 0.50 der Bandbreite ODER Hub absolut
-   > 0.06 cycles/sample); gefalteter Chirp (Saegezahn) analog mit
-   r² > 0.50 je Haelfte: Frequenz-Pfad.
+4. Chirp: r² > 0.55 **und** Stützmasse >= 0.70 und (Hub > 0.50 der
+   Bandbreite ODER Hub absolut > 0.06 cycles/sample); gefalteter Chirp
+   (Sägezahn) analog mit r² > 0.50 je Hälfte: Frequenz-Pfad. Das
+   zusätzliche R²-Kriterium ist die Stützmasse: ein robust gefitteter
+   Zwei-Ton-Puls darf nicht als Gerade durchgehen. Das R² wurde von 0.65
+   auf 0.55 gesenkt, weil ein Chirp mit mehreren Einbrüchen durch die
+   Glättung Bestimmtheitsmaß verliert, obwohl die Steigung (und damit
+   der Hub) robust stimmt (gemessen 0.53–0.63 bei bw 0.40, 6 dB SNR und
+   vier Einbrüchen à 0.25).
 5. FSK: mindestens 2 f_inst-Moden mit Konzentration > 0.55.
 6. Flächig: PAPR auf dem Puls-Support > 7 dB und CV auf dem Support
    > 0.47 (OFDM-Gruppe). Beide Bedingungen zusammen trennen die
@@ -300,6 +673,168 @@ Phasen-Pfad (PSK/QAM/OFDM):
 
 OFDM-Gruppe (flächiges Signal): OFDM mit konfidenzabhängiger Entscheidung.
 
+## Nachbearbeitung der Pulsliste (transiente Nebenemissionen)
+
+Ein Frequenz-Einbruch im Puls (Phasenrücklauf, Kerbfilter-Einschwingen,
+Interferenz-Auslöschung) erzeugt für wenige Samples ein Signal auf einer
+ganz anderen Frequenz. Die Banddetektion arbeitet mit Max-Hold und sieht es
+mit vollem Pegel, also entsteht ein eigenes Band, ein eigener Slice und ein
+zweiter „Puls“ — gemessen z. B. `Chirp/Unknown` bei einem Chirp mit
+zwei Einbrüchen.
+
+`suppressNestedTransients` (nach der Pulsliste, in beiden Pfaden) entfernt
+einen Puls, wenn er **gleichzeitig**
+
+1. mindestens `nestedSuppressDb` (2 dB) leiser ist als ein anderer Puls,
+2. höchstens `nestedMaxLenFrac` (25 %) von dessen Länge hat und
+3. zu mindestens `nestedOverlapFrac` (80 %) in dessen **grober**
+   (Segment-/Crop-)Zeitlage liegt.
+
+Alle drei Bedingungen sind nötig, weil jede für sich eine echte Szene
+zerstört: nur Pegel würde den schwachen Puls der Pegel-Familie
+verschlucken, nur Länge den Kurzpuls neben einem langen Puls, nur
+Überdeckung die zeitgleichen Emitter in getrennten Bändern. Die
+Längenbedingung ist die tragende (skalenfrei, gilt in beide Richtungen);
+der Pegelabstand ist nur eine Eindeutigkeitsbedingung, weil die
+SNR-Schätzung je Band selbst auf 1–2 dB genau ist. Die grobe Zeitlage
+statt der feinen ist Absicht: die feine Lage ist eine Hüllkurven-Schwelle
+und liegt bei Einbrüchen bis zu mehrere hundert Samples neben der groben.
+
+**Dokumentierte Grenze**: ein echter zweiter Sender, der nur während eines
+Viertels eines anderen Pulses, zu mindestens 80 % in dessen Zeitfenster und
+nicht stärker als dieser sendet, wird als Nebenemission verworfen.
+
+### Zeitgleiche Doppeldetektionen (Zwillinge)
+
+Die Banddetektion ist ein Spektrum-Verfahren: sie kennt keine Zeit. Ein
+stark gestoerter Puls (Clipping, 2-Bit-Quantisierung, sehr kurze
+Impulsstoerungen, Intermodulation mit einem starken Nachbarton) hat im
+Max-Hold-Spektrum mehrere Beulen mit tiefen Einbruechen. Der
+Satelliten-Merge fasst sie nur zusammen, wenn die Luecke relativ zur
+Bandbreite klein ist; zwei schmale, weiter auseinanderliegende Beulen
+bleiben bewusst getrennt, damit zwei dicht benachbarte CW-Toene trennbar
+bleiben. Dann entstehen aus **einem** Puls mehrere Ergebnisse mit
+identischer Zeitlage und ueberlappender Frequenzlage.
+
+Zwei getrennte Emitter koennen denselben (Zeit, Frequenz)-Bereich nicht
+belegen - sie waeren im Spektrum nie als zwei getrennte Laeufe erschienen.
+Ein solches Paar beschreibt also denselben Emitter.
+`suppressCoTemporalTwins` entfernt den schwaecheren Partner, wenn
+
+1. sich die groben Zeitlagen zu mindestens `twinOverlapFrac` (80 %) der
+   kuerzeren Laenge ueberdecken,
+2. die gemeldeten Frequenzbaender (inkl. Masken-Waechter) sich zu mindestens
+   `twinBandOverlapFrac` (25 %) der schmaleren Bandbreite ueberdecken und
+3. der Konfidenzabstand mindestens `twinConfGap` (0.30) betraegt.
+
+Die **Konfidenzbedingung** ist die tragende: echte zeitgleiche Emitter in
+getrennten Baendern (QPSK neben CW, Chirp neben CW, QAM16 neben BPSK) haben
+beide hohe Konfidenz und bleiben erhalten, ebenso ein stark geclippter
+Traeger mit mehreren gleich starken Spektralprodukten. Nur der eindeutig
+schwaechere Zwilling faellt weg - gemessen z. B. `Unknown conf=0.10`
+neben `PCode conf=0.72` aus demselben P1-Puls (Fuzz-Szene der
+Qualitaetsmatrix, Familie 22).
+
+**Dokumentierte Grenze**: zwei echte, zeitgleiche und frequenzgleiche
+Emitter mit einem Konfidenzunterschied von mehr als 0.30 werden zu einem
+Puls zusammengefasst.
+
+## Entscheidungsscore, Ambiguitaet und Burst-Fusion
+
+### Was `confidence` ist — und was nicht
+
+`PulseResult::confidence` ist **keine** kalibrierte Wahrscheinlichkeit. Der
+Wert entsteht in den Zweigen von Stufe 2 als von Hand gebauter, monotoner
+Score aus Evidenzgroessen (Phasenfaltung, Kumulantenabstand, QAM-Levelabstand,
+Chirp-R²) und ist nur *ordinal* zu lesen: "0.90 ist besser belegt als 0.60".
+
+Messung auf 380 Faellen (12 Klassen x 8 Stoerachsen x 4 Seeds, 20 dB) gegen
+die Wahrheit:
+
+| Score-Band | Faelle | Treffer | Quote |
+|---|---|---|---|
+| < 0.40 | 48 | 27 | 56 % |
+| 0.40 - 0.55 | 37 | 37 | 100 % |
+| 0.55 - 0.60 | 27 | 24 | 89 % |
+| 0.60 - 0.70 | 24 | 24 | 100 % |
+| 0.70 - 0.85 | 33 | 32 | 97 % |
+| >= 0.85 | 211 | 182 | 86 % |
+
+Das Ergebnis ist **nicht monoton**: das Band >= 0.85 ist *schlechter* als die
+Baender darunter. Der Grund ist eine wichtige Eigenschaft des Verfahrens: der
+Score misst die Evidenz **fuer die gewaehlte Hypothese**, nicht die
+Wahrscheinlichkeit, dass sie die richtige ist. Die Fehler im oberen Band sind
+* systematische Familienverwechslungen*, bei denen das Signal tatsaechlich wie
+die andere Klasse aussieht:
+
+| Klasse | erkannt als | Score | Ursache |
+|---|---|---|---|
+| Frank8 | Chirp | 0.90 | Vorrang der linearen Chirp-Evidenz |
+| Barker13 | BPSK | 0.89 | Code-Schwelle knapp verfehlt |
+| P1 | FrankCode | 0.95 | benachbartes Phasengesetz |
+| QAM64 | QAM256 | 0.35 | Dichte-Fallback (niedriger Score) |
+
+Konsequenz fuer den Entwurf: ein Score allein kann keine Verlaesslichkeit
+liefern. Deshalb gibt es drei getrennte Angaben:
+
+* `confidence` — ordinaler Score der gewaehlten Hypothese,
+* `confidenceRaw` — derselbe Score **vor** den Empfaenger-Korrekturen (weicht
+  nur ab, wenn eine Korrektur die Entscheidung getragen hat),
+* `ambiguous` — die Marke "schwach belegt": Score < `ambiguousMinConf` (0.40)
+  **oder** eine Korrektur wurde angewandt. Mit dieser Marke trennen sich die
+  Baender sauber: `ambiguous = true` -> 74 % Treffer (81 Faelle),
+  `ambiguous = false` -> 89 % (299 Faelle).
+
+Zusaetzlich protokollieren `correctionDrift`, `correctionEcho` und
+`correctionImageReject`, welche Empfaengerstufe das Signal veraendert hat —
+fuer eine nachgelagerte Auswertung ist der Unterschied wesentlich, weil die
+Korrekturen selbst Fehler einbringen koennen.
+
+### Burst-Fusion (Mehrpuls-Auswertung)
+
+Ein Radar- oder Burst-Sender strahlt Pulse *derselben* Modulationsart ab,
+getrennt durch Sendepausen; der Empfaenger detektiert sie als einzelne Pulse.
+Jeder Puls ist eine eigene, verrauschte Beobachtung derselben Groesse. Mehrere
+unabhaengige Beobachtungen score-gewichtet zu mitteln ist der klassische
+Diversitaetsgewinn.
+
+Gruppierung: zwei Pulse gehoeren zur selben Gruppe, wenn sich ihre
+Mittenfrequenz um hoechstens `burstFreqTol` (0.01) und ihre Bandbreite relativ
+um hoechstens `burstBwTol` (25 %) unterscheiden. Beides ist die physikalische
+Identitaet eines Senders (Oszillatorlage und belegtes Band). Die
+**Modulationsart darf nicht** Kriterium sein — sonst koennte die Fusion genau
+die Faelle nicht korrigieren, fuer die sie gedacht ist.
+
+Auswertung: je Gruppe werden die Scores pro Klasse summiert, das Maximum
+gewinnt (Gleichstand: mehr Einzelstimmen, dann die groessere Klasse —
+deterministisch). `burstConfidence` ist der Anteil der Gewinner-Evidenz an der
+Gesamtsevidenz der Gruppe (1.0 = einstimmig).
+
+**Die Fusion ersetzt die Einzelentscheidung nicht.** `modulation` und
+`confidence` bleiben die Messung des einzelnen Pulses; das Fusionsergebnis
+steht daneben (`burstIndex`, `burstCount`, `burstModulation`,
+`burstConfidence`). Ein Puls, der der Mehrheit widerspricht, wird als
+`ambiguous` markiert — die unabhaengigen Beobachtungen der Gruppe stuetzen
+seine Entscheidung nicht.
+
+Gemessener Nutzen (215 Bursts aus 3 Pulsen, der mittlere gestoert, 12 Klassen x
+6 Stoerarten x 3 Seeds):
+
+| | Treffer |
+|---|---|
+| saubere Nachbarn (Einzelpuls) | 406/430 = 94.4 % |
+| gestoerter Puls (Einzelpuls) | 172/215 = 80.0 % |
+| **Fusionsergebnis der Gruppe** | **187/202 = 92.6 %** |
+
+Die Fusion holt den gestoerten Puls also fast auf das Niveau der sauberen
+Nachbarn (+12.6 Prozentpunkte).
+
+**Dokumentierte Grenze**: gegen *systematische* Verwechslungen hilft sie nicht.
+Sieht ein verzerrter Frank-Code aus wie ein Chirp, dann sieht ihn der
+Klassifikator bei jedem Puls der Gruppe so — die Mehrheit bestaetigt den
+falschen Befund, und die Fusionskonfidenz steigt sogar. Genau deshalb steht
+das Fusionsergebnis neben der Einzelentscheidung statt an ihrer Stelle.
+
 ## Konfiguration
 
 Jeder genannte Wert steht in `ClassifierConfig` (include/Config.hpp) und
@@ -311,7 +846,7 @@ ist dort mit seiner Bedeutung kommentiert. Eine Änderung erfordert eine
 Die Hauptsuite prüft kuratierte Einzelfälle; die Qualitaetsmatrix
 (`tests/test_quality.cpp`, `iqclassify_quality`) prüft Szenariofamilien über
 Raster und Seeds und erzwingt Mindestquoten in der CI. Aktueller Stand:
-**20 Familien, 302 Fälle, 280 Treffer**. Die Familien und die Begründung
+**27 Familien, 858 Faelle, 807 Treffer**. Die Familien und die Begründung
 jeder Mindestquote stehen in
 [`TESTSZENARIEN.md`](TESTSZENARIEN.md).
 
@@ -451,6 +986,42 @@ identisch (Abschnitt 19). Messung: docs/PERFORMANCE.md (~2,5-3× bei 2M Samples)
   ruhige Teilphase im Puffer: ein durchgehendes Signal ohne jede
   Schweigephase liefert keinen Rauschboden und damit keinen Puls.
 - Symbolraten außerhalb 1.6..n/12 Samples/Symbol werden nicht verfolgt.
+- Chirp mit gestoerter Momentanfrequenz: Phasen-Entpackungsspruenge,
+  Frequenz-Einbrueche, Amplituden-Notches, Aussetzer und Oszillator-
+  Phasenrauschen sind bis zu den in docs/TESTSZENARIEN.md dokumentierten
+  Grenzen abgedeckt (Aussetzer bis 256 Samples physikalische Luecke,
+  Einbrueche bis 0.35 cycles/sample, Phasenrauschen bis 0.35 rad/Sample
+  Random Walk, bw 0.40 mit Aussetzern ab 10 dB SNR). Darueber hinaus
+  zerfaellt die Emitter-Band im Max-Hold-Spektrum oder die
+  PSD-je-Bin reicht nicht mehr fuer eine stabile Bandkante (bei bw 0.40
+  liegt die PSD je Bin bei 6 dB Gesamt-SNR rund 26 dB unter dem
+  Gesamtsignal).
+- Traegerdrift: der Autofokus korrigiert lineare Frequenzrampen bis
+  `driftMaxSweep` (0.008 ueber den Puls) und nur, wenn der Hub mindestens
+  `driftMinSweep` (0.0002) betraegt und die Kohaerenz messbar steigt. Bei
+  amplitudenmodulierten Signalen (QAM64/256) wirkt er nur teilweise: QAM64
+  unter Hub 0.004 bleibt bei 2/4 (Verwechslung mit QAM256). Unmodulated kann
+  nicht profitieren (der Ton-Pfad kuerzt vor Stufe 2 ab).
+- Mehrweg: ein Echo von genau einer Symbollaenge ist nicht nachweisbar (es
+  liegt in der Autokorrelations-Hauptkeule des Nutzsignals). Die
+  Echo-Entzerrung ist standardmaessig aus; als Opt-in korrigiert sie Echos
+  ab etwa 1.5 Kohaerenzlaengen (bei sps 8 rund 10 Samples) auf Signalen mit
+  niedriger Selbstaehnlichkeit (Frank-/P-Codes) - nicht auf QPSK/QAM mit
+  zufaelligen Symbolen bei `d` = eine Symbollaenge.
+- QAM64 unter starker Begrenzung (Clip 0 dB) oder Kompression bleibt eine
+  dokumentierte Grenze (0/4): die 8x8-Levelstruktur ist dann nicht mehr
+  aufloesbar, das Ergebnis kippt auf QAM256. Ein Begrenzungsmodell in der
+  Ordnungsbestimmung wurde untersucht und **verworfen** (`qamClipModel =
+  false`): der aus einem Perzentil geschaetzte Begrenzungsradius lag bei
+  unbegrenzten Signalen unter dem idealen Spitzenwert, das Modell verschob
+  damit auch saubere Konstellationen (gemessen: QAM64 sauber 4/4 -> 1/4).
+- Chirp gegen Frank-/P-Code: die Trennung stuetzt sich auf den Vorrang der
+  linearen Chirp-Evidenz (R²/Inlieranteil) vor dem Matched-Filter der
+  Phasengesetze. Eine Unterscheidung ueber die Bimodalitaet der
+  Momentanfrequenz (`dwellFraction`, Modenanzahl) wurde gemessen und
+  **verworfen**: die Merkmale trennen nicht (Frank8 0.615 gegen Chirp 0.558).
+  Unter starkem Mehrweg sieht ein Frank-Code wie ein Chirp aus (6/26 in der
+  Konfusionsmatrix).
 - Amplitudenschwankungen: langsame Fades (z. B. 6 dB Sinus, gauss'scher
   Mitteneinbruch bis -20 dB bei hohem SNR) und pro-Sample-Zufallsamplitude
   (0.3..1) bleiben ein Puls und werden korrekt klassifiziert. Ein Fade, der
@@ -459,3 +1030,31 @@ identisch (Abschnitt 19). Messung: docs/PERFORMANCE.md (~2,5-3× bei 2M Samples)
   Tonscheiben zu breitbandigem Splatter (Grenze). Leise Pulsanteile unterhalb
   von ~8 dB ueber dem Rauschboden (z. B. der Anfang einer Rampe bei 20 dB
   SNR) liegen unter der Ein-Schwelle und werden nicht mitdetektiert.
+- Nichtlineare Stoerungen (Clipping, Kompression, grobe Quantisierung):
+  ein 6-dB-Crest-Clipping und 3-Bit-Quantisierung werden fuer alle Klassen
+  getragen. Harte Begrenzung (0 dB Crest) und AM/AM-Kompression stauchen die
+  aeusseren Konstellationspunkte zusammen - QAM64 ist dann von QAM256 nicht
+  mehr unterscheidbar (gemessen: QAM64 -> QAM256 bei Clip 0 dB und
+  Kompression drive 2). 2-Bit-Quantisierung liegt an der Grenze: die
+  Amplitudenstufen sind grob genug, dass einzelne Symbole wie Ausreisser
+  wirken; gemessen 15/18 statt 18/18.
+- Frequenzdrift (linearer Hub ueber den Puls): amplitudenbasierte Klassen
+  (QAM16, QAM256, OFDM, FSK2, CW) tragen einen Hub bis 0.004 (0.4 % der
+  Abtastrate, das sind bei einem 400-Symbol-Puls 12.8 Frequenzbins). Bei
+  BPSK/QPSK bricht die Phasenfaltung ein, weil ein linearer Frequenzhub ein
+  Phasen-Sweep ueber den Puls ist und die Stufe 2 keinen Traegerregler hat
+  (gemessen: `Unknown` schon bei Hub 0.0005). Der Puls bleibt dabei korrekt
+  lokalisiert und in der Bandbreite richtig; nur die Feinklasse faellt auf
+  "konstanter Modulus ohne Faltstruktur". Wer mit relevanter Doppler-Rate
+  arbeitet, muss die Drift vor der Klassifikation entzerren.
+- Ein stark gestoerter Puls kann im Max-Hold-Spektrum mehrere Beulen haben
+  (Intermodulation, Splatter). Solche Beulen werden zu einem Band
+  verschmolzen, wenn die Luecke relativ zur Bandbreite klein ist; bleiben
+  zwei Beulen mit **gleicher Zeitlage** uebrig, entfernt
+  `suppressCoTemporalTwins` die konfidenzschwaechere (Grenze dort).
+- Ein unmodulierter Ton innerhalb von ~0.05 der Pulsmitte ist kein
+  Nachbarkanal mehr, sondern In-Band-Interferenz; er zerstoert die
+  Konstellation und wird als eigener Emitter gemeldet (gemessen: QPSK wird
+  bei einem -6-dB-Ton 0.04 neben der Mitte zu QAM16/QAM256). Das ist
+  physikalisch richtig - ein Empfaenger kann zwei Signale im selben Band
+  nicht trennen.

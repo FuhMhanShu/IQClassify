@@ -8,6 +8,149 @@
 
 namespace iqclassify {
 
+namespace {
+
+// Zeit-Frequenz-Trajektorie eines Segments: die Mittenfrequenz (Leistungs-
+// schwerpunkt des Spektrums) je Block, gemessen auf wenigen kurzen
+// Hann-Block-FFTs. Ausgewertet wird die *Drift* der Mittenfrequenz.
+//
+// Zweck: ein linearer Chirp ist ein Emitter, dessen Momentanfrequenz mit der
+// Zeit wandert - im Gegensatz zu zwei Emittern in getrennten Baendern (beide
+// senden gleichzeitig, die Mittenfrequenz bleibt stehen) und zu einer
+// Pulsfolge im selben Segment (zwei Lagen, ein Sprung). Genau deshalb ist die
+// Trajektorie das richtige Kriterium fuer die Sweep-Bruecke der
+// Banddetektion (siehe Config::chirpBandBridge).
+//
+// Der Schwerpunkt wird zirkulaer ueber den doppelten Winkel berechnet, damit
+// ein Sweep ueber die zyklische Naht (0/Nyquist) nicht scheinbar in die
+// Gegenrichtung springt. Die Blockmitten werden anschliessend entfaltet.
+struct Trajectory {
+    bool valid = false;
+    // Entfaltete Blockmitten in Einheiten der Detektions-Bins (nft == 1
+    // Umlauf). Sie koennen durch die Entfaltung kleiner 0 oder groesser nft
+    // werden.
+    double firstBin = 0.0;
+    double lastBin = 0.0;
+    // Anteil der Schritte in Richtung der Gesamtdrift [0,1] und groesster
+    // Einzelschritt (Bins). Ein echter Sweep hat beides gemeinsam: viele
+    // gleichsinnige, aehnlich grosse Schritte. Zwei Emitterlagen oder eine
+    // Pulsfolge erzeugen dagegen wenige, grosse Spruenge.
+    double dirFrac = 0.0;
+    double maxStep = 0.0;
+};
+
+Trajectory segmentTrajectory(const std::complex<double>* x, std::size_t a,
+                             std::size_t b, std::size_t nft, double floorRef,
+                             int blocks) {
+    Trajectory tr;
+    const std::size_t L = b - a;
+    if (x == nullptr || nft == 0 || blocks < 5) return tr;
+    const std::size_t nb = static_cast<std::size_t>(blocks);
+    const std::size_t bl = L / nb;
+    if (bl < 32) return tr;  // zu kurz fuer eine Trajektorie
+    const std::size_t nfft = detail::pow2ceil(bl);
+    if (nfft < 64) return tr;
+    std::vector<double> win(bl);
+    for (std::size_t i = 0; i < bl; ++i)
+        win[i] = 0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 *
+                                      static_cast<double>(i) /
+                                      static_cast<double>(bl));
+    // Erwartete Rauschleistung je Bin (Hann-ENBW 3/8) - dieselbe Referenz wie
+    // in der Banddetektion. Der Schwerpunkt laeuft nur ueber den Ueberschuss
+    // ueber diesen Boden, sonst zieht das breite Rauschfundament alle Bloecke
+    // in die Bandmitte und die Drift verschwindet.
+    const double floorP =
+        floorRef > 0.0 ? floorRef * 0.375 * static_cast<double>(bl) : 0.0;
+    std::vector<double> cen(nb, 0.0);
+    std::vector<char> have(nb, 0);
+    std::vector<detail::cd> buf(nfft);
+    const double twoPi = 2.0 * 3.14159265358979323846;
+    for (std::size_t k = 0; k < nb; ++k) {
+        std::fill(buf.begin(), buf.end(), detail::cd(0.0, 0.0));
+        const std::size_t lo = a + k * bl;
+        double ewin = 0.0;
+        for (std::size_t t = 0; t < bl; ++t) {
+            const std::complex<double> v = x[lo + t];
+            if (!std::isfinite(v.real()) || !std::isfinite(v.imag())) continue;
+            ewin += v.real() * v.real() + v.imag() * v.imag();
+            buf[t] = detail::cd(v.real(), v.imag()) * win[t];
+        }
+        if (!(ewin > 0.0)) continue;
+        detail::fftInPlace(buf, false);
+        // Zirkulaerer Schwerpunkt ueber den Leistungsueberschuss.
+        double accRe = 0.0, accIm = 0.0, mass = 0.0;
+        for (std::size_t i = 0; i < nfft; ++i) {
+            double p = std::norm(buf[i]);
+            if (!(p < 1e300)) p = 1e300;
+            p -= floorP;
+            if (p <= 0.0) continue;
+            const double ang = twoPi * static_cast<double>(i) /
+                               static_cast<double>(nfft);
+            accRe += p * std::cos(ang);
+            accIm += p * std::sin(ang);
+            mass += p;
+        }
+        if (!(mass > 0.0)) continue;
+        double ang = std::atan2(accIm, accRe);
+        if (ang < 0.0) ang += twoPi;
+        // Fractional frequency [0,1) -> Detektions-Bins.
+        cen[k] = ang / twoPi * static_cast<double>(nft);
+        have[k] = 1;
+    }
+    // Entfalten (zyklische Naht) und Drift auswerten.
+    int steps = 0;
+    int sameSign = 0;
+    double maxStep = 0.0;
+    double prev = 0.0;
+    double first = 0.0, last = 0.0;
+    int validBlocks = 0;
+    for (std::size_t k = 0; k < nb; ++k) {
+        if (!have[k]) continue;
+        double v = cen[k];
+        if (validBlocks == 0) {
+            first = v;
+            last = v;
+            prev = v;
+            ++validBlocks;
+            continue;
+        }
+        double d = v - prev;
+        if (d > 0.5 * static_cast<double>(nft))
+            d -= static_cast<double>(nft);
+        if (d < -0.5 * static_cast<double>(nft))
+            d += static_cast<double>(nft);
+        v = prev + d;
+        // Nur Schritte oberhalb des Quantisierungsrauschens zaehlen; ein
+        // einzelner grosser Sprung (zwei Emitterlagen) wird spaeter ueber
+        // maxStep ausgeschlossen.
+        if (std::abs(d) >= 1.0) {
+            ++steps;
+            if (d * (v > prev ? 1.0 : -1.0) > 0.0) ++sameSign;
+            if (std::abs(d) > maxStep) maxStep = std::abs(d);
+        }
+        prev = v;
+        last = v;
+        ++validBlocks;
+    }
+    const int neededSteps = static_cast<int>(nb / 4) > 3
+                                ? static_cast<int>(nb / 4)
+                                : 3;
+    if (validBlocks < static_cast<int>(nb) / 2 || steps < neededSteps)
+        return tr;
+    const double span = std::abs(last - first);
+    if (!(span > 0.0)) return tr;
+    // Gleichsinnigkeit: Anteil der Schritte in Richtung der Gesamtdrift.
+    const int dirSteps = (last >= first) ? sameSign : steps - sameSign;
+    tr.valid = true;
+    tr.firstBin = first;
+    tr.lastBin = last;
+    tr.dirFrac = static_cast<double>(dirSteps) / static_cast<double>(steps);
+    tr.maxStep = maxStep;
+    return tr;
+}
+
+}  // namespace
+
 BandExtractor::BandDetection BandExtractor::bands(const std::complex<double>* x,
                                                   std::size_t a, std::size_t b,
                                                   double floorRef) const {
@@ -246,6 +389,69 @@ BandExtractor::BandDetection BandExtractor::bands(const std::complex<double>* x,
                 merged.pop_back();
                 changed = true;
             }
+        }
+    }
+    // Sweep-Bruecke: Ein breiter Chirp, der waehrend des Pulses ausfaellt
+    // (Blanking, Notch, Dropout), hat im Max-Hold-Spektrum eine echte
+    // Frequenzluecke - naemlich genau die Frequenzen, die der Sweep waehrend
+    // des Aussetzers durchlaufen haette. Die Luecke ist Rauschen, deshalb
+    // greifen weder die Satelliten- noch die Low-SNR-Bruecke, und aus einem
+    // Puls werden zwei frequenzbenachbarte Baender (gemessen: 4000-Sample-
+    // Chirp, bw 0.40, ein 150-Sample-Loch bei 10 dB SNR -> drei Chirp-Pulse
+    // mit 0.21/0.05 Bandbreite statt einem mit 0.40).
+    //
+    // Ein solcher Emitter ist aber *zeitlich geordnet*: seine Mittenfrequenz
+    // wandert monoton ueber den Sweep. Die kurze Zeit-Frequenz-Trajektorie
+    // des Segments misst genau das. Kriterien (alle noetig, damit zwei
+    // gleichzeitige Emitter oder eine Pulsfolge im selben Segment getrennt
+    // bleiben):
+    //   - genug gueltige Bloecke und genug gleichsinnige Schritte
+    //     (ein einzelner Sprung zwischen zwei Emitterlagen zaehlt nicht),
+    //   - hoher Anteil gleichsinniger Schritte,
+    //   - Drift mindestens chirpBridgeSpanFrac * nft,
+    //   - kein Einzelschritt groesser chirpBridgeStepFrac * Drift.
+    if (cfg.chirpBandBridge && merged.size() > 1) {
+        const Trajectory tr =
+            segmentTrajectory(x, a, b, nft, floorRef, cfg.chirpBridgeBlocks);
+        const double span =
+            tr.valid ? std::abs(tr.lastBin - tr.firstBin) : 0.0;
+        const bool sweep =
+            tr.valid && tr.dirFrac >= cfg.chirpBridgeMono &&
+            span >= cfg.chirpBridgeSpanFrac * static_cast<double>(nft) &&
+            tr.maxStep <= cfg.chirpBridgeStepFrac * span;
+        if (sweep) {
+            // Trajektorie und Baender liegen beide in absoluten Frequenz-
+            // Bins (Ursprung = FFT-Bin 0, Werte duerfen durch die zyklische
+            // Naht ueber nft hinausgehen). Deshalb nur die Periodendarstellung
+            // an die Trajektorie anpassen.
+            const double tol =
+                cfg.chirpBridgeTolFrac * static_cast<double>(nft);
+            const double loLim = std::min(tr.firstBin, tr.lastBin) - tol;
+            const double hiLim = std::max(tr.firstBin, tr.lastBin) + tol;
+            std::vector<Band> out;
+            bool inside = false;
+            for (const Band& bd : merged) {
+                const double centre = 0.5 * static_cast<double>(bd.lo + bd.hi);
+                // Naechste Periodendarstellung relativ zur Trajektorie.
+                double absolute = centre;
+                while (absolute < loLim - 0.5 * static_cast<double>(nft))
+                    absolute += static_cast<double>(nft);
+                while (absolute > hiLim + 0.5 * static_cast<double>(nft))
+                    absolute -= static_cast<double>(nft);
+                const bool hit = absolute >= loLim && absolute <= hiLim;
+
+                if (hit) {
+                    if (!inside) {
+                        out.push_back(bd);
+                        inside = true;
+                    } else {
+                        out.back().hi = bd.hi;
+                    }
+                } else {
+                    out.push_back(bd);
+                }
+            }
+            if (out.size() < merged.size()) merged.swap(out);
         }
     }
     // Normierung der virtuellen Koordinaten: hi <= nft halten

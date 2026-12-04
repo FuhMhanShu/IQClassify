@@ -92,6 +92,120 @@ std::vector<cd> applyEnv(const std::vector<cd>& sig, int mode, double depth,
 std::vector<cd> genOfdm(std::mt19937& rng, int nfft, int cp, int nsym,
                         double load = 1.0);
 
+// ---- Stoerungen auf einem Puls (fuer die Robustheitstests) -------------
+//
+// Alle Helfer arbeiten auf dem bereits geformten Puls und sind so gebaut,
+// dass sie die Stoerung reproduzierbar (fester Seed) und physikalisch
+// nachvollziehbar einbringen.
+//
+// Platzierung: die Stoerfenster liegen auf einem gejitterten Raster und
+// ueberlappen sich daher nie. Nur so ist ein Szenario eindeutig beschreibbar
+// ("drei Notches à 160 Samples" = 480 Samples Ausfall, nicht zufaellig 500
+// oder 320) und die Gesamtlaenge der Stoerung steht in Bezug zur
+// Aussetzer-Bruecke der Pipeline (segBridgeSamples/cropBridgeSamples).
+// Passen nicht alle Fenster disjunkt in das Signal, werden die ueberzaehligen
+// verworfen.
+
+// Phasen-Entpackungsspruenge: an `count` Stellen (gejittertes Raster)
+// springt die Phase um 1.1..1.9*pi (Betrag zufaellig) und bleibt um diesen
+// Betrag versetzt. Der Unwrap der Pipeline kann einen Sprung > pi nicht
+// aufloesen und legt ihn falsch aus -> in der Momentanfrequenz entsteht ein
+// Ein-Sample-Ausreisser von etwa +-1 Zyklus/Sample. Das ist der
+// Normalfall bei niedrigem SNR, bei ADC-Dropouts und bei sehr steilen
+// Sweeps.
+std::vector<cd> addPhaseSlips(std::mt19937& rng, const std::vector<cd>& sig,
+                              int count);
+
+// Amplituden-Einbrueche (Notches): `count` Fenster der Laenge `width`
+// werden auf `depth` (linear, z. B. 0.01 = -40 dB) gedaempft. Dort ist die
+// Phase Zufall; in der Momentanfrequenz entstehen kurze Ausreisserbloecke.
+// Entspricht Interferenz-Ausloeschung, Fading-Notch oder einem
+// DC-Blocker-Einschwingvorgang.
+std::vector<cd> applyNotches(std::mt19937& rng, const std::vector<cd>& sig,
+                             int count, double depth, int width);
+
+// Komplette Aussetzer (Dropouts): `count` Fenster der Laenge `width` werden
+// auf exakt null gesetzt. Die Huellkurve faellt bis auf den Rauschboden;
+// ohne Aussetzer-Bruecke zerfaellt der Puls in Fragmente.
+std::vector<cd> addHoles(std::mt19937& rng, const std::vector<cd>& sig,
+                         int count, int width);
+
+// Frequenz-Einbrueche: in `count` Fenstern der Laenge `width` laeuft die
+// Phase rueckwaerts (Momentanfrequenz springt um -dip und wieder zurueck).
+// Ein "Einbruch" in der f_inst-Kurve, wie ihn z. B. ein Kerbfilter oder
+// eine kurze Stoerung im Band erzeugt. Weil die Momentanfrequenz dabei
+// kurzzeitig weit ausserhalb des Sweep-Bandes liegt, entsteht im Spektrum
+// ein kurzer Nebenanteil - genau der Fall, der ohne Nachbearbeitung als
+// zweiter "Puls" (Chirp/Unknown) gemeldet wurde.
+std::vector<cd> addFreqDips(std::mt19937& rng, const std::vector<cd>& sig,
+                            int count, double dip, int width);
+
+// Oszillator-Phasenrauschen als Random Walk mit Schrittweite sigma (rad).
+// Erzeugt eine stark verrauschte Momentanfrequenz, ohne die Huellkurve zu
+// veraendern (reine Phasenstoerung).
+std::vector<cd> addPhaseNoise(std::mt19937& rng, const std::vector<cd>& sig,
+                              double sigma);
+
+// ---- Stoerungen aus Hardware und Kanal (Haertung) ----------------------
+//
+// Die Helfer unten modellieren Effekte, die in realen Empfaengern und
+// Kanaelen auftreten und die *Struktur* des Signals veraendern - im
+// Unterschied zu den Stocrungen oben, die nur die Momentanfrequenz oder die
+// Huellkurve treffen. Alle sind deterministisch (fester Seed bzw. rein
+// deterministisch) und auf mittlere Leistung 1 normiert, damit die SNR-Angabe
+// des Recorders ihre Bedeutung behaelt.
+
+// ADC-Clipping: Betrag hart auf `crest` mal den Effektivwert begrenzt.
+// Physikalisch: Aussteuerung des ADC/Verstaerkers. `crest` 1.0 entspricht
+// 0 dB Crest-Faktor (zerstoert jede Mehrpegel-Modulation), 4..6 ist der
+// uebliche Arbeitspunkt (PAPR der Modulationsarten liegt bei 4..11 dB).
+// Die Leistung sinkt durch das Clipping; das Signal wird danach wieder auf
+// 1 normiert (das Clipping selbst bleibt als nichtlineare Verzerrung).
+std::vector<cd> clipPulse(const std::vector<cd>& sig, double crest);
+
+// Verstaerker-Kompression (AM/AM): r -> r / (1 + (r/rSat)^2)^(1/2p) mit
+// p = 2. `drive` skaliert die Aussteuerung vor der Kennlinie (1 = linearer
+// Arbeitspunkt, 3 = deutliche Kompression). Erzeugt zusaetzlich AM/PM-freie
+// Intermodulation, also Spektralwachstum (Splatter).
+std::vector<cd> compressPulse(const std::vector<cd>& sig, double drive);
+
+// Impulsstoerung: `count` kurze Spitzen der Laenge `width` (Default 4
+// Samples) mit dem `amp`-fachen Effektivwert, Vorzeichen zufaellig.
+// Physikalisch: Zuendsstoerung, ESD, Schaltnetzteil - breitbandige
+// Kurzzeitimpulse, die den Rauschboden kurz anheben.
+std::vector<cd> addImpulses(std::mt19937& rng, const std::vector<cd>& sig,
+                            int count, double amp, int width = 4);
+
+// In-Band-Tonstoerer: unmodulierter Traeger bei `fc` (fraktional, relativ
+// zum Basisband) mit `relDb` unter der Pulsleistung, ueberlagert.
+// Physikalisch: Nachbarkanal, Interferenz, Spiegelfrequenz.
+std::vector<cd> addToneInterferer(const std::vector<cd>& sig, double fc,
+                                  double relDb, std::mt19937& rng);
+
+// IQ-Imbalance (direkte Konversion): Amplitudenfehler `gainDb` zwischen I
+// und Q und Quadraturfehler `phaseRad`. Erzeugt ein Spiegelsignal bei -f.
+// Physikalisch: nicht ideale 90-Grad-Hybridkoppler und Verstaerkerpaare.
+std::vector<cd> applyIqImbalance(const std::vector<cd>& sig, double gainDb,
+                                 double phaseRad);
+
+// ADC-Quantisierung auf `bits` Binaerstufen (gleichmaessiges Raster ueber
+// +-1.5 Effektivwerte). Physikalisch: zu wenige Bita in der Digitalisierung;
+// 3 Bit zerstoert die Konstellation, 6 Bit ist praktisch verlustfrei.
+std::vector<cd> quantizePulse(const std::vector<cd>& sig, int bits);
+
+// Mehrwegeempfang: ein Echosample um `delay` Samples verzoegert mit `relDb`
+// (negativ = schwaecher) addiert. Physikalisch: Boden-/Wandreflexion.
+// Der Puls wird dadurch nicht laenger als das Maximum beider Kopien.
+std::vector<cd> addMultipath(const std::vector<cd>& sig, int delay,
+                            double relDb);
+
+// Linearer Traegerdrift: die Phase laeuft zusaetzlich mit einer Rampe,
+// gesamter Frequenzhub `drift` (cycles/sample) ueber den Puls.
+// Physikalisch: Oszillator-Warmlauf/Drift. Bei `drift` in der Groessenordnung
+// des Chirp-Hubs sieht eine PSK/QAM-Modulation fuer den Klassifizierer wie
+// ein Chirp aus - genau diese Verwechslungsgefahr wird getestet.
+std::vector<cd> applyFreqDrift(const std::vector<cd>& sig, double drift);
+
 // Frequenzverschiebung um fc (fraktional, Vorzeichen wie die Referenz).
 std::vector<cd> mix(const std::vector<cd>& sig, double fc);
 

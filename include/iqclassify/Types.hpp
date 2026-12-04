@@ -69,7 +69,73 @@ struct PulseResult {
     double centerFreqRefined = 0.0;   // Sub-Bin-Mittenfrequenz, zyklisch [0,1)
     CoarseClass coarse = CoarseClass::Unknown;   // Stufe-1-Entscheidung
     ModulationType modulation = ModulationType::Unknown;  // Stufe-2-Entscheidung
-    float confidence = 0.0f;      // Konfidenz der Stufe-2-Entscheidung [0,1]
+
+    // ---- Entscheidungsscore (Bewertung der Stufe-2-Entscheidung)
+    //
+    // WICHTIG - Semantik: `confidence` ist *keine* kalibrierte
+    // Wahrscheinlichkeit. Der Wert entsteht in den Zweigen von Stufe 2 als
+    // von Hand gebauter, monotoner Score aus Evidenzgroessen (Phasenfaltung,
+    // Kumulantenabstand, QAM-Levelabstand, Chirp-R^2 ...) und ist deshalb nur
+    // *ordinal* zu lesen: "0.90 ist besser belegt als 0.60". Ein Wert von
+    // 0.90 bedeutet nicht "90 % Trefferwahrscheinlichkeit".
+    //
+    // Eine echte Kalibrierung (Reliabilitaetskurve Score -> Trefferquote)
+    // braucht eine Messung gegen Wahrheit; die gemessene Tabelle steht in
+    // docs/METHODOLOGY.md (Abschnitt "Entscheidungsscore"). Dort ist auch
+    // dokumentiert, dass die Skala je Klasse unterschiedlich steil ist
+    // (QAM-Scores liegen systematisch niedriger als Chirp-Scores).
+    float confidence = 0.0f;      // ordinaler Score der Stufe-2-Entscheidung
+
+    // Derselbe Score *vor* den Empfaenger-Korrekturen (Drift/Echo). Weicht er
+    // von `confidence` ab, hat eine Korrektur die Entscheidung getragen -
+    // genau das will ein Nutzer wissen, der "erkannt" von "nach Korrektur
+    // erkannt" unterscheiden muss.
+    float confidenceRaw = 0.0f;
+
+    // ---- Angewandte Empfaenger-Korrekturen
+    //
+    // Diese Schalter protokollieren, welche Empfaengerstufe das Signal
+    // *veraendert* hat, bevor die Merkmale berechnet wurden. Sie sind damit
+    // auch ein Qualitaetsmass des Empfangszustands: bei einem sauberen Puls
+    // bleiben alle drei false. Fuer eine nachgelagerte Auswertung ist der
+    // Unterschied wesentlich, weil die Korrekturen selbst Fehler einbringen
+    // koennen (eine falsch angewandte Echo-Entzerrung beschaedigt den Puls).
+    bool correctionDrift = false;        // Traegerdrift-Autofokus (lineare
+                                         // Frequenzrampe entfernt)
+    bool correctionEcho = false;         // Mehrweg-Entzerrung (geometrische
+                                         // Reihe zu einem erkannten Echo)
+    bool correctionImageReject = false;  // IQ-Bildkorrektur in der
+                                         // QAM-Ordnungsbestimmung
+
+    // ---- Burst-Fusion (Mehrpuls-Auswertung)
+    //
+    // Ein Burst eines Senders besteht aus mehreren Pulsen mit gleicher
+    // Mittenfrequenz und gleicher Bandbreite. Jeder Puls ist eine eigene,
+    // verrauschte Beobachtung derselben Modulationsart; die Fusion fasst sie
+    // zusammen. Dokumentierte Grenze: die Fusion hilft gegen *zufaellige*
+    // (rauschgetriebene) Fehler, nicht gegen *systematische*
+    // Verwechslungen - sieht ein Puls aus wie ein Chirp, sehen alle so aus,
+    // und eine Mehrheit bestaetigt dann den falschen Befund.
+    //
+    // Die Fusion veraendert die Einzelentscheidung bewusst *nicht*
+    // (modulation/confidence bleiben die Messung des einzelnen Pulses); sie
+    // stellt das Fusionsergebnis daneben. So bleibt nachvollziehbar, was
+    // gemessen und was daraus geschlossen wurde. Ein Puls, der der Mehrheit
+    // widerspricht, wird als ambiguous markiert.
+    std::size_t burstIndex = 0;    // Gruppenindex (Ausgabereihenfolge, 0-basiert)
+    std::size_t burstCount = 1;    // Anzahl Pulse in dieser Gruppe
+    ModulationType burstModulation = ModulationType::Unknown;  // Fusionsergebnis
+    float burstConfidence = 0.0f;  // Anteil der Evidenz des Fusionsergebnisses
+                                   // an der Gesamtevidenz der Gruppe [0,1]
+
+    // Entscheidung als unsicher markiert. Gesetzt, wenn der Score unter
+    // ClassifierConfig::ambiguousMinConf liegt *oder* eine Korrektur die
+    // Entscheidung getragen hat - beides bedeutet, dass die Entscheidung
+    // nicht auf direkt gemessener, unveraenderter Evidenz beruht. Ein
+    // Empfaenger mit Rueckfallpfad (z. B. erneuter Sync-Versuch, Weitergabe
+    // an einen Operateur) kann daran anknuepfen, ohne die Scores selbst
+    // interpretieren zu muessen.
+    bool ambiguous = false;
 
     // Diagnosemerkmale (Stufe-1-/Stufe-2-Zwischengroessen, see docs/API.md)
     float envelopeCv = 0.0f;       // Variationskoeffizient der Hoellkurve
@@ -82,7 +148,12 @@ struct PulseResult {
     float envelopeCvCore = 0.0f;   // CV auf dem Puls-Support
     float paprCoreDb = 0.0f;       // PAPR auf dem Support (ohne Fensterung)
     float paprWindowedCoreDb = 0.0f;  // fenstergemitteltes PAPR auf dem Support
-    float chirpR2 = 0.0f;          // Chirp-Fitbestimmtheitsmass
+    float chirpR2 = 0.0f;          // Chirp-Fitbestimmtheitsmass (auf Inliern)
+    float chirpInliers = 0.0f;     // Anteil der Inlier am robusten Chirp-Fit
+                                   // [0,1] = Stuetzmasse der Geraden; hoch
+                                   // (0.8..1.0) auch bei Stoerungen, niedrig,
+                                   // wenn die Gerade nur einen Teil des
+                                   // Pulses erklaert
     float chirpSweep = 0.0f;       // Chirp-Hub relativ zur Bandbreite
     float dwellFraction = 0.0f;   // Anteil der Samples mit hohem |f_inst|
     int freqModes = 0;             // Anzahl dominanter f_inst-Moden
