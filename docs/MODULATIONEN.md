@@ -86,11 +86,41 @@ dominante Moden. Symbol-Takt aus den Umschaltspitzen von `|Delta f_inst|`
 ### Chirp (inkl. P3/P4-Codes)
 Linearer Frequenzsweep: `f_inst` steigt (oder faellt) linear ueber den Puls.
 Der Fit laeuft auf der **geglaetteten** `f_inst` (`finstSm`, gleitendes Mittel
-ueber ~n/32 Samples) — dadurch bleibt die Erkennung auch bei stark verrauschtem
-`f_inst` (niedrigem SNR) stabil: Chirps werden bis ~0 dB erkannt (breiter Hub
-0.40 bis -2 dB, Testsuite Abschnitt 24). Der Hub wird zusaetzlich absolut
-gemessen (`chirpSweepAbs`), damit ein Chirp auch dann erkannt wird, wenn das
-detektierte Band bei niedrigem SNR die ganze Segmentbreite umfasst.
+ueber ~n/32 Samples) und ist **robust** (IRLS mit Tukey-Biweight, Skala aus
+dem Median der absoluten Residuen). Dadurch bleibt die Erkennung auch bei
+stark verrauschtem `f_inst` (niedrigem SNR) stabil: Chirps werden bis ~0 dB
+erkannt (breiter Hub 0.40 bis -2 dB, Testsuite Abschnitt 24). Der Hub wird
+zusaetzlich absolut gemessen (`chirpSweepAbs`), damit ein Chirp auch dann
+erkannt wird, wenn das detektierte Band bei niedrigem SNR die ganze
+Segmentbreite umfasst.
+
+**Gestoerte Momentanfrequenz** (der Praxisfall, Testsuite Abschnitt 25 und
+Qualitaetsmatrix-Familien `chirp-stoerung`/`chirp-abgrenzung`): Phasen-
+Entpackungsspruenge, Frequenz-Einbrueche, Amplituden-Notches, Aussetzer und
+Oszillator-Phasenrauschen sind ausdruecklich abgedeckt:
+
+- Der robuste Fit laesst Ausreisser (Spruenge, Einbrueche, Notches) mit
+  Gewicht 0 in die Gerade eingehen; R^2 und Steigung kommen aus den Inliern.
+  Zusaetzlich meldet `chirpInliers` die *Stuetzmasse* der Geraden (Anteil der
+  Inlier) und die Entscheidung verlangt mindestens 0.70 - die Gerade muss den
+  Grossteil des Pulses erklaeren.
+- **Aussetzer** (Blanking, Dropout, tiefe Notches) zerlegen den Puls nicht
+  mehr in Fragmente: Segmentierung und Crops verschmelzen Luecken bis 256
+  Samples (gleiche Definition in beiden Stufen).
+- **Breite Sweeps** fallen bei einem Aussetzer im Max-Hold-Spektrum in zwei
+  frequenzbenachbarte Baender auseinander (die Luecke ist die Frequenz, die
+  der Sweep waehrend des Aussetzers durchlaufen haette). Die Sweep-Bruecke
+  erkennt den monotonen Durchstimm-Verlauf der Mittenfrequenz und haelt die
+  Baender zusammen.
+- **Frequenz-Einbrueche** erzeugen ein kurzes, leises Signal auf einer
+  anderen Frequenz. Die Nachbearbeitung der Pulsliste entfernt solche
+  transienten Nebenemissionen (leiser, hoechstens ein Viertel so lang, im
+  Zeitfenster des starken Pulses) - vorher kam z. B. `Chirp/Unknown` heraus.
+- Bei der Stufe 2 hat die *lineare* Chirp-Evidenz Vorrang vor den
+  Polyphase-Codes (Frank/P1/P2): eine robuste Gerade ist die staerkere
+  Aussage als ein Matched-Filter-Treffer auf einer gestoerten Treppe. Die
+  *gefaltete* Chirp-Erkennung (Saegezahn, P3/P4) bleibt bewusst dahinter,
+  weil eine Treppe ebenfalls Spruenge hat.
 **P3/P4-Codes** (Laenge M, Chip-Phase ~ pi*m^2/M) sind Chirps; P3 erscheint
 durch die Faltung am Chip-Rand (Phasensprung > pi pro Chip) als **Saegezahn**
 in `f_inst` und wird ueber den gefalteten Chirp-Test erkannt (grosser Abfall
@@ -143,11 +173,48 @@ werden als `Chirp` klassifiziert (siehe oben).
   Wiederholungen (x5..x8) wird der Puls als ein `BarkerCode` erkannt.
 - Frank-Codes hoeherer Ordnung koennen bei niedrigem SNR in Subbaender
   zerfallen (dann mehrere Pulse).
+- Chirps mit starken Stoerungen: Aussetzer bis 256 Samples physikalische
+  Luecke werden gebrueckt, laengere gelten als Pulsende. Frequenz-Einbrueche
+  bis ~0.35 cycles/sample und Phasenrauschen bis ~0.35 rad/Sample (Random
+  Walk) sind abgedeckt; bei 0.40 breiten Sweeps mit Aussetzern liegt die
+  Grenze bei 10 dB SNR (die PSD je Bin ist dort bei 6 dB Gesamt-SNR rund
+  26 dB unter dem Gesamtsignal). Jenseits dieser Grenzen kann die
+  Emitter-Band im Max-Hold-Spektrum zerfallen oder das R^2 unter die
+  Schwelle rutschen.
 
 ## Tests
 
 Die Szenarien 21 (Frank), 22 (P-Codes P1..P4) und 23 (Barker) in
 `tests/test_main.cpp` verankern Erkennung, Frequenzlage, Subtyp/Ordnung und
 die Analyse-APIs; die Negativtests stellen sicher, dass FSK2/Chirp/BPSK nicht
-als PCode/BarkerCode durchgehen. Aktueller Stand: 206/206 Tests der Hauptsuite und 280/302 Faelle der
-Qualitaetsmatrix bestanden (siehe TESTSZENARIEN.md).
+als PCode/BarkerCode durchgehen. Szenario 24/25 decken den Chirp bei
+niedrigem SNR und mit gestoerter Momentanfrequenz ab (Spruenge, Notches,
+Aussetzer, Einbrueche, Phasenrauschen, Kombinationen) samt strukturellem
+Ergebnisvertrag (genau ein Puls, R^2, Inlieranteil, Zeitlage, Mittenfrequenz)
+und einem direkten Test des robusten Geradenfits. Szenario 26 prueft stark
+gestoerte Pulse der Standardklassen (Clipping, Kompression, Impulsstoerung,
+Nachbarton, IQ-Imbalance, 3-Bit-Quantisierung, Mehrweg, Frequenzdrift) in
+drei Stufen: exaktes Label, nur Strukturvertrag (dokumentierte Grenze) und
+zwei Emitter. Aktueller Stand: 408/408 Tests der Hauptsuite und 807/858
+Faelle der Qualitaetsmatrix bestanden (siehe TESTSZENARIEN.md).
+
+## Grenzen unter starken Stoerungen
+
+Gemessen mit den Generatoren aus `tests/SignalGenerator.hpp` (20 dB SNR,
+9 Standardklassen), vollstaendige Tabellen in
+[`TESTSZENARIEN.md`](TESTSZENARIEN.md):
+
+| Stoerung | Verhalten |
+|---|---|
+| Clipping 6 dB Crest | getragen von allen Klassen |
+| Clipping 0 dB Crest | QAM64 -> QAM256 (aeussere Ringe gekappt); alle anderen Klassen stabil. Ein Begrenzungsmodell in der Ordnungsbestimmung wurde untersucht und verworfen (`qamClipModel = false`), weil es saubere Konstellationen mitverschob |
+| AM/AM-Kompression (drive 2) | QAM64 -> QAM256; alle anderen Klassen stabil |
+| Impulse (4 x +10 dB) | ohne Impuls-Begrenzer 1/18 richtig, mit Begrenzer 18/18 |
+| Ton 0.15 neben der Mitte | wird als **zweiter Emitter** gemeldet (richtig, kein Fehler) |
+| Ton 0.04 neben der Mitte | In-Band-Interferenz: Konstellation zerstoert, PSK/QAM kippen in hoehere Ordnungen |
+| IQ-Imbalance 2 dB / 20 Grad | BPSK/QPSK/QAM256/OFDM/CW/Barker stabil, QAM64 kippt |
+| 3-Bit-Quantisierung | alle Klassen stabil |
+| 2-Bit-Quantisierung | Grenzfall (15/18): die groben Stufen wirken wie Ausreisser |
+| Mehrweg (1 Symbol, -6 dB) | Chirp/P1 stabil, PSK/QAM kippen (ISI). **Grenze**: ein Echo von genau einer Symbollaenge ist nicht nachweisbar (es liegt in der Autokorrelations-Hauptkeule, kein lokales Maximum). Die Echo-Entzerrung ist Opt-in (`echoEqualize = false`) und korrigiert nur laengere Echos auf Signalen mit niedriger Selbstaehnlichkeit |
+| Frequenzdrift 0.001..0.004 | **mit Traegerdrift-Autofokus**: BPSK/QPSK/QAM16/QAM256/OFDM/FSK2/Chirp stabil (Achse 32 -> 42 bzw. 24 -> 39 Treffer); QAM64 kippt unter Hub 0.004 weiter auf QAM256 (Autofokus wirkt auf amplitudenmodulierte Signale nur teilweise), CW kann nicht profitieren (Ton-Pfad kuerzt vor Stufe 2 ab) |
+| Radar-Codes unter Stoerung | Frank8/P1/Barker13 sind splatterempfindlich (Familie 21, Grenzfall) |

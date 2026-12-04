@@ -59,13 +59,29 @@ struct Features {
     double paprWDbCore = 0.0;
     std::size_t coreLen = 0;
     double chirpR2 = 0.0;
+    // Anteil der Inlier am Chirp-Fit (gewichtete Masse) = Stuetzmasse der
+    // Geraden. Hoch (0.8..1.0) auch bei Stoerungen (Phasenspruenge,
+    // Einbrueche, Notches: sie wiegen nur wenige Prozent der Masse), niedrig,
+    // wenn die Gerade nur einen Teil des Pulses erklaert. Achtung: FSK2,
+    // Treppen und OFDM haben ebenfalls ~1.0 (die MAD-Skala des robusten Fits
+    // nimmt die Zwei-Lagen-Streuung als normal an) - diese Signale trennt das
+    // R^2 (chirpR2), nicht der Inlieranteil.
+    double chirpInlierFrac = 0.0;
     double chirpSweep = 0.0;      // Hub relativ zur Bandbreite
     double chirpSweepAbs = 0.0;   // Hub absolut (cycles/sample) — fuer den
                                    // Fall, dass das Band die ganze Segment-
                                    // Breite umfasst (Fallback-Band)
+    // Steigung des robusten Geradenfits an f_inst in cycles/sample^2. Wird
+    // fuer die Traegerdrift-Entzerrung gebraucht (ClassifierConfig::
+    // driftEqualize): ein Oszillator, der waehrend des Pulses einschwingt,
+    // oder die Doppler-Rate eines bewegten Ziels erzeugen genau diese
+    // lineare Frequenzrampe. Sie ist *kein* Chirp, solange der Hub klein
+    // gegen die belegte Bandbreite bleibt.
+    double chirpSlope = 0.0;
     // gefalteter Chirp (V-Form von f_inst, z. B. P3-Code nach Faltung):
     // R^2 der beiden linearen Haelften (min) und Gesamthub relativ zur BW.
     double chirpFoldR2 = 0.0;
+    double chirpFoldInlierFrac = 0.0;  // min. Inlieranteil beider Haelften
     double chirpFoldSweep = 0.0;
     double chirpFoldSweepAbs = 0.0;
     double dwell = 0.0;

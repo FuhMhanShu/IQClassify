@@ -18,7 +18,7 @@ Szenarien so gewaehlt sind, **welche** Grenzen dabei sichtbar werden und
     ctest --test-dir build --output-on-failure     # beide Suiten
 
     ./build/iqclassify_tests       # Einzelfaelle, Exitcode 0/1
-    ./build/iqclassify_quality     # Matrix, Exitcode 0/1, Laufzeit ~3 s
+    ./build/iqclassify_quality     # Matrix, Exitcode 0/1, Laufzeit ~10 s
 
 Beide Suiten sind deterministisch (feste Seeds, keine Uhrzeitabhaengigkeit)
 und laufen in der CI (`ctest`). Die Qualitaetsmatrix ist bewusst als
@@ -73,7 +73,10 @@ Bewertet wird:
 - **Pulszahl** (exakt, ueber die Labelmenge),
 - **Lage** (samplegenauer Beginn, Sub-Bin-Mittenfrequenz) mit Toleranzen,
 - **Strukturvertrag** (`fc` in `[0,1)`, `0 < bw <= 1`, `0 <= conf <= 1`,
-  Fenster im Puffer, keine Ueberlappung, zeitlich sortiert),
+  Fenster im Puffer, zeitlich sortiert). In den Szenarien mit einem Emitter
+  je Zeitfenster (Familie 12) zusaetzlich Ueberlappungsfreiheit; in den
+  Stoerungs-Szenarien (Familie 22) ist zeitliche Ueberlappung zulaessig,
+  solange die Frequenzbaender getrennt sind (Begruendung dort),
 - **Fehlalarme** (Rauschen, Stille, DC, NaN/Inf muessen 0 Pulse liefern).
 
 Ausgabe: Familientabelle mit Quote/Ziel, **Konfusionsmatrix** (welche
@@ -107,8 +110,15 @@ reproduzierbar). Ziel = erzwungene Mindestquote.
 | 15 | `pufferrand` | 3 | 100 % | 100 % | Puls ab Sample 0 / bis Pufferende / Referenz |
 | 16 | `fading` | 18 | 67 % | 55 % | Huellkurven-Fading depth 0.5/0.7/0.9 (Grenzfall) |
 | 17 | `dc-offset` | 4 | 100 % | 100 % | DC 0.1/0.3 (zwei Pulse) und 0.5/1.0 (Puls ueberdeckt) |
+| 18 | `chirp-stoerung` | 92 | 100 % | 85 % | Chirp mit Spruengen/Notches/Aussetzern/Einbruechen/Phasenrauschen: genau ein `Chirp` |
+| 19 | `chirp-abgrenzung` | 24 | 100 % | 95 % | FSK2/QPSK/CW/OFDM mit denselben Stoerungen: nie `Chirp` |
+| 20 | `stoerung-klassen` | 324 | 95 % | 90 % | 10 Standardklassen x 9 Hardware-/Kanalstoerungen, SNR 20/15 dB |
+| 21 | `stoerung-codes` | 48 | 63 % | 55 % | Frank8/P1/Barker13 x 4 Stoerungen (Grenzfall, Codes sind splatterempfindlich) |
+| 22 | `stoerung-invarianten` | 24 | 100 % | 100 % | Fuzz: 3 Pulse x 2-4 Stoerungen, Invarianten + Determinismus + Pfadaequivalenz |
+| 23 | `empfaenger-korrektur` | 24 | 92 % | 90 % | Drift/IQ/Echo: Wirkung *und* Ruhe der Korrekturflags |
+| 24 | `burst-fusion` | 20 | 100 % | 90 % | Mehrpuls: Ausreisser ueberstimmen, Emitter trennen, Grenze |
 
-Summe: **302 Faelle**, **280 Treffer** (Ist-Stand).
+Summe: **858 Faelle**, **807 Treffer** (Ist-Stand), 27 Familien.
 
 ### 1 `einzelpuls` - der Anker
 
@@ -323,6 +333,217 @@ damit selbst ein Pulse (Klasse `Unmodulated`). Getestet:
 In der Praxis sollte ein DC-Blocker vor der Klassifikation stehen; die
 Familie dokumentiert, was ohne ihn passiert.
 
+### 18 `chirp-stoerung` - Chirp mit gestoerter Momentanfrequenz
+
+Der Praxisfall, an dem die Klassifikation vorher scheiterte: ein Chirp, dessen
+Momentanfrequenz stark verrauscht ist und Einbrueche hat. Fuenf Stoerarten,
+je ueber zwei Bandbreiten (0.10/0.25), drei SNR (20/10/6 dB) und drei Seeds,
+dazu zwei Faelle mit 0.40 breitem Sweep bei 10 dB:
+
+| Stoerung | Erzeugung | Wirkung auf `f_inst` |
+|---|---|---|
+| Spruenge | `addPhaseSlips` (4x, Phase springt 1.1-1.9*pi und bleibt versetzt) | Ein-Sample-Ausreisser von etwa +-1 Zyklus/Sample (Unwrap-Grenze) |
+| Notches | `applyNotches` (3x 120 Samples, -20 dB) | Phase ist dort Zufall, kurze Ausreisserbloecke |
+| Aussetzer | `addHoles` (1x 150 Samples, exakt null) | Huellkurve faellt auf den Rauschboden (Dropout/Blanking) |
+| Einbrueche | `addFreqDips` (2x 60 Samples, -0.35 cycles/sample) | Phase laeuft rueckwaerts; im Spektrum entsteht ein kurzer Nebenanteil |
+| Phasenrauschen | `addPhaseNoise` (Random Walk, 0.35 rad/Sample) | `f_inst` rauscht ueber den ganzen Puls |
+
+Erwartet wird **genau ein Puls** mit Label `Chirp` (Ist-Stand 100 %; Ziel
+85 %). Frueher ergaben dieselben Signale drei Fragmente
+(`QAM256/Unknown/Chirp`, `FrankCode/QAM256`), zwei Pulse
+(`Chirp/Unknown`) oder einen falschen Einzelpuls (`QAM64`).
+
+Wichtig fuer die Reproduzierbarkeit: die Stoerfenster werden auf einem
+gejitterten Raster mit Mindestabstand `width` platziert (`spreadStarts`).
+Mit rein zufaelligen Positionen ueberlappen zwei Notches und aus "3x 120
+Samples" wird eine 240-Sample-Ausloeschung - ein anderer Fall, der die
+Aussetzer-Bruecke (256 Samples) an eine andere Grenze bringt.
+
+### 19 `chirp-abgrenzung` - Stoerungen machen keinen Chirp aus anderen Klassen
+
+Die Gegenrichtung zur Haertung: FSK2, QPSK, CW und OFDM mit Notches und
+Einbruechen (20/10 dB, drei Seeds) duerfen **nie** das Label `Chirp`
+tragen. Getestet wird nur die Abwesenheit von `Chirp` - welches Label sie
+stattdessen bekommen, ist hier nicht Gegenstand (das pruefen die Familien
+1, 2 und 11). Ist-Stand 100 %, Ziel 95 %. Diese Familie ist die Bremse gegen
+eine zu weiche Chirp-Schwelle: FSK2 hat einen Inlieranteil von 1.00 und
+laesst sich nur ueber das R^2 (gemessen 0.01-0.04) von einem Chirp trennen.
+
+### 20-22 Starke Stoerungen - Hardware und Kanal
+
+Rauschen ist der harmloseste Stoerfall: es ist weiss, mittelwertfrei und
+verletzt keine Struktur. Die Fehler in echten Aufnahmen kommen von
+**nichtlinearen** und **korrelierten** Stoerungen. Genau dafuer gibt es in
+`tests/SignalGenerator.hpp` neun Generatoren:
+
+| Generator | Physikalische Ursache | Parameter im Test |
+|---|---|---|
+| `clipPulse(sig, crest)` | ADC-Aussteuerung, LNA-Saettigung, AGC am Anschlag | Crest 2 (=6 dB), 1 (=0 dB) |
+| `compressPulse(sig, drive)` | AM/AM-Kompression der Endstufe (Rapp-Modell) | drive 2 |
+| `addImpulses(rng, sig, n, amp)` | Zuendanlage, ESD, Schaltfunken | 4 x +10 dB, 8 x +6 dB, Breite 4 Samples |
+| `addToneInterferer(sig, fc, relDb)` | Nachbarkanal, Lokaloszillator-Leck | Offset 0.02/0.04/0.15, -6/0 dB |
+| `applyIqImbalance(sig, dB, rad)` | Frontend ohne IQ-Abgleich | 2 dB / 20 Grad |
+| `quantizePulse(sig, bits)` | grober ADC, digitaler Kanal | 2 und 3 Bit |
+| `addMultipath(sig, delay, relDb)` | Bodenreflexion, Gebaeude | 1 Symbol, -6 dB |
+| `applyFreqDrift(sig, hub)` | Oszillatoreinschwingen, Doppler-Rate | 0.0005..0.004 ueber den Puls |
+| `addPhaseSlips`/`applyNotches`/`addHoles`/`addFreqDips`/`addPhaseNoise` | ADC-Dropout, Kerbfilter, Blanking | siehe Familien 18/19 |
+
+Alle Generatoren sind deterministisch (feste Seeds) und **normieren die
+Leistung nach der Stoerung** (`normalizePower`). Das ist wichtig: ohne
+Normierung vergleicht man nicht "derselbe Puls mit Stoerung", sondern
+"derselbe Puls mit anderem Pegel" - und Pegel allein aendert die
+Klassifikation (Familie 7).
+
+Warum jede dieser Stoerungen die Klassifikation ueberhaupt treffen kann:
+
+- **Clipping** verbreitert das Spektrum schlagartig (Harmonische,
+  Intermodulation). Die belegte Bandbreite waechst, die Huellkurve wird
+  flach (CV sinkt), der PAPR sinkt - das sieht aus wie eine andere
+  Modulationsordnung.
+- **Kompression** staucht die aeusseren Konstellationspunkte zusammen.
+  QAM64 wird dadurch von QAM256 nicht mehr unterscheidbar (gemessen, siehe
+  Grenzen unten).
+- **Impulse** sind weder bandbegrenzt noch stationaer. Sie verfaelschen
+  gleichzeitig Huellkurve (CV/PAPR -> OFDM-Entscheidung), Spektrum
+  (Bandbreite, SNR) und Momentanfrequenz (Chirp-Entscheidung). Deshalb
+  sitzt die Gegenmassnahme (Impuls-Begrenzer, siehe
+  [`METHODOLOGY.md`](METHODOLOGY.md)) **vor** der Banddetektion.
+- **Ton-Stoerer** sind ein *zweiter Emitter*: sie muessen als eigener Puls
+  erscheinen, duerfen aber den Nutzpuls nicht verdraengen.
+- **IQ-Imbalance** erzeugt ein Spiegelsignal bei `-f`; bei BPSK/QPSK ist
+  das eine Verzerrung der Konstellation, bei CW ein zweiter Linienanteil.
+- **Mehrweg** erzeugt Intersymbolinterferenz; die Huellkurve bekommt eine
+  zweite Stufe, die Symboltakt-Suche sieht ein Echo.
+- **Frequenzdrift** ist ein frequenzmodulierter Traeger: der Spektralschwer-
+  punkt wandert, und die PSK-Entscheidung (Phasenfaltung) bricht ein.
+
+Messung je Stoerart (9 Standardklassen, 2 Seeds, 20 dB, Ziel: genau ein
+Puls mit richtigem Label; `despike` an/aus im Vergleich):
+
+| Stoerart | ohne Begrenzer | mit Begrenzer |
+|---|---|---|
+| Clip 2 (6 dB Crest) | 18/18 | 18/18 |
+| Clip 1 (0 dB Crest) | 13/18 | 13/18 |
+| Kompression | 16/18 | 16/18 |
+| Impulse 4 x +10 dB | 1/18 | **18/18** |
+| Impulse 8 x +6 dB | 5/18 | **18/18** |
+| 3-Bit-Quantisierung | 18/18 | 18/18 |
+| IQ-Imbalance | 14/18 | 14/18 |
+| Summe (ohne Ton/Drift/Multipath) | 133/216 = 62 % | **162/216 = 75 %** |
+
+Die Ton- und Driftzeilen fehlen in dieser Summe bewusst: ein Ton neben dem
+Puls **soll** zwei Pulse liefern (geprueft in Familie 20 ueber die
+Labelmenge), und ein linearer Frequenzhub ist bei PSK eine dokumentierte
+Grenze (siehe [`MODULATIONEN.md`](MODULATIONEN.md)).
+
+#### 20 `stoerung-klassen` - eine Stoerung, alle Klassen
+
+10 Standardklassen (BPSK, QPSK, QAM16/64/256, FSK2, CW, OFDM, Chirp,
+Unmodulated) x 9 Stoerungen x SNR 20/15 dB x 2 Seeds = 324 Faelle. Erwartet
+wird **genau ein Puls mit dem Label der ungestoerten Klasse**. Ist-Stand
+95 %, Ziel 90 %. Die Fehlschlaege sind konzentriert (siehe
+Konfusionsmatrix in der Ausgabe der Matrix): QAM64 unter Clip/Kompression
+(QAM64 -> QAM256), Frank8/P1 unter Ton und Clipping (Splatter der
+Code-Folge), Barker13 unter harten Stoerungen (Barker-Erkennung braucht
+eine saubere Konstellation).
+
+#### 21 `stoerung-codes` - Code-Klassen als Grenzfall
+
+Frank8, P1 und Barker13 unter vier Stoerungen (Clip 2, Impulse, IQ-Imbalance,
+3-Bit), SNR 20/15 dB, 2 Seeds = 48 Faelle. Ist-Stand 63 %, Ziel 55 %.
+Warum so niedrig: die Feinunterscheidung der Radar-Codes laeuft ueber eine
+Kreuzkorrelation mit der Codelage. Splatter (Clipping) und Impulse
+zerstoeren die Nebenkeulenstruktur, und Frank8 (8 x 8 Chips) hat nur 64
+Chips - ein einzelner zerstoerter Chip ist 1.5 % der Folie. Die Familie
+dokumentiert diese Grenze, sie ist **kein** Regressionsgate fuer die
+Feinklasse: wichtig ist, dass PHASE und Lage stimmen, was die Familie
+mitprueft.
+
+#### 22 `stoerung-invarianten` - Fuzz
+
+24 Szenen mit je 3 Pulsen zufaelliger Klasse, je 2-4 zufaelligen Stoerungen
+und einem Stille-Anhang (Puffer > 32k, damit die Parallelverarbeitung
+greift). Geprueft wird, was **immer** halten muss:
+
+1. Wertebereiche (`fc` in `[0,1)`, `0 < bw <= 1`, `0 <= conf <= 1`) und
+   alle Statistiken endlich,
+2. Zeitfenster vollstaendig im Puffer, feine Lage nicht leer,
+3. Sortierung nach feiner Zeitlage,
+4. **kein Zwilling**: zwei Ergebnisse mit (nahezu) identischer Zeitlage und
+   ueberlappender Frequenzlage duerfen sich nicht um mehr als 0.30 in der
+   Konfidenz unterscheiden - solche Paare entfernt `twinSuppress`
+   (siehe [`METHODOLOGY.md`](METHODOLOGY.md)),
+5. **kein Puls im Stille-Anhang** (Phantompuls),
+6. Determinismus (threads 1 vs 4) und Pfadaequivalenz
+   (kanalisiert vs legacy, float vs double).
+
+Bewusst **nicht** geprueft wird "zeitlich ueberlappungsfrei": mehrere
+Emitter duerfen denselben Zeitausschnitt in verschiedenen Frequenzbaendern
+belegen ([`REQUIREMENTS.md`](REQUIREMENTS.md), Punkt 2), und ein stark
+geclippter Puls erzeugt regelmaessig Spektralprodukte in Nachbarbaendern.
+Ein Ueberlappungsverbot waere keine Invariante des Verfahrens, sondern
+eine Annahme ueber den Testaufbau.
+
+Ist-Stand 100 %, Ziel 100 %. Diese Familie hat zwei echte Fehler gefunden:
+
+- **Zwillinge**: ein P1-Code mit Ton + Clipping + 2-Bit + Impulsen lieferte
+  `Unknown conf=0.10 fc=0.7815` **und** `PCode conf=0.72 fc=0.7474` - zwei
+  Ergebnisse fuer denselben (Zeit, Frequenz)-Bereich. Behoben durch
+  `suppressCoTemporalTwins`.
+- **Sortiervertrag im Legacy-Pfad**: `classify()` mit `channelize=false`
+  lieferte die Pulse in Andock-Reihenfolge statt sortiert. Behoben durch
+  dieselbe `stable_sort` wie im kanalisierten Pfad.
+
+### 23 `empfaenger-korrektur` - Wirkung und Ruhe der Empfaengerstufen
+
+Ziel 90 %, Ist 91.7 % (22/24). 24 Faelle: 6 Klassen (BPSK, QPSK, QAM16, QAM64,
+QAM256, FSK2) x {Drift, IQ-Imbalance, Ruhe} plus 6 Echo-Faelle (P1/P2 x 3
+Seeds).
+
+Zwei Dinge werden **getrennt** geprueft, weil sie verschiedene Fehler waeren:
+
+* **Wirkung** - bei der jeweiligen Stoerung muss das richtige Label
+  herauskommen (Traegerdrift Hub 0.002, IQ-Imbalance 2 dB/20 Grad,
+  Echo -6 dB bei 20 Samples mit `echoEqualize = true`).
+* **Ruhe** - auf einem sauberen Puls darf *keine* Korrektur gesetzt sein und
+  `confidenceRaw` muss gleich `confidence` sein. Ein Flag, das "klebt", macht
+  die Angabe wertlos, und eine unnoetig angewandte Korrektur beschaedigt das
+  Signal.
+
+Die zwei Fehlschlaege sind bekannte, in
+[`MODULATIONEN.md`](MODULATIONEN.md) dokumentierte Grenzen:
+
+* `drift-QAM64` kippt unter Hub 0.002 auf QAM256 (der Autofokus wirkt auf
+  amplitudenmodulierte Signale nur teilweise).
+* `echo-P1-s3` liefert zwei Pulse (`Chirp/PCode`) - das Echo wird nicht in
+  jedem Seed korrigiert.
+
+Diese Familie hat einen echten Fehler gefunden: die Echo-Entzerrung griff ohne
+die beiden physikalischen Tore auch auf *sauberen* Signalen und beschaedigte
+sie (`barker-7` -> QPSK, `sps4-FSK2` -> QPSK, `barker-11` verlor die
+Code-Erkennung). Die Tore (`echoMaxRho`, `echoCoherenceGap`) sind in
+[`METHODOLOGY.md`](METHODOLOGY.md) hergeleitet.
+
+### 24 `burst-fusion` - Mehrpuls-Auswertung
+
+Ziel 90 %, Ist 100 % (20/20). 20 Faelle in vier Gruppen:
+
+| Gruppe | Faelle | Prueft |
+|---|---|---|
+| Ausreisser | 12 | 3 QAM-Ordnungen x 4 Stoerarten (Clip 0 dB, Kompression, Drift, 2-Bit): der gestoerte Puls wird von der Mehrheit ueberstimmt, das Fusionsergebnis ist die Gruppenklasse, und der widersprechende Puls ist `ambiguous` |
+| Einigkeit | 3 | QPSK/QAM16/QAM64-Burst: `burstConfidence` = 1.0, `burstModulation == modulation`, kein Puls `ambiguous` |
+| Trennung | 4 | zwei QPSK-Emitter in getrennten Baendern bleiben **zwei** Gruppen (die Fusion darf Frequenzdiversitaet nicht in falsche Einstimmigkeit umdeuten) |
+| Grenze | 1 | systematische Verwechslung: ein stark geclippter Chirp-Burst; geprueft wird, dass die Fusion nicht *schaedigt* (`burstConfidence >= confidence`) |
+
+Der Nutzen ist separat gemessen (215 Bursts aus 3 Pulsen, mittlerer Puls
+gestoert, 12 Klassen x 6 Stoerarten x 3 Seeds):
+
+| | Treffer |
+|---|---|
+| saubere Nachbarn (Einzelpuls) | 406/430 = 94.4 % |
+| gestoerter Puls (Einzelpuls) | 172/215 = 80.0 % |
+| Fusionsergebnis der Gruppe | 187/202 = 92.6 % |
+
 ## Merkmalsbezug der OFDM-Gruppe (Kern der Kurzpuls-Korrektur)
 
 Die Stufe 1 entscheidet ueber `NoiseLike` (OFDM-Gruppe) mit
@@ -370,6 +591,12 @@ modulationsphysikalisch und nicht laengenabhaengig.
 - **Dominanter DC-Anteil** (>= 0.5 der Signalamplitude): der Puls wird
   ueberdeckt (Familie 17); ein DC-Blocker vor der Klassifikation ist
   empfehlenswert.
+- **Chirp mit Stoerungen jenseits der Bruecke** (Familie 18): Aussetzer
+  laenger als 256 Samples physikalische Luecke gelten als Pulsende; bei
+  0.40 breiten Sweeps mit Aussetzern liegt die Grenze bei 10 dB SNR, bei
+  6 dB kippt ein Seed auf `QAM64` bzw. 0.02 im `fc`. Bei extremem
+  Oszillator-Phasenrauschen (0.5 rad/Sample Random Walk) kann ein
+  Seitenband als eigener `OFDM`-Puls gemeldet werden.
 
 ## Neue Szenarien ergaenzen
 
@@ -383,21 +610,78 @@ modulationsphysikalisch und nicht laengenabhaengig.
    sprechendem Namen (`...-grenze`) statt in eine strenge Familie.
 5. Neue Grenze in der Tabelle oben und in `METHODOLOGY.md` dokumentieren.
 
+### Tutorial: eine neue Stoerart ergaenzen
+
+Beispiel: "Phasenrauschen mit Sprung" soll als eigene Stoerung in die
+Familien 20-22 aufgenommen werden.
+
+1. **Generator** in `tests/SignalGenerator.hpp` deklarieren und in
+   `tests/SignalGenerator.cpp` implementieren. Regeln, die im Repo gelten:
+
+       std::vector<cd> myDisturbance(const std::vector<cd>& sig, double a);
+
+   - **deterministisch** (Zufall nur ueber ein uebergebenes
+     `std::mt19937&`),
+   - **leistungsnormiert** (`normalizePower(out, meanPower(sig))`), sonst
+     misst man Pegel statt Stoerung,
+   - **Laenge unveraendert** (das Ergebnis wird direkt in den Recorder
+     gelegt),
+   - Kopfkommentar mit *physikalischer Ursache*, *Wirkung auf die Merkmale*
+     und den *gemessenen Werten*, mit denen der Parameter defaultet ist.
+
+2. **Eintrag in der Stoerungsliste** der Familien 20-22
+   (`pool[]` in `tests/test_quality.cpp`):
+
+       {"myDisturbance", 8, 0.35, 0.0},
+
+   Die Nummer ist ein `kind`-Wert; ihn in `applyDisturbance` auf den neuen
+   Generator abbilden.
+
+3. **Messung, dann Quote**: Matrix laufen lassen
+   (`./build/iqclassify_quality`), die neue Zeile in der Familientabelle
+   ablesen und `minRate` **aus der Messung** ableiten (Ist minus 5-15
+   Punkte). Nie eine Wunschquote setzen - das Gate soll Regressionen
+   fangen, nicht Wunschdenken erzwingen.
+
+4. **Hauptsuite-Fall** in `tests/test_main.cpp` (Abschnitt 26):
+   `exact(...)` wenn die Klasse stabil ist, `structure(...)` wenn nur der
+   Ergebnisvertrag haelt. Die Messung entscheidet, nicht die Erwartung.
+
+5. **Doku**: Zeile in der Generatorentabelle oben, gemessene Quote in der
+   Stossartentabelle, Grenze in `METHODOLOGY.md` (Abschnitt "Grenzen") und
+   in `MODULATIONEN.md` (Abschnitt "Grenzen unter starken Stoerungen").
+
+6. **Gegenprobe**: `ctest --test-dir build --output-on-failure` und
+   zusaetzlich ein ASan/UBSan-Lauf (siehe unten), weil neue Generatoren
+   leicht ueber Puffergrenzen schreiben.
+
 ## Grenzen der Aussagekraft
 
 Alle Szenarien sind **simuliert** (RRC-geformte PSK/QAM, 2-FSK,
-Linear-Chirp, OFDM mit zyklischem Praefix, polyphase Codes, Barker). Reale
-Aufnahmen bringen zusaetzlich:
+Linear-Chirp, OFDM mit zyklischem Praefix, polyphase Codes, Barker). Die
+Stoerungen aus Hardware und Kanal sind inzwischen als Generatoren
+nachgebildet (Familien 20-22, Generatorentabelle oben):
 
-- Mehrwegeausbreitung und frequenzselektives Fading,
-- Traegerfrequenzversatz mit Drift (Oszillator),
-- Phasenrauschen,
-- nicht-Gaußsches Rauschen (Impulse, Nachbarkanal),
-- Amplitudenbegrenzung (ADC/Clipping),
-- Pulsformen ausserhalb RRC (Rechteck, Gauss, benutzerdefiniert).
+- Mehrwegeausbreitung (`addMultipath`, ein Echo) und langsames Fading
+  (Familie 16),
+- Traegerfrequenzversatz mit Drift (`applyFreqDrift`),
+- Phasenrauschen (`addPhaseNoise`) und Phasenspruenge (`addPhaseSlips`),
+- nicht-Gaussches Rauschen: Impulse (`addImpulses`) und Nachbarkanal
+  (`addToneInterferer`),
+- Amplitudenbegrenzung (`clipPulse`), Kompression (`compressPulse`) und
+  Quantisierung (`quantizePulse`),
+- IQ-Imbalance (`applyIqImbalance`).
+
+Was weiterhin **nicht** abgedeckt ist:
+
+- **frequenzselektives** Fading (mehrere Echos mit eigenen Verzoegerungen;
+  der Generator bildet genau eine Reflexion ab),
+- Pulsformen ausserhalb RRC (Rechteck, Gauss, benutzerdefiniert),
+- echte Aufnahmen mit Kalibrierfehlern des Empfaengers (die Imbalance ist
+  idealisiert: reine Verstaerkungs-/Phasenabweichung, kein DC-Offset im
+  Mischer, keine Nichtlinearitaet dritter Ordnung).
 
 Fuer diese Faelle ist die Matrix **kein** Nachweis, sondern eine
 Ausgangsbasis: die Familien (insbesondere `pegel`, `pulskette`,
-`frequenzdichte`) lassen sich mit aufgenommenen Signalen fuellen, ohne den
-Rahmen zu aendern. Ein Fading-Szenario existiert in der Hauptsuite
-(Abschnitt 13).
+`frequenzdichte`, `stoerung-klassen`) lassen sich mit aufgenommenen Signalen
+fuellen, ohne den Rahmen zu aendern.

@@ -348,7 +348,15 @@ std::pair<double, double> rsFromCyclic(const std::vector<double>& env2,
         auto localScore = [&](long k) {
             std::vector<double> nb;
             nb.reserve(static_cast<std::size_t>(2 * win));
-            for (long j = k - win; j <= k + win; ++j) {
+            // Das Nachbarschaftsfenster muss im erweiterten K-Bereich
+            // [kLoW, kHiW) bleiben: sonst liest magW(j) unterhalb von kLoW
+            // (Indexunterlauf, mit ASan reproduzierbar bei kurzen Pulsen, wo
+            // win bis zu (kHi-kLo)/6 und kLoW nur kLo/2 ist) bzw. oberhalb
+            // von kHiW. Beide Grenzen sind reine Fensterraender; das Fenster
+            // wird dort verkuerzt, nicht aufgefuellt.
+            const long jLo = std::max(k - win, kLoW);
+            const long jHi = std::min(k + win, kHiW - 1);
+            for (long j = jLo; j <= jHi; ++j) {
                 if (std::abs(j - k) <= 1) continue;
                 nb.push_back(magW(j));
             }
@@ -1320,10 +1328,14 @@ bool stage1(const Features& f, const ClassifierConfig& cfg,
         *out = CoarseClass::FrequencyModulated;
         return true;
     }
-    if ((f.chirpR2 > cfg.tChirpR2 &&
+    // Chirp: robust gefittete Gerade (IRLS/Tukey) mit Mindest-Inlieranteil,
+    // damit Stoerungen (Phasenspruenge, Einbrueche, Notches) die Entscheidung
+    // nicht kippen, ein Zwei-Ton-Signal aber auch nicht als Gerade zaehlt.
+    if ((f.chirpR2 > cfg.tChirpR2 && f.chirpInlierFrac >= cfg.tChirpInliers &&
          (f.chirpSweep > cfg.tChirpSweep ||
           f.chirpSweepAbs > cfg.tChirpSweepAbs)) ||
         (f.chirpFoldR2 > cfg.tChirpFoldR2 &&
+         f.chirpFoldInlierFrac >= cfg.tChirpInliers &&
          (f.chirpFoldSweep > cfg.tChirpSweep ||
           f.chirpFoldSweepAbs > cfg.tChirpSweepAbs))) {
         *out = CoarseClass::FrequencyModulated;
@@ -1357,9 +1369,51 @@ ModulationType qamTypeFromOrder(int m) {
 
 std::pair<ModulationType, double> qamOrder(const std::vector<cd>& s,
                                            const ClassifierConfig& cfg,
-                                           double snrDb) {
+                                           double snrDb,
+                                           bool* imageRejected) {
     const double sig2 = 0.5;
     const double base = 1.0 / 3.0;
+    // == IQ-Bildkorrektur (siehe ClassifierConfig::qamImageReject) ==
+    // Eine Verstaerkungs-/Phasenabweichung zwischen I und Q ist eine
+    // widely-lineare Verzerrung y = x + alpha*conj(x): das Spiegelbild des
+    // negativen Frequenzanteils liegt dann im Band. Fuer die
+    // ordnungsbestimmende Konstellation (QAM >= 16, rotationssymmetrisch)
+    // ist alpha direkt messbar und exakt herausrechenbar:
+    //     alpha = E[y^2]/(2*E[|y|^2]),   y' = (y - alpha*conj(y))/(1-|alpha|^2)
+    // Der Faktor 2 ist wesentlich: fuer eine zirkulaere Konstellation
+    // (E[x^2] = 0) gilt E[y^2] = 2*alpha*E[|x|^2], der naheliegende Schaetzer
+    // E[y^2]/E[|y|^2] liefert also den *doppelten* Koeffizienten und die
+    // Korrektur fuegt ein Bild ein, statt es zu entfernen (gemessen: QAM16
+    // unter IQ-Imbalance fiel dadurch von 4/4 auf 1/4).
+    // Der *Stichproben*-Wert von E[y^2] ist allerdings selbst bei ideal
+    // zirkulaerem Signal nicht null, sondern streut mit ~1/sqrt(N) (rund
+    // 0.05 bei 400 Symbolen). Deshalb erst ab qamImageMinAlpha korrigieren -
+    // ohne diese Schwelle verschiebt die Korrektur auch saubere Signale und
+    // die Ordnungsentscheidung kippt (gemessen: QAM16 unter IQ-Imbalance
+    // 4/4 -> 0/4, sauberes QAM64 4/4 -> 1/4).
+    std::vector<cd> sbuf;
+    const std::vector<cd>* sp = &s;
+    if (cfg.qamImageReject && s.size() >= 16) {
+        cd num(0.0, 0.0);
+        double den = 0.0;
+        for (const cd& v : s) {
+            num += v * v;
+            den += std::norm(v);
+        }
+        if (den > 0.0) {
+            const cd alpha = num / (2.0 * den);
+            const double am = std::abs(alpha);
+            if (am > cfg.qamImageMinAlpha && am < 0.8) {
+                const double g = 1.0 / std::max(1e-9, 1.0 - am * am);
+                sbuf.resize(s.size());
+                for (std::size_t i = 0; i < s.size(); ++i)
+                    sbuf[i] = (s[i] - alpha * std::conj(s[i])) * g;
+                sp = &sbuf;
+                if (imageRejected) *imageRejected = true;
+            }
+        }
+    }
+    const std::vector<cd>& ss = *sp;
     const int orders[3] = {16, 64, 256};
     double scores[3];
     for (int oi = 0; oi < 3; ++oi) {
@@ -1373,13 +1427,13 @@ std::pair<ModulationType, double> qamOrder(const std::vector<cd>& s,
             const double cs = std::cos(rot);
             const double sn = std::sin(rot);
             double e = 0.0;
-            for (const cd& v : s) {
+            for (const cd& v : ss) {
                 const double p = (v.real() * cs - v.imag() * sn) / d0;
                 const double kk = std::nearbyint((p - 1.0) * 0.5);
                 const double dx = p - (2.0 * kk + 1.0);
                 e += dx * dx;
             }
-            e /= static_cast<double>(s.size());
+            e /= static_cast<double>(ss.size());
             if (!have || e < eb) {
                 eb = e;
                 have = true;
@@ -1421,7 +1475,8 @@ std::pair<ModulationType, double> qamOrder(const std::vector<cd>& s,
 // --------------------------------------------------------------------------
 std::pair<ModulationType, double> classifyPhase(const Features& f,
                                                 const ClassifierConfig& cfg,
-                                                const std::vector<cd>& y) {
+                                                const std::vector<cd>& y,
+                                                bool* imageRejected) {
     // OFDM via zyklischem Praefix (starke, orthogonale Evidenz). Nicht bei
     // klarer 2-PSK-Faltung: ein repetitiver Barker-Code hat dieselbe
     // Periodizitaet wie ein zyklischer Praefix.
@@ -1504,23 +1559,74 @@ std::pair<ModulationType, double> classifyPhase(const Features& f,
         ? static_cast<double>(idx.back() - idx.front()) /
               static_cast<double>(idx.size() - 1)
         : 8.0;
-    if (f2 > cfg.tFold2 && k42 > 1.5) {
-        // Feinklasse: BPSK-Puls mit Barker-Code?
+    // == Zyklostationaere ZusatzEvidenz (siehe detail::cyclicCoherence) ==
+    // Die Phasenfaltung f2/f4 arbeitet auf den *entpackten Phasen* und
+    // braucht deshalb einen sauber entfernten Resttraeger sowie intakte
+    // Symbolgrenzen. Das zyklische Moment Q_2 = |sum s^2|/sum|s|^2 (ueber den
+    // Traeger maximiert, also lageinvariant) misst dagegen direkt die
+    // Konstellationssymmetrie und ist gegen Resttraeger, Phasendrehung,
+    // Amplitudenskalierung und Taktfehler unempfindlich. Gemessen bei 20 dB:
+    // BPSK 0.95, QPSK 0.12, QAM64 0.16, CW 0.99 - Trennung mit grossem
+    // Abstand. Q_2 ist damit die *Bestaetigung* fuer BPSK (und die
+    // Vorbedingung fuer die Code-Suche), nicht der alleinige Entscheider:
+    // entlang der Kette bleibt die Reihenfolge Erhaltung der bisherigen
+    // Kriterien, Q_2 oeffnet nur zusaetzliche Faelle.
+    //
+    // Bedarfsgesteuerte Auswertung: jedes zyklische Moment kostet ein FFT
+    // ueber die ganze Pulslaenge (Nullauffuellung auf >= 2*n). Unbedingt
+    // berechnet kostete das gemessen 80 % der Gesamtlaufzeit des
+    // 2-Mio-Sample-Benchmarks (12 ms -> 21.7 ms). Die Momente koennen die
+    // Entscheidung aber nur in bestimmten Faellen beeinflussen; in allen
+    // anderen wird das FFT gespart:
+    //   * Q_2 wirkt nur im BPSK-Zweig und nur bei k42 > tCycK42Min. Ist der
+    //     Zweig schon durch die Faltung f2 entschieden (foldBpsk), ist Q_2
+    //     ohne Einfluss.
+    //   * Q_4 wirkt nur im QPSK-Zweig (Gate 0.8 < k42 < 1.6). Ist dieser
+    //     Zweig schon durch f4 entschieden (foldQpsk) oder entscheidet der
+    //     BPSK-Zweig vorher, ist Q_4 ohne Einfluss.
+    // Beide Bedingungen sind *exakt* die der Zweige weiter unten - es
+    // aendert sich also kein einziges Ergebnis, nur der Aufwand. Damit
+    // bezahlen saubere BPSK/QPSK/QAM-Pulse (der Normalfall) gar kein FFT
+    // mehr, und nur die Grenzfaelle (k42 im PSK-Bereich, Faltung schwach)
+    // zahlen den vollen Preis.
+    const bool foldBpsk = f2 > cfg.tFold2 && k42 > 1.5;
+    const bool foldQpsk = f4 > cfg.tFold4 && 0.75 < k42 && k42 < 1.35;
+    const bool needQ2 = !foldBpsk && k42 > cfg.tCycK42Min;
+    const bool needQ4 = !foldBpsk && !foldQpsk && k42 > 0.8 && k42 < 1.6;
+    const double q2 = needQ2 ? detail::cyclicCoherence(s, 2, 1) : 0.0;
+    const double q4 = needQ4 ? detail::cyclicCoherence(s, 4, 1) : 0.0;
+    const bool cycBpsk = q2 > cfg.tCyc2 && k42 > cfg.tCycK42Min;
+    // QPSK-Evidenz braucht *beide* Bedingungen: Q_2 klein (kein
+    // Rest-Amplitudenmuster) und Q_4 gross (4-Phasen-Symmetrie) - und eine
+    // konstante Huellkurve. Ohne das Huellkurven-Gate wurde geclipptes
+    // QAM256 (Q_2 = 0.16, Q_4 = 0.29, k42 ~ 1.4) als QPSK gemeldet
+    // (gemessen: 4/4 -> 0/4 unter Clip 0 dB und Kompression).
+    const bool cycQpsk = q2 < cfg.tCyc2Low && q4 > cfg.tCyc4 &&
+                         cvSym < cfg.tCvPskHi && k42 > 0.8 && k42 < 1.6;
+    if ((f2 > cfg.tFold2 && k42 > 1.5) || cycBpsk) {
+        // Feinklasse: BPSK-Puls mit Barker-Code? Die Code-Suche laeuft
+        // *vor* dem BPSK-Fallback - ein Barker-Puls, dessen
+        // Phasenfaltung durch Stoerungen knapp unter der Schwelle bleibt,
+        // wird so trotzdem als Code erkannt (gemessen: Barker13 unter
+        // Stoerungen fiel sonst auf BPSK zurueck).
         const int bl = barkerMatchSlice(y, f, cfg, spsEst);
         if (bl > 0)
             return {ModulationType::BarkerCode,
                     std::min(0.98, 0.65 + 0.02 * bl)};
-        return {ModulationType::BPSK, std::min(0.98, 0.5 + f2 * 0.4)};
+        return {ModulationType::BPSK,
+                std::min(0.98, 0.5 + std::max(f2, q2) * 0.4)};
     }
-    if (f4 > cfg.tFold4 && 0.75 < k42 && k42 < 1.35) {
-        return {ModulationType::QPSK, std::min(0.98, 0.5 + f4 * 0.4)};
+    if ((f4 > cfg.tFold4 && 0.75 < k42 && k42 < 1.35) || cycQpsk) {
+        return {ModulationType::QPSK,
+                std::min(0.98, 0.5 + std::max(f4, 1.0 - q2) * 0.4)};
     }
     if (k42 > 1.5 && cvSym < cfg.tCvPskHi) {
         const int bl = barkerMatchSlice(y, f, cfg, spsEst);
         if (bl > 0) return {ModulationType::BarkerCode, 0.8};
         return {ModulationType::BPSK, 0.55};
     }
-    if (0.8 < k42 && k42 < 1.35 && cvSym < cfg.tCvPskHi && f4 > 0.55) {
+    if (0.8 < k42 && k42 < 1.35 && cvSym < cfg.tCvPskHi &&
+        (f4 > 0.55 || cycQpsk)) {
         return {ModulationType::QPSK, 0.55};
     }
     if (cvSym < cfg.tCvConstMod) {
@@ -1528,7 +1634,7 @@ std::pair<ModulationType, double> classifyPhase(const Features& f,
         return {ModulationType::Unknown, 0.2};
     }
     // QAM-Pfad
-    auto res = qamOrder(s, cfg, f.snrDb);
+    auto res = qamOrder(s, cfg, f.snrDb, imageRejected);
     if (res.first == ModulationType::QAM64 ||
         res.first == ModulationType::QAM256) {
         const double d64 = std::abs(k42 - cfg.k42Qam64);
@@ -1545,7 +1651,8 @@ std::pair<ModulationType, double> classifyPhase(const Features& f,
 std::pair<ModulationType, double> stage2(const Features& f,
                                          const ClassifierConfig& cfg,
                                          CoarseClass coarse,
-                                         const std::vector<cd>& y) {
+                                         const std::vector<cd>& y,
+                                         bool* imageRejected) {
     if (coarse == CoarseClass::Tone) {
         return {ModulationType::Unmodulated, 0.9};
     }
@@ -1570,6 +1677,23 @@ std::pair<ModulationType, double> stage2(const Features& f,
                               y.begin() + static_cast<std::ptrdiff_t>(a1));
             }
         }
+        // Vorrang der *linearen* Chirp-Evidenz vor den Polyphase-Codes
+        // (Frank/P1/P2): eine robuste Gerade mit R^2 nahe 1 ist die
+        // staerkere Aussage, ein Frank-/P-Code erreicht auf dem linearen Fit
+        // nur R^2 ~ 0.0-0.4 (Treppe). Ohne diesen Vorrang "gewinnt" der
+        // Code-Matched-Filter bei Stoerungen: ein Chirp mit zwei kurzen
+        // Aussetzern (Phasensprünge) wurde als FrankCode gemeldet, obwohl
+        // der robuste Chirp-Fit R^2 = 1.00 lieferte.
+        // Die *gefaltete* Chirp-Erkennung bleibt bewusst dahinter: eine
+        // Treppe (Frank) hat ebenfalls Sprünge und würde sonst als
+        // Sägezahn-Chirp durchgehen.
+        if (f.chirpR2 > cfg.tChirpR2 &&
+            f.chirpInlierFrac >= cfg.tChirpInliers &&
+            (f.chirpSweep > cfg.tChirpSweep ||
+             f.chirpSweepAbs > cfg.tChirpSweepAbs)) {
+            return {ModulationType::Chirp,
+                    std::min(0.98, 0.5 + 0.45 * f.chirpR2)};
+        }
         double frankR2 = 0.0;
         double platLen = 0.0;
         const int frankM = detectFrankOrder(f, cfg, &frankR2, &platLen);
@@ -1583,14 +1707,14 @@ std::pair<ModulationType, double> stage2(const Features& f,
             if (law != 0) return {ModulationType::PCode, conf};
             return {ModulationType::FrankCode, conf};
         }
-        if ((f.chirpR2 > cfg.tChirpR2 &&
-         (f.chirpSweep > cfg.tChirpSweep ||
-          f.chirpSweepAbs > cfg.tChirpSweepAbs)) ||
-        (f.chirpFoldR2 > cfg.tChirpFoldR2 &&
-         (f.chirpFoldSweep > cfg.tChirpSweep ||
-          f.chirpFoldSweepAbs > cfg.tChirpSweepAbs))) {
+        // Gefalteter Chirp (Sägezahn, z. B. P3) erst nach den Codes: dort
+        // ist der Sprung Teil der Code-Struktur und nicht der eines Chirps.
+        if (f.chirpFoldR2 > cfg.tChirpFoldR2 &&
+            f.chirpFoldInlierFrac >= cfg.tChirpInliers &&
+            (f.chirpFoldSweep > cfg.tChirpSweep ||
+             f.chirpFoldSweepAbs > cfg.tChirpSweepAbs)) {
             return {ModulationType::Chirp,
-                    std::min(0.98, 0.5 + 0.45 * f.chirpR2)};
+                    std::min(0.98, 0.5 + 0.45 * f.chirpFoldR2)};
         }
         // P1/P2 kleiner Ordnung: die Stufen sind durch die Impulsformung so
         // verschmiert, dass das Histogramm keine Treppe findet — die
@@ -1627,7 +1751,7 @@ std::pair<ModulationType, double> stage2(const Features& f,
         }
         return {ModulationType::OFDM, std::min(0.8, conf)};
     }
-    return classifyPhase(f, cfg, y);
+    return classifyPhase(f, cfg, y, imageRejected);
 }
 
 // Vollsuche der Symbolratenlinie im zyklischen Spektrum eines reellen
@@ -1709,7 +1833,443 @@ void sanitizeSlice(std::vector<cd>& y) {
     }
 }
 
+// Zeitlicher Puls-Support eines Ergebnisses in Original-Samples. Verwendet
+// wird die *grobe* Segment-/Crop-Lage (startSample, numSamples), nicht die
+// feine Huellkurven-Lage: die feine Lage ist eine Schwelle bei 25 % des
+// Crop-Maximums und liegt bei stark gestoerten Pulsen (Einbrueche, Notches)
+// um bis zu mehrere hundert Samples neben der groben Lage. Fuer die Frage
+// "liegt diese Nebenemission im Einschaltfenster des starken Pulses?" ist die
+// grobe Lage robuster und grosszuegiger; eine Nebenemission darf nicht daran
+// scheitern, dass die Huellkurve des starken Pulses am Rand eingebrochen ist.
+void pulseSupport(const PulseResult& p, std::size_t* a, std::size_t* b) {
+    *a = p.startSample;
+    *b = p.startSample + p.numSamples;
+}
+
+// Entfernt transiente Nebenemissionen aus der Pulsliste (naeheres siehe
+// ClassifierConfig::nestedSuppress).
+//
+// Fachlicher Hintergrund: ein Frequenz-Einbruch im Puls (Phasen-
+// ruecklauf, Kerbfilter-Einschwingen, Interferenz-Ausloeschung) erzeugt fuer
+// wenige Samples ein Signal auf einer ganz anderen Frequenz. Die
+// Banddetektion arbeitet mit Max-Hold ueber Hann-Fenster und sieht dieses
+// Signal daher mit vollem Pegel - es wird ein eigenes Band, ein eigener
+// Slice und damit ein eigener "Puls". Physikalisch ist es aber ein
+// Nebenprodukt des starken Pulses, der zur selben Zeit sendet: es ist
+// leiser, viel kuerzer und liegt vollstaendig in dessen Einschaltzeit.
+//
+// Die drei Bedingungen (Pegel, Laenge, Ueberdeckung) sind bewusst alle noetig:
+//   - nur Pegel: ein schwacher, aber eigenstaendiger Sender (Pegel-Familie
+//     der Qualitaetsmatrix) wuerde verschwinden,
+//   - nur Laenge: ein kurzer, gleich starker Puls (Kurzpuls-Familie) wuerde
+//     verschwinden,
+//   - nur Ueberdeckung: zeitgleiche Emitter in getrennten Baendern
+//     (Frequenzdichte-Familie) wuerden verschwinden.
+// Ein echter zweiter Sender, der nur waehrend eines Viertels eines anderen
+// Pulses und mindestens 8 dB leiser sendet, ist dagegen nicht mehr von einem
+// Splatter zu unterscheiden - diese Grenze ist dokumentiert.
+void suppressNestedTransients(std::vector<PulseResult>& results,
+                              const ClassifierConfig& cfg) {
+    if (!cfg.nestedSuppress || results.size() < 2) return;
+    if (!(cfg.nestedSuppressDb > 0.0) || !(cfg.nestedMaxLenFrac > 0.0) ||
+        !(cfg.nestedOverlapFrac > 0.0))
+        return;
+    std::vector<char> drop(results.size(), 0);
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        std::size_t ai = 0, bi = 0;
+        pulseSupport(results[i], &ai, &bi);
+        const double lenI = static_cast<double>(bi > ai ? bi - ai : 0);
+        if (lenI <= 0.0) continue;
+        for (std::size_t j = 0; j < results.size(); ++j) {
+            if (i == j) continue;
+            // i muss der schwaechere Puls sein.
+            if (!(static_cast<double>(results[j].snrDb) -
+                      static_cast<double>(results[i].snrDb) >=
+                  cfg.nestedSuppressDb))
+                continue;
+            std::size_t aj = 0, bj = 0;
+            pulseSupport(results[j], &aj, &bj);
+            const double lenJ = static_cast<double>(bj > aj ? bj - aj : 0);
+            if (lenJ <= 0.0) continue;
+            // i muss deutlich kuerzer sein als der starke Puls.
+            if (!(lenI <= cfg.nestedMaxLenFrac * lenJ)) continue;
+            // i muss zeitlich (weitgehend) in j liegen.
+            const double ov = std::min<double>(static_cast<double>(bi),
+                                               static_cast<double>(bj)) -
+                              std::max<double>(static_cast<double>(ai),
+                                               static_cast<double>(aj));
+            if (!(ov >= cfg.nestedOverlapFrac * lenI)) continue;
+            drop[i] = 1;
+            break;
+        }
+    }
+    std::size_t k = 0;
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (drop[i]) continue;
+        if (k != i) results[k] = std::move(results[i]);
+        ++k;
+    }
+    results.resize(k);
+}
+
+// ---- Mehrweg (Echo): Schaetzung und Entzerrung
+//
+// Ein Echo ist ein zweiter Pfad mit Verzoegerung d und komplexem Pegel c:
+//   h(z) = 1 + c*z^-d
+// Im Empfaenger ist das eine Intersymbolinterferenz (bei d ~ 1 Symbol) und
+// zerstoert die Konstellation - gemessen kippten QPSK/QAM16/QAM64 und Barker
+// unter einem Echo von -6 dB bei 8 Samples Verzoegerung in allen Faellen in
+// die falsche Klasse.
+//
+// Schaetzung: Die (normierte) Autokorrelation des komplexen Signals
+//   r[k] = |sum_n y[n]*conj(y[n-k])| / sum_n |y[n]|^2
+// hat fuer ein bandbegrenztes moduliertes Signal nur innerhalb von etwa einer
+// Symbollänge Energie (die Pulsform-Autokorrelation); ein Echo erzeugt
+// darueber hinaus einen deutlichen Peak bei k = d mit der Hoehe |c|/(1+|c|^2)
+// (bei c = -6 dB, also |c| ~ 0.5, rund 0.4).
+//
+// Entzerrung: Die exakte Inverse eines Zwei-Pfad-Kanals ist die
+// geometrische Reihe
+//   1/(1 + c z^-d) = sum_{m=0..K} (-c)^m z^(-m*d)
+// die fuer |c| < 1 konvergiert; bei |c| = 0.5 ist nach 6 Gliedern der Rest
+// unter 2 %. Das ist eine *nicht iterative*, deterministische FIR-Entzerrung
+// (kein LMS/CMA) und damit reproduzierbar - wichtig fuer die Testbarkeit.
+//
+// Abgrenzung Echo <-> Selbstaehnlichkeit (zwei Tore, siehe auch
+// ClassifierConfig::echoMaxRho / echoCoherenceGap):
+//
+// Ohne diese Tore meldet der Schaetzer auf *sauberen* Signalen ein Echo,
+// weil die Modulation selbst autokorreliert ist. Belegt:
+//   sps4-FSK2 (400 Symbole, sps 4):  Peak bei k = 3, |rho| = 0.526
+//   barker-11 (11 Chips, sps 8, x5): Peak bei k = 3, |rho| = 0.765
+//   barker-7  ( 7 Chips, sps 8, x5): Peak bei k = 56, |rho| = 0.766
+//                                    (56 = 7 Chips * 8 Samples = Code-Periode)
+// Die Entzerrung beschaedigte diese Pulse (QPSK bzw. Barker-Code verloren).
+//
+//  * echoCoherenceGap entfernt die k = 3-Peaks: sie liegen *innerhalb* der
+//    Kohaerenzlaenge 1/B (bei B = 0.156 rund 6.4 Samples) und sind reine
+//    Pulsform.
+//  * echoMaxRho entfernt den k = 56-Peak: fuer y = x + c*x(t-d) gilt
+//    r_y(d) = c*s^2 und E|y|^2 = s^2*(1+|c|^2), also |rho| <= 0.5; ein
+//    Peak mit 0.766 ist ein periodischer Code, kein Kanal.
+// Ergebnis: der Schaetzer greift nur noch dort, wo ein Zwei-Pfad-Modell
+// physikalisch ueberhaupt passen kann (gemessen: saubere Suite 398/398,
+// Echo-Achse unveraendert).
+struct EchoEstimate {
+    bool valid = false;
+    long delay = 0;
+    cd coef = cd(0.0, 0.0);   // komplexer Koeffizient c
+    double rho = 0.0;    // Betrag der normierten Autokorrelation
+};
+
+// Kandidatenliste statt Einzelmaximum - und warum das noetig ist:
+//
+// Der naheliegende Ansatz "nimm den groessten Peak der Autokorrelation" ist
+// bei modulierten Signalen *strukturell* falsch. Die Autokorrelation eines
+// bandbegrenzten Signals hat ihr Maximum direkt neben dem Nullpunkt (der
+// Pulsform-Hauptkeule), und dieser Wert ist typischerweise *groesser* als
+// der Echo-Peak: gemessen bei RRC, sps 8, alpha 0.25 ist rho(3) = 0.53
+// (Pulsform) gegen rho(8) = 0.40 (Echo -6 dB). Ein Einzelmaximum-Verfahren
+// waehlt also immer die Pulsform und verwirft das echte Echo.
+//
+// Deshalb liefert diese Funktion *alle* plausiblen Kandidaten:
+//   * nur Lags ausserhalb der Kohaerenzlaenge (echoCoherenceGap / B),
+//   * nur echte lokale Maxima von rho[k] (ein Echo ist ein Peak, kein
+//     Plateaus oder monotoner Abfall),
+//   * nur rho in [echoMinRho, echoMaxRho] (untere Grenze: Nachweisbarkeit;
+//     obere Grenze: Zwei-Pfad-Algebra, siehe ClassifierConfig::echoMaxRho),
+//   * sortiert nach rho absteigend, bei Gleichstand kleinerer Lag zuerst
+//     (deterministisch), hoechstens cfg.echoCandidates Stueck.
+// Die Auswahl *welcher* Kandidat der richtige ist, trifft nicht diese
+// Funktion, sondern die Modellwahl in processSlice: es wird der erste
+// Kandidat genommen, dessen Entzerrung das Ergebnis messbar verbessert.
+std::vector<EchoEstimate> estimateEchoCandidates(const std::vector<cd>& y,
+                                                 const ClassifierConfig& cfg,
+                                                 double bwFeat) {
+    std::vector<EchoEstimate> out;
+    const long maxDelay = cfg.echoMaxDelay;
+    if (maxDelay < 1 || y.size() < static_cast<std::size_t>(4 * maxDelay))
+        return out;
+    long cohLag = 0;
+    if (bwFeat > 1e-6 && cfg.echoCoherenceGap > 0.0)
+        cohLag = static_cast<long>(std::ceil(cfg.echoCoherenceGap / bwFeat));
+    const long loDelay = std::max(cfg.echoMinDelay, 1L);
+    double den = 0.0;
+    for (const cd& v : y) den += std::norm(v);
+    if (!(den > 0.0)) return out;
+    // rho und Zaehler fuer alle Lags einmal berechnen (O(n * maxDelay), nur
+    // auf dem Puls-Crop und nur wenn echoEqualize aktiv ist).
+    const long kLo = std::max(0L, loDelay - 1);
+    const long kHi = maxDelay + 1;
+    std::vector<double> rho(static_cast<std::size_t>(kHi - kLo + 1), 0.0);
+    std::vector<cd> nums(static_cast<std::size_t>(kHi - kLo + 1),
+                         cd(0.0, 0.0));
+    for (long k = kLo; k <= kHi; ++k) {
+        cd num(0.0, 0.0);
+        for (std::size_t n = static_cast<std::size_t>(k); n < y.size(); ++n)
+            num += y[n] * std::conj(y[n - static_cast<std::size_t>(k)]);
+        nums[static_cast<std::size_t>(k - kLo)] = num;
+        rho[static_cast<std::size_t>(k - kLo)] = std::abs(num) / den;
+    }
+    for (long k = std::max(loDelay, cohLag); k <= maxDelay; ++k) {
+        const double r = rho[static_cast<std::size_t>(k - kLo)];
+        const double rPrev = rho[static_cast<std::size_t>(k - 1 - kLo)];
+        const double rNext = rho[static_cast<std::size_t>(k + 1 - kLo)];
+        if (!(r >= cfg.echoMinRho && r <= cfg.echoMaxRho)) continue;
+        if (r < rPrev || r < rNext) continue;   // kein lokales Maximum
+        EchoEstimate e;
+        e.valid = true;
+        e.delay = k;
+        e.rho = r;
+        e.coef = nums[static_cast<std::size_t>(k - kLo)] / den;
+        out.push_back(e);
+    }
+    std::stable_sort(out.begin(), out.end(),
+                     [](const EchoEstimate& a, const EchoEstimate& b) {
+                         if (a.rho != b.rho) return a.rho > b.rho;
+                         return a.delay < b.delay;
+                     });
+    const std::size_t cap = cfg.echoCandidates > 0
+        ? static_cast<std::size_t>(cfg.echoCandidates) : 0;
+    if (out.size() > cap) out.resize(cap);
+    return out;
+}
+
+std::vector<cd> equalizeEcho(const std::vector<cd>& y, const EchoEstimate& e,
+                            int taps) {
+    if (!e.valid || e.delay <= 0 || taps < 1) return y;
+    const double a = std::abs(e.coef);
+    if (a >= 0.95) return y;   // nicht invertierbar
+    // Filtergewichte w_m = (-c)^m; komplex, weil c eine Phase traegt (der
+    // zweite Pfad kommt mit beliebiger Phasenlage an).
+    std::vector<cd> w(static_cast<std::size_t>(taps));
+    cd g(1.0, 0.0);
+    const cd step = cd(0.0, 0.0) - e.coef;   // -c
+    for (int i = 0; i < taps; ++i) {
+        w[static_cast<std::size_t>(i)] = g;
+        g = g * step;
+    }
+    std::vector<cd> out(y.size(), cd(0.0, 0.0));
+    const std::size_t d = static_cast<std::size_t>(e.delay);
+    for (std::size_t i = 0; i < y.size(); ++i) {
+        cd acc(0.0, 0.0);
+        for (int m = 0; m < taps; ++m) {
+            const std::size_t off = static_cast<std::size_t>(m) * d;
+            if (off > i) break;
+            acc += y[i - off] * w[static_cast<std::size_t>(m)];
+        }
+        out[i] = acc;
+    }
+    return out;
+}
+
+// Zyklischer Abstand zweier normierter Frequenzen (0..0.5).
+double cyclicFreqDist(double a, double b) {
+    double d = a - b;
+    while (d > 0.5) d -= 1.0;
+    while (d < -0.5) d += 1.0;
+    return std::abs(d);
+}
+
+// Entfernt zeitgleiche Doppeldetektionen (Zwillinge) aus der Pulsliste
+// (naeheres siehe ClassifierConfig::twinSuppress).
+//
+// Fachlicher Hintergrund: die Banddetektion arbeitet auf einem
+// Max-Hold-Spektrum und kennt keine Zeit. Ein stark gestoerter Puls
+// (Clipping, grobe Quantisierung, kurze Impulsstoerungen, Intermodulation
+// mit einem starken Nachbarton) hat im Spektrum mehrere Beulen mit tiefen
+// Einbruechen. Der Satelliten-Merge fasst nur Beulen mit kleiner relativer
+// Luecke zusammen; zwei schmale, weiter auseinanderliegende Beulen bleiben
+// bewusst getrennt, damit zwei dicht benachbarte CW-Toene trennbar bleiben.
+// Dann entstehen aus *einem* Puls mehrere Ergebnisse mit identischer
+// Zeitlage und ueberlappender Frequenzlage.
+//
+// Zwei getrennte Emitter koennen denselben (Zeit, Frequenz)-Bereich nicht
+// belegen - sie waeren im Spektrum nie als zwei getrennte Laeufe erschienen.
+// Ein solches Paar beschreibt also denselben Emitter; das leistungsschwaechere
+// Ergebnis (niedrigere Konfidenz) ist ein Splatter-Artefakt.
+//
+// Die Konfidenzbedingung ist die tragende: echte zeitgleiche Emitter in
+// *getrennten* Baendern (QPSK neben CW, Chirp neben CW, QAM16 neben BPSK)
+// haben beide hohe Konfidenz und bleiben deshalb erhalten. Nur der eindeutig
+// schwaechere Zwilling faellt weg.
+void suppressCoTemporalTwins(std::vector<PulseResult>& results,
+                             const ClassifierConfig& cfg) {
+    if (!cfg.twinSuppress || results.size() < 2) return;
+    if (!(cfg.twinOverlapFrac > 0.0) || !(cfg.twinBandOverlapFrac > 0.0) ||
+        !(cfg.twinConfGap > 0.0))
+        return;
+    std::vector<char> drop(results.size(), 0);
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (drop[i]) continue;
+        std::size_t ai = 0, bi = 0;
+        pulseSupport(results[i], &ai, &bi);
+        const double lenI = static_cast<double>(bi > ai ? bi - ai : 0);
+        if (lenI <= 0.0) continue;
+        for (std::size_t j = 0; j < results.size(); ++j) {
+            if (i == j || drop[j]) continue;
+            std::size_t aj = 0, bj = 0;
+            pulseSupport(results[j], &aj, &bj);
+            const double lenJ = static_cast<double>(bj > aj ? bj - aj : 0);
+            if (lenJ <= 0.0) continue;
+            // Zeitliche Ueberdeckung relativ zur kuerzeren Laenge.
+            const double ov = std::min<double>(static_cast<double>(bi),
+                                               static_cast<double>(bj)) -
+                              std::max<double>(static_cast<double>(ai),
+                                               static_cast<double>(aj));
+            const double lenMin = lenI < lenJ ? lenI : lenJ;
+            if (!(ov >= cfg.twinOverlapFrac * lenMin)) continue;
+            // Spektrale Ueberdeckung: halber Mittenabstand gegen die halben
+            // gemeldeten Bandbreiten. Gemeldet wird die Bandbreite inklusive
+            // Masken-Waechter, also der Bereich, den der Puls tatsaechlich
+            // belegt; genau dieser Bereich muss sich ueberlappen, damit zwei
+            // Ergebnisse denselben Spektralbereich beanspruchen. Zwei
+            // getrennte Emitter liegen nebeneinander (Ueberdeckung <= 0) und
+            // bleiben unangetastet.
+            const double bwi = static_cast<double>(results[i].bandwidthNorm);
+            const double bwj = static_cast<double>(results[j].bandwidthNorm);
+            const double ci = static_cast<double>(results[i].centerFreqRefined);
+            const double cj = static_cast<double>(results[j].centerFreqRefined);
+            const double over = 0.5 * (bwi + bwj) - cyclicFreqDist(ci, cj);
+            const double bwMin = bwi < bwj ? bwi : bwj;
+            if (!(over >= cfg.twinBandOverlapFrac * bwMin)) continue;
+            // Konfidenzabstand: i faellt nur weg, wenn j klar besser ist.
+            const double ci2 = static_cast<double>(results[i].confidence);
+            const double cj2 = static_cast<double>(results[j].confidence);
+            if (!(cj2 - ci2 >= cfg.twinConfGap)) continue;
+            drop[i] = 1;
+            break;
+        }
+    }
+    std::size_t k = 0;
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (drop[i]) continue;
+        if (k != i) results[k] = std::move(results[i]);
+        ++k;
+    }
+    results.resize(k);
+}
+
 }  // namespace
+
+// ---- Burst-Fusion (Mehrpuls-Auswertung)
+//
+// Fachlicher Hintergrund: Ein Radar- oder Burst-Sender strahlt Pulse
+// *derselben* Modulationsart ab, getrennt durch Sendepausen. Der Empfaenger
+// detektiert sie als einzelne Pulse. Jeder Puls ist eine eigene Beobachtung
+// derselben Groesse, belastet mit eigenem Rauschen und eigenen Stoerungen
+// (Fading, Impulse, Clipping). Mehrere unabhaengige Beobachtungen zu mitteln
+// ist der klassische Diversitaetsgewinn: der Fehler jedes Einzelpulses ist
+// bei *rauschgetriebenen* Entscheidungen nahezu unabhaengig, die
+// score-gewichtete Mehrheit ist dann zuverlaessiger als jeder Einzelpuls.
+//
+// Wichtige, gemessene Einschraenkung: Bei *systematischen* Verwechslungen
+// hilft die Fusion nicht. Sieht ein verzerrter Frank-Code aus wie ein Chirp,
+// dann sieht ihn der Klassifikator bei jedem Puls der Gruppe so - die
+// Mehrheit bestaetigt den falschen Befund und die Fusionskonfidenz steigt
+// sogar. Genau deshalb ersetzt die Fusion die Einzelentscheidung nicht,
+// sondern steht daneben (siehe PulseResult::burstIndex).
+//
+// Gruppierung: Zwei Pulse gehoeren zur selben Gruppe, wenn sich ihre
+// Mittenfrequenz um hoechstens burstFreqTol und ihre Bandbreite relativ um
+// hoechstens burstBwTol unterscheiden. Beides ist die physikalische Identitaet
+// eines Senders (Oszillatorlage und belegtes Band); die Modulationsart ist
+// das, was gemessen werden soll, und darf deshalb *nicht* zum Kriterium
+// werden - sonst koennte die Fusion genau die Faelle nicht korrigieren, fuer
+// die sie gedacht ist.
+//
+// Determinismus: Die Pulse liegen bereits in der dokumentierten
+// Ausgabereihenfolge (feine Zeitlage, Frequenz, Laenge) vor. Die Gruppen
+// werden in dieser Reihenfolge gebildet (jeder Puls gegen den *ersten* Puls
+// seiner Gruppe, kein Clustern mit wanderndem Zentrum), und die Auswertung
+// summiert in derselben Reihenfolge - das Ergebnis ist damit unabhaengig von
+// der Threadanzahl der Kanalisierung.
+void fuseBursts(std::vector<PulseResult>& results,
+                const ClassifierConfig& cfg) {
+    const std::size_t n = results.size();
+    if (n == 0) return;
+    // Gruppenindex je Puls; Repraesentant ist der jeweils erste Puls.
+    std::vector<std::size_t> groupOf(n, 0);
+    std::vector<std::size_t> firstOf;   // erster Puls je Gruppe
+    for (std::size_t i = 0; i < n; ++i) {
+        std::size_t g = firstOf.size();   // vorlaeufig: neue Gruppe
+        for (std::size_t k = 0; k < firstOf.size(); ++k) {
+            const PulseResult& rep = results[firstOf[k]];
+            const double df = std::abs(
+                static_cast<double>(results[i].centerFreqRefined) -
+                static_cast<double>(rep.centerFreqRefined));
+            const double bwRef = static_cast<double>(rep.bandwidthNorm);
+            const double bwI = static_cast<double>(results[i].bandwidthNorm);
+            const double dbw = std::abs(bwI - bwRef) /
+                               std::max(bwRef, 1e-6);
+            if (df <= cfg.burstFreqTol && dbw <= cfg.burstBwTol) {
+                g = k;
+                break;
+            }
+        }
+        if (g == firstOf.size()) firstOf.push_back(i);
+        groupOf[i] = g;
+    }
+    // Evidenz je Gruppe und Klasse aufsummieren (deterministische Ordnung).
+    const int nTypes = static_cast<int>(ModulationType::BarkerCode) + 1;
+    std::vector<std::vector<double>> votes(firstOf.size());
+    std::vector<std::vector<int>> counts(firstOf.size());
+    for (std::size_t g = 0; g < firstOf.size(); ++g) {
+        votes[g].assign(static_cast<std::size_t>(nTypes), 0.0);
+        counts[g].assign(static_cast<std::size_t>(nTypes), 0);
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        const int t = static_cast<int>(results[i].modulation);
+        if (t < 0 || t >= nTypes) continue;
+        // Mindestgewicht: eine Entscheidung ohne Score (z. B. Unknown mit
+        // 0.0) soll die Gruppe nicht neutralisieren, aber auch nicht
+        // dominieren.
+        const double w = std::max(0.05, static_cast<double>(results[i].confidence));
+        votes[groupOf[i]][static_cast<std::size_t>(t)] += w;
+        counts[groupOf[i]][static_cast<std::size_t>(t)] += 1;
+    }
+    for (std::size_t g = 0; g < firstOf.size(); ++g) {
+        double total = 0.0;
+        int bestT = -1;
+        double bestV = 0.0;
+        int bestC = 0;
+        for (int t = 0; t < nTypes; ++t) {
+            const double v = votes[g][static_cast<std::size_t>(t)];
+            total += v;
+            const int c = counts[g][static_cast<std::size_t>(t)];
+            // Gleichstand: mehr Einzelstimmen gewinnt, danach die groessere
+            // Klasse (deterministisch und fuer QAM-Familien sinnvoll, weil
+            // die hoehere Ordnung die spezifischere Aussage ist).
+            if (v > bestV || (v == bestV && (c > bestC ||
+                                             (c == bestC && t > bestT)))) {
+                bestV = v;
+                bestC = c;
+                bestT = t;
+            }
+        }
+        if (bestT < 0 || total <= 0.0) continue;
+        const double share = bestV / total;
+        std::size_t cnt = 0;
+        for (std::size_t i = 0; i < n; ++i)
+            if (groupOf[i] == g) ++cnt;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (groupOf[i] != g) continue;
+            results[i].burstIndex = g;
+            results[i].burstCount = cnt;
+            results[i].burstModulation =
+                static_cast<ModulationType>(bestT);
+            results[i].burstConfidence =
+                static_cast<float>(roundTo(share, 2));
+            // Widerspricht ein Puls der fusionierten Mehrheit, ist *seine*
+            // Entscheidung die unsichere: die unabhaengigen Beobachtungen der
+            // Gruppe stuetzen sie nicht. Das ist eine echte
+            // Zuverlaessigkeitsaussage und wird deshalb an `ambiguous`
+            // weitergereicht.
+            if (results[i].modulation != static_cast<ModulationType>(bestT))
+                results[i].ambiguous = true;
+        }
+    }
+}
 
 // --------------------------------------------------------------------------
 // Klassifikator-Fassade
@@ -1753,6 +2313,10 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
     struct SegDet {
         std::size_t a = 0;
         std::size_t b = 0;
+        // Begrenzte Kopie des Segments (Impuls-Begrenzer, siehe
+        // ClassifierConfig::despike). Banddetektion und Extraktion arbeiten
+        // auf dieser Kopie; alle Zeitangaben bleiben absolut (a, b).
+        std::vector<std::complex<double>> seg;
         BandExtractor::BandDetection det;
         std::vector<Band> bands;
         std::vector<std::size_t> owner;
@@ -1770,7 +2334,14 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
         [&](std::size_t i) {
             sd[i].a = segs[i].first;
             sd[i].b = segs[i].second;
-            sd[i].det = bxs.bands(iq, sd[i].a, sd[i].b, nf);
+            sd[i].seg.assign(iq + sd[i].a, iq + sd[i].b);
+            if (cfg.despike) {
+                detail::despike(sd[i].seg, cfg.despikeWin, cfg.despikeRatio,
+                                cfg.despikeMaxRun,
+                                nf > 0.0 ? std::sqrt(nf) : 0.0,
+                                cfg.despikeFloorDb);
+            }
+            sd[i].det = bxs.bands(sd[i].seg.data(), 0, sd[i].seg.size(), nf);
             sd[i].bands = sd[i].det.bands;
             if (sd[i].bands.empty())
                 sd[i].bands.push_back(
@@ -1826,7 +2397,7 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
                 estimateSnrFlat(s.det.psdDb, bS, cfg, s.bands, &snrDb,
                                 &flatDb);
                 BandExtractor::Slice slice =
-                    bxs.extract(iq, s.a, s.b, bS, s.det.nft);
+                    bxs.extract(s.seg.data(), 0, s.seg.size(), bS, s.det.nft);
                 // Resample-Faktor des Kanals (Nyquist der Bandbreite).
                 std::size_t D = 1;
                 if (Dreq > 1 && slice.bw > 0.0) {
@@ -1853,6 +2424,14 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
     }
     for (auto& b : buckets)
         for (auto& r : b) results.push_back(std::move(r));
+    // Ein Frequenz-Einbruch erzeugt ein kurzes, leises Signal in einem
+    // anderen Band; die Banddetektion meldet es als zweiten Puls. Diese
+    // Nebenemission gehoert zum starken Puls und wird entfernt.
+    suppressNestedTransients(results, cfg);
+    // Zeitgleiche Doppeldetektionen desselben Emitters entfernen (siehe
+    // suppressCoTemporalTwins); muss nach der Sortierung nicht erneut
+    // sortiert werden, die Reihenfolge der verbleibenden Pulse bleibt.
+    suppressCoTemporalTwins(results, cfg);
     // Deterministische Reihenfolge unabhaengig von der Threadanzahl:
     // feine Zeitlage, dann Frequenz, dann Laenge.
     std::stable_sort(results.begin(), results.end(),
@@ -1863,6 +2442,7 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
                              return a.centerFreqRefined < b.centerFreqRefined;
                          return a.numSamplesFine < b.numSamplesFine;
                      });
+    if (cfg.burstFuse) fuseBursts(results, cfg);
     return results;
 }
 
@@ -1925,11 +2505,140 @@ void ModulationClassifier::processSlice(
         // Statistiken ueberlaufen).
         if (amax > 1e100)
             for (cd& v : ys) v /= amax;
-        const Features f =
+        Features f =
             extractFeatures(ys, 0.0, bwFeat, bandBinsFeat, snrDb, flatDb, cfgA);
         CoarseClass coarse = CoarseClass::Unknown;
         if (!stage1(f, cfgA, &coarse)) continue;
-        const auto res = stage2(f, cfgA, coarse, ys);
+        // Protokoll der Empfaenger-Korrekturen (siehe PulseResult): jede
+        // Stufe setzt ihr Flag nur, wenn sie das Signal tatsaechlich
+        // ersetzt hat. `imgRej` gilt pro Aufruf von stage2 und wird bei jeder
+        // Neuberechnung zurueckgesetzt, damit kein Flag "kleben" bleibt.
+        bool imgRej = false;
+        std::pair<ModulationType, double> res =
+            stage2(f, cfgA, coarse, ys, &imgRej);
+        const double confRaw = res.second;
+        bool corrDrift = false;
+        bool corrEcho = false;
+        bool corrImage = imgRej;
+        // Rueckfall Autofokus (siehe ClassifierConfig::driftEqualize):
+        // Ein Traeger mit linearer Frequenzrampe (Oszillatoreinschwingen,
+        // Doppler-Rate) bricht die PSK-Entscheidung, weil der Empfaenger
+        // einen konstanten Traeger annimmt. Der kohaerente Suchlauf findet
+        // die Chirprate ueber die zyklische Kohaerenz und entfernt sie; die
+        // Merkmale werden danach neu berechnet. Nur wenn das Ergebnis
+        // unbefriedigend ist und der Suchlauf die Kohaerenz messbar
+        // verbessert, wird das Ergebnis ersetzt.
+        if (cfgA.driftEqualize && len >= 64 &&
+            (res.first == ModulationType::Unknown ||
+             res.second < cfgA.autofocusMinConf)) {
+            const double n2 = static_cast<double>(len) * static_cast<double>(len);
+            double range = cfgA.driftMaxSweep / static_cast<double>(len);
+            const double cap = 40.0 / n2;
+            if (range > cap) range = cap;
+            if (range > 0.0) {
+                // Die zyklische Kohaerenz ist gegen eine *konstante*
+                // Phasendrehung invariant, nicht gegen einen Resttraeger:
+                // bei m = 4 loescht ein Resttraeger von 1e-4 ueber 3700
+                // Samples bereits 1.5 Umlaeufe des Terms y^4 aus. Deshalb
+                // wird fuer den Suchlauf derselbe Resttraeger entfernt, den
+                // die Merkmalsextraktion ohnehin bestimmt (f.residF), und
+                // die gefundene Chirprate anschliessend auf das
+                // unveraenderte Signal angewendet.
+                std::vector<cd> yc(ys.size());
+                {
+                    const double ang =
+                        -2.0 * kPi * static_cast<double>(f.residF);
+                    const cd q0(std::cos(ang), std::sin(ang));
+                    cd rot(1.0, 0.0);
+                    for (std::size_t k = 0; k < ys.size(); ++k) {
+                        if (k) rot = rot * q0;
+                        yc[k] = ys[k] * rot;
+                    }
+                }
+                double q = 0.0;
+                int evals = 0;
+                const double a =
+                    detail::autofocusChirpRate(yc, f.chirpSlope, range, &q,
+                                               &evals);
+                const double sweep = std::abs(a) * static_cast<double>(len);
+                if (a != 0.0 && sweep >= cfgA.driftMinSweep &&
+                    sweep <= cfgA.driftMaxBwFrac * bwFeat &&
+                    q >= cfgA.autofocusGain) {
+                    std::vector<cd> fixed(ys.size());
+                    for (std::size_t k = 0; k < ys.size(); ++k) {
+                        const double t = static_cast<double>(k);
+                        fixed[k] = ys[k] * cd(std::cos(-kPi * a * t * t),
+                                              std::sin(-kPi * a * t * t));
+                    }
+                    Features f2 = extractFeatures(fixed, 0.0, bwFeat,
+                                                  bandBinsFeat, snrDb, flatDb,
+                                                  cfgA);
+                    CoarseClass coarse2 = CoarseClass::Unknown;
+                    if (stage1(f2, cfgA, &coarse2)) {
+                        bool imgRej2 = false;
+                        const auto res2 =
+                            stage2(f2, cfgA, coarse2, fixed, &imgRej2);
+                        const bool better =
+                            res2.first != ModulationType::Unknown &&
+                            (res.first == ModulationType::Unknown ||
+                             res2.second > res.second);
+                        if (better) {
+                            ys.swap(fixed);
+                            f = f2;
+                            res = res2;
+                            corrDrift = true;
+                            corrImage = imgRej2;
+                        }
+                    }
+                }
+            }
+        }
+        // Rueckfall Mehrweg-Entzerrung (siehe estimateEchoCandidates/
+        // equalizeEcho): Ein Echo zerstoert die Konstellation und wird oft
+        // *mit hoher Konfidenz* falsch entschieden, deshalb haengt der
+        // Rueckfall nicht an der Konfidenz, sondern am Nachweis eines Echos in
+        // der Autokorrelation. Wie beim Autofokus wird das Ergebnis nur
+        // ersetzt, wenn die Entzerrung ein besseres liefert.
+        //
+        // Modellwahl statt Einzelmaximum: Es werden bis zu
+        // cfg.echoCandidates Kandidaten-Lags der Reihe nach durchprobiert
+        // (nach rho absteigend, deterministisch) und der *erste* genommen,
+        // der das Ergebnis verbessert. Der Grund steht bei
+        // estimateEchoCandidates: der Pulsform-Peak ist typisch groesser als
+        // der Echo-Peak, ein Einzelmaximum-Verfahren waehlt deshalb immer
+        // die Pulsform. Da die Kandidatenliste klein ist (Standard 3), bleibt
+        // der Aufwand auf wenige zusaetzliche Merkmalsextraktionen begrenzt -
+        // und nur bei Pulsen, bei denen ueberhaupt ein Echo-Peak existiert.
+        if (cfgA.echoEqualize &&
+            len >= 4 * static_cast<std::size_t>(cfgA.echoMaxDelay)) {
+            const std::vector<EchoEstimate> cands =
+                estimateEchoCandidates(ys, cfgA, bwFeat);
+            for (const EchoEstimate& ec : cands) {
+                if (!ec.valid) continue;
+                std::vector<cd> eq = equalizeEcho(ys, ec, cfgA.echoTaps);
+                const Features f2 =
+                    extractFeatures(eq, 0.0, bwFeat, bandBinsFeat, snrDb,
+                                    flatDb, cfgA);
+                CoarseClass coarse2 = CoarseClass::Unknown;
+                if (stage1(f2, cfgA, &coarse2)) {
+                    bool imgRej2 = false;
+                    const auto res2 =
+                        stage2(f2, cfgA, coarse2, eq, &imgRej2);
+                    const bool better =
+                        res2.first != ModulationType::Unknown &&
+                        (res.first == ModulationType::Unknown ||
+                         res2.second > res.second);
+                    if (better) {
+                        ys.swap(eq);
+                        f = f2;
+                        res = res2;
+                        corrEcho = true;
+                        corrImage = imgRej2;
+                        break;
+                    }
+                }
+            }
+        }
         // Feine Zeitlage (samplegenau): Huellkurven-Schwelle im
         // Crop, relativ zum Crop-Maximum. Die Raender des Crops
         // (Sicherheitsrand, Blockraster) fallen darunter weg.
@@ -1996,12 +2705,24 @@ void ModulationClassifier::processSlice(
         r.coarse = coarse;
         r.modulation = res.first;
         r.confidence = static_cast<float>(roundTo(res.second, 2));
+        // Der Roh-Score ist der Score des *ersten* Durchlaufs, also vor den
+        // Empfaenger-Korrekturen. Er wird nur dann von `confidence`
+        // abweichen, wenn Drift- oder Echo-Rueckfall das Ergebnis ersetzt
+        // hat - und ist damit die ehrliche Bewertung des unveraenderten
+        // Signals.
+        r.confidenceRaw = static_cast<float>(roundTo(confRaw, 2));
+        r.correctionDrift = corrDrift;
+        r.correctionEcho = corrEcho;
+        r.correctionImageReject = corrImage;
+        r.ambiguous = (r.confidence < static_cast<float>(cfgA.ambiguousMinConf)) ||
+                      corrDrift || corrEcho || corrImage;
         r.envelopeCv = static_cast<float>(roundTo(f.cv, 3));
         r.paprWindowedDb = static_cast<float>(roundTo(f.paprWDb, 1));
         r.envelopeCvCore = static_cast<float>(roundTo(f.cvCore, 3));
         r.paprCoreDb = static_cast<float>(roundTo(f.paprDbCore, 1));
         r.paprWindowedCoreDb = static_cast<float>(roundTo(f.paprWDbCore, 1));
         r.chirpR2 = static_cast<float>(roundTo(f.chirpR2, 2));
+        r.chirpInliers = static_cast<float>(roundTo(f.chirpInlierFrac, 2));
         r.chirpSweep = static_cast<float>(f.chirpSweep);
         r.dwellFraction = static_cast<float>(roundTo(f.dwell, 2));
         r.freqModes = f.nfreqModes;
@@ -2023,14 +2744,24 @@ std::vector<PulseResult> ModulationClassifier::classifyLegacy(
     for (const auto& ab : seg.detect(iq, n)) {
         const std::size_t a = ab.first;
         const std::size_t b = ab.second;
-        BandExtractor::BandDetection det = bxs.bands(iq, a, b, nf);
+        // Wie im kanalisierten Pfad: Impuls-Begrenzer auf einer Kopie des
+        // Segments, danach Banddetektion und Extraktion darauf.
+        std::vector<std::complex<double>> segBuf(iq + a, iq + b);
+        if (cfg.despike) {
+            detail::despike(segBuf, cfg.despikeWin, cfg.despikeRatio,
+                            cfg.despikeMaxRun,
+                            nf > 0.0 ? std::sqrt(nf) : 0.0,
+                            cfg.despikeFloorDb);
+        }
+        BandExtractor::BandDetection det =
+            bxs.bands(segBuf.data(), 0, segBuf.size(), nf);
         std::vector<Band> bands = det.bands;
         if (bands.empty()) {
             bands.push_back(Band{0, static_cast<long>(det.nft)});
         }
         for (const Band& band : bands) {
             const BandExtractor::Slice slice =
-                bxs.extract(iq, a, b, band, det.nft);
+                bxs.extract(segBuf.data(), 0, segBuf.size(), band, det.nft);
             double snrDb = 0.0;
             double flatDb = 0.0;
             estimateSnrFlat(det.psdDb, band, cfg, bands, &snrDb, &flatDb);
@@ -2039,6 +2770,24 @@ std::vector<PulseResult> ModulationClassifier::classifyLegacy(
                          det.psdDb, band, det.nft, 1, results);
         }
     }
+    // Wie im kanalisierten Pfad: transiente Nebenemissionen eines
+    // Frequenz-Einbruchs entfernen (siehe suppressNestedTransients).
+    suppressNestedTransients(results, cfg);
+    suppressCoTemporalTwins(results, cfg);
+    // Gleiche Ausgabereihenfolge wie im kanalisierten Pfad (feine Zeitlage,
+    // dann Frequenz, dann Laenge). Ohne diese Sortierung liefern die beiden
+    // Pfade bei mehreren Baendern im selben Segment dieselben Pulse in
+    // unterschiedlicher Reihenfolge - der dokumentierte Vertrag
+    // ("deterministische Reihenfolge") gilt fuer beide Pfade.
+    std::stable_sort(results.begin(), results.end(),
+                     [](const PulseResult& a, const PulseResult& b) {
+                         if (a.startSampleFine != b.startSampleFine)
+                             return a.startSampleFine < b.startSampleFine;
+                         if (a.centerFreqRefined != b.centerFreqRefined)
+                             return a.centerFreqRefined < b.centerFreqRefined;
+                         return a.numSamplesFine < b.numSamplesFine;
+                     });
+    if (cfg.burstFuse) fuseBursts(results, cfg);
     return results;
 }
 

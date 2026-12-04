@@ -43,13 +43,23 @@ Ergebnis je erkanntem Puls:
 | snrDb | float | geschätzte Spektraldichte-SNR des Pulses |
 | coarse | CoarseClass | Stufe-1-Entscheidung |
 | modulation | ModulationType | Stufe-2-Entscheidung |
-| confidence | float | Konfidenz der Stufe-2-Entscheidung in [0,1] |
+| confidence | float | **Ordinaler** Entscheidungsscore der Stufe-2-Entscheidung in [0,1]. *Keine* kalibrierte Wahrscheinlichkeit: der Wert ist ein von Hand gebauter, monotoner Score aus Evidenzgroessen. "0.90" heisst "besser belegt als 0.60", nicht "90 % Trefferwahrscheinlichkeit". Die gemessene Zuordnung Score -> Trefferquote (nicht monoton!) steht in [METHODOLOGY.md](METHODOLOGY.md) |
+| confidenceRaw | float | derselbe Score **vor** den Empfaenger-Korrekturen. Weicht nur ab, wenn eine Korrektur die Entscheidung getragen hat |
+| correctionDrift | bool | Traegerdrift-Autofokus hat das Signal ersetzt |
+| correctionEcho | bool | Mehrweg-Entzerrung hat das Signal ersetzt (Opt-in) |
+| correctionImageReject | bool | IQ-Bildkorrektur hat in der QAM-Ordnungsbestimmung gegriffen |
+| ambiguous | bool | Entscheidung schwach belegt: Score < `ambiguousMinConf` **oder** eine Korrektur wurde angewandt |
+| burstIndex | size_t | Gruppenindex der Burst-Fusion (Ausgabereihenfolge, 0-basiert) |
+| burstCount | size_t | Anzahl Pulse in dieser Gruppe (1 = Einzelpuls) |
+| burstModulation | ModulationType | score-gewichtetes Fusionsergebnis der Gruppe (auch bei `burstCount == 1` gesetzt: dann die eigene Entscheidung) |
+| burstConfidence | float | Anteil der Gewinner-Evidenz an der Gesamtsevidenz der Gruppe in [0,1]; 1.0 = einstimmig |
 | envelopeCv | float | Variationskoeffizient der Hüllkurve (ganzer Crop inkl. Polsterung) |
 | paprWindowedDb | float | PAPR, Fensterlänge 16 (ganzer Crop) |
 | envelopeCvCore | float | CV der Hüllkurve auf dem Puls-Support (ohne Crop-Polsterung) |
 | paprCoreDb | float | PAPR auf dem Puls-Support, ungefenstert (trägt die OFDM-Entscheidung) |
 | paprWindowedCoreDb | float | fenstergemitteltes PAPR auf dem Puls-Support |
-| chirpR2 | float | Chirp-Fit-Bestimmtheitsmaß |
+| chirpR2 | float | Chirp-Fit-Bestimmtheitsmaß (auf den Inliern des robusten Fits) |
+| chirpInliers | float | Stützmasse des robusten Chirp-Fits in [0,1]: hoch (0.8–1.0) auch bei Störungen, niedrig, wenn die Gerade nur einen Teil des Pulses erklärt |
 | chirpSweep | float | Chirp-Hub relativ zur Bandbreite |
 | dwellFraction | float | Anteil der Samples mit hohem |f_inst| |
 | freqModes | int | Anzahl dominanter f_inst-Moden |
@@ -257,6 +267,27 @@ OFDM-Präfix, Symboltiming, Phasenanalyse, QAM-Ordnung). Jedes Feld ist
 in include/Config.hpp individuell kommentiert. Standardwerte entsprechen der
 validierten Kalibrierung; Änderungen erfordern eine erneute Validierung
 gegen die Testsuite.
+
+Für gestörte Pulse (Aussetzer, Einbrüche, Notches) sind zusätzlich
+diese Felder relevant:
+
+| Feld | Default | Wirkung |
+|---|---|---|
+| `segBridgeSamples` | 256 | Physikalische Lücke, bis zu der zwei Energie­segmente als **ein** Puls gelten (Blanking/Dropout) |
+| `cropBridgeSamples` | 256 | Dasselbe auf Crop-Ebene; **gleiche Länge und gleiche Definition** wie `segBridgeSamples`, sonst zerfällt ein Puls in der Stufe mit der kürzeren Brücke |
+| `chirpBandBridge` | true | Sweep-Brücke der Banddetektion: ein monoton durchgestimmter Sweep bleibt ein Band, auch wenn ein Aussetzer eine Frequenzlücke hinterlässt |
+| `chirpBridgeBlocks` / `chirpBridgeMono` / `chirpBridgeSpanFrac` / `chirpBridgeStepFrac` / `chirpBridgeTolFrac` | 16 / 0.70 / 0.02 / 0.50 / 0.02 | Kriterien der Zeit-Frequenz-Trajektorie (Blöcke, Anteil gleichsinniger Schritte, Mindestdrift, max. Einzelschritt, Toleranz) |
+| `nestedSuppress` / `nestedSuppressDb` / `nestedMaxLenFrac` / `nestedOverlapFrac` | true / 2.0 / 0.25 / 0.80 | Entfernt transiente Neben­emissionen (Splatter eines Frequenz-Einbruchs): leiser, höchstens ein Viertel so lang und im Zeitfenster des starken Pulses |
+| `tChirpInliers` | 0.70 | Mindest-Stützmasse des robusten Chirp-Fits |
+| `tChirpR2` | 0.55 | Mindest-R² des robusten Chirp-Fits |
+| `despike` / `despikeWin` / `despikeRatio` / `despikeMaxRun` / `despikeFloorDb` | true / 4 / 3.0 / 8 / 6.0 | Impuls-Begrenzer vor der Banddetektion: interpoliert I/Q ueber kurze Ausreisser (<= `despikeMaxRun` Samples) linear zwischen den Nachbarn. Repariert Zuend-/ESD-Impulse und erhaelt Betrag und Phase. Greift nicht bei Plateaus (Clipping), an Pulsflanken und in reinem Rauschen |
+| `twinSuppress` / `twinOverlapFrac` / `twinBandOverlapFrac` / `twinConfGap` | true / 0.80 / 0.25 / 0.30 | Entfernt zeitgleiche Doppeldetektionen desselben Emitters (gleiche Zeitlage, ueberlappende Frequenzlage, Konfidenzabstand >= `twinConfGap`). Echte zeitgleiche Emitter in getrennten Baendern bleiben erhalten |
+| `driftEqualize` / `autofocusMinConf` / `driftMinSweep` / `driftMaxSweep` / `driftMaxBwFrac` / `autofocusGain` | true / 0.45 / 0.0002 / 0.008 / 0.5 / 0.02 | Traegerdrift-Autofokus als Rueckfall: findet eine lineare Frequenzrampe ueber die zyklische Kohaerenz und entfernt sie, wenn das Ergebnis unbefriedigend ist (Unknown oder Score < `autofocusMinConf`). `driftMinSweep`/`driftMaxSweep` begrenzen den Hub, `driftMaxBwFrac` koppelt ihn an die Bandbreite (ein Chirp darf nicht entzerrt werden), `autofocusGain` verlangt einen messbaren Kohaerenzgewinn |
+| `tCyc2` / `tCyc2Low` / `tCyc4` / `tCycK42Min` | 0.55 / 0.35 / 0.50 / 1.2 | Zyklostationaere Evidenz (Q_2/Q_4): BPSK bei Q_2 > `tCyc2` und k42 > `tCycK42Min`; QPSK bei Q_2 < `tCyc2Low` und Q_4 > `tCyc4` und konstanter Huellkurve. Die Auswertung laeuft bedarfsgesteuert (nur wenn sie die Entscheidung aendern kann) - siehe METHODOLOGY |
+| `echoEqualize` / `echoMaxDelay` / `echoMinDelay` / `echoMinRho` / `echoMaxRho` / `echoCoherenceGap` / `echoCandidates` / `echoTaps` | **false** / 64 / 3 / 0.30 / 0.52 / 1.0 / 3 / 6 | Mehrweg-Entzerrung (**Opt-in**, standardmaessig aus: gemessen 27 % Laufzeit ohne messbaren Gewinn). Sucht lokale Maxima der Autokorrelation ausserhalb der Kohaerenzlaenge (`echoCoherenceGap`/B) mit `echoMinRho` <= rho <= `echoMaxRho` (obere Schranke aus der Zwei-Pfad-Algebra: |c|/(1+|c|^2) <= 0.5) und entzerrt mit der geometrischen Reihe `1/(1+c*z^-d)` ueber `echoTaps` Glieder; bis zu `echoCandidates` Kandidaten werden nach Modellwahl probiert |
+| `qamImageReject` / `qamImageMinAlpha` / `qamClipModel` / `qamClipPercentileScale` | true / 0.12 / **false** / 1.15 | IQ-Bildkorrektur der QAM-Ordnungsbestimmung (widely-lineare Dekorrelation `alpha = E[y^2]/(2E|y|^2)`). `qamClipModel` (Begrenzungsmodell) ist gemessen schaedlich und deshalb aus - siehe METHODOLOGY |
+| `ambiguousMinConf` | 0.40 | Marke fuer `PulseResult::ambiguous` (Score darunter = schwach belegt). Gemessen trennt sie 56 % von 100 % Trefferquote |
+| `burstFuse` / `burstFreqTol` / `burstBwTol` | true / 0.01 / 0.25 | Burst-Fusion: gruppiert Pulse gleicher Mittenfrequenz und Bandbreite und fusioniert ihre Entscheidungen score-gewichtet (`burst*`-Felder). Aendert die Einzelentscheidung nicht |
 
 ## Beispiel
 

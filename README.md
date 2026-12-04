@@ -40,6 +40,16 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 - Low-SNR: Detektion bis herunter zu ~2 dB SNR (Default `minSnrDb` = 2 dB;
   Band-Bruecke `bandBridgeDb` verschmilzt Rauschluecken in schwachen
   Breitbandsignalen). Reine Rauschpuffer liefern weiterhin keine Pulse.
+- Gestörte Pulse (Praxis): Chirps mit stark verrauschter Momentanfrequenz
+  und Einbrüchen bleiben ein Puls und werden als `Chirp` erkannt. Der
+  Chirp-Fit ist robust (IRLS/Tukey, Ausgabe von r² auf den Inliern und
+  der Stützmasse `chirpInliers`), Aussetzer bis 256 Samples werden in
+  Segmentierung und Crops gebrückt, ein breiter Sweep bleibt auch bei
+  Frequenzlücken ein Band (Sweep-Brücke über die
+  Zeit-Frequenz-Trajektorie) und transiente Nebenemissionen eines
+  Frequenz-Einbruchs werden aus der Pulsliste entfernt. Grenzen:
+  [docs/MODULATIONEN.md](docs/MODULATIONEN.md),
+  [docs/TESTSZENARIEN.md](docs/TESTSZENARIEN.md).
 - Analyse-API je Puls: `synchronizePsk` synchronisiert einen PSK-Puls
   phasenrichtig auf den Pulsanfang (Traegerfrequenz/-phase, Symboltakt,
   derotierte Symbole — Batch-Schaetzung, kein Einschwingvorgang),
@@ -48,17 +58,19 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
   Symbol-Schnittstelle fuer PSK und FSK2 bereit.
 - Klassenkapselung: eine Fassade (`ModulationClassifier`), alle
   Schwellwerte konfigurierbar (`ClassifierConfig`).
-- Deterministische Testsuite ohne externes Testframework: 206 Szenarien
+- Deterministische Testsuite ohne externes Testframework: 408 Szenarien
   (SNR-Raster, Oversampling, Frequenzlagen, Chirp-Varianten, Pulslaengen,
-  Mehrpuls, Seed-Streuung, Radar-Codes) plus Haertungsfaelle (Nullzeiger,
-  leere und NaN-beladene Eingaben, Dropouts im Puls).
+  Mehrpuls, Seed-Streuung, Radar-Codes, gestoerte Momentanfrequenz, stark
+  gestoerte Pulse) plus Haertungsfaelle (Nullzeiger, leere und
+  NaN-beladene Eingaben, Dropouts im Puls).
 - Zusaetzlich eine **Qualitaetsmatrix** (`iqclassify_quality`) als
-  Stresstestsuite: 20 Szenariofamilien mit 302 Faellen ueber Raster und
+  Stresstestsuite: 27 Szenariofamilien mit 858 Faellen ueber Raster und
   Seeds, je Familie eine erzwungene Mindestquote, Konfusionsmatrix und
   Fehlerverteilung im Report (Pulsketten, kurze Pulse, Frequenzdichte,
   Pegelunterschiede, Oversampling/Rolloff, Lokalisierung, Spektralraender,
   Low-SNR, Invarianten, Fehlalarme, Pfadaequivalenz, Pufferrand, Fading,
-  DC-Offset). Details und die dokumentierten Grenzen:
+  DC-Offset, starke Stoerungen, Empfaenger-Korrekturen, Burst-Fusion).
+  Details und die dokumentierten Grenzen:
   [docs/TESTSZENARIEN.md](docs/TESTSZENARIEN.md).
 - Envelope-Merkmale der OFDM-Gruppe werden auf dem **Puls-Support**
   gemessen (ohne die Crop-Polsterung). Damit sind CV/PAPR unabhaengig von
@@ -73,6 +85,40 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 - Haertung der Eingabepfade: NaN/Inf-Samples verhalten sich wie
   Schweigephasen und vergiften weder FFT-Fenster noch Statistiken
   (siehe docs/METHODOLOGY.md).
+- Impuls-Begrenzer (`despike`): kurze, nicht bandbegrenzte Ausreisser
+  (Zuendanlage, ESD, Schaltfunken) werden vor der Banddetektion durch
+  lineare I/Q-Interpolation zwischen den Nachbarn ersetzt. Gemessen
+  verbessert das die Trefferquote unter Impulsstoerung von 1/18 auf 18/18;
+  Pulsflanken, Clipping-Plateaus und reines Rauschen bleiben unangetastet.
+- Zeitgleiche Doppeldetektionen desselben Emitters (gleiche Zeit- und
+  Frequenzlage, deutlich verschiedene Konfidenz) werden entfernt, echte
+  zeitgleiche Emitter in getrennten Baendern bleiben erhalten.
+- **Empfaenger-Korrekturen** als Rueckfall, wenn die direkte Entscheidung
+  unbefriedigend ist. Jede Stufe protokolliert im Ergebnis, ob sie
+  eingegriffen hat (`correctionDrift`, `correctionEcho`,
+  `correctionImageReject`), und der Score vor der Korrektur bleibt als
+  `confidenceRaw` erhalten:
+  - *Traegerdrift-Autofokus*: findet eine lineare Frequenzrampe
+    (Oszillator-Einschwingen, Doppler-Rate) kohaerent ueber die zyklische
+    Kohaerenz und entfernt sie. Eine Regressionsgerade waere dafuer
+    strukturell zu ungenau (Rauschboden 5e-7 -> 21 rad ueber 3700 Samples).
+    Gemessen: Drift-Achse 32 -> 42 bzw. 24 -> 39 Treffer.
+  - *IQ-Bildkorrektur*: widely-lineare Dekorrelation der I/Q-Imbalance in
+    der QAM-Ordnungsbestimmung. Gemessen: IQ-Achse 39 -> 43.
+  - *Mehrweg-Entzerrung* ist **Opt-in** (`echoEqualize`, Default false): die
+    Mathematik steht (geometrische Reihe, zwei physikalisch hergeleitete
+    Tore gegen Selbstaehnlichkeit), aber sie kostet gemessen 27 % Laufzeit
+    ohne messbaren Gewinn - siehe docs/PERFORMANCE.md.
+- **Entscheidungsscore mit Unsicherheitsmarke**: `confidence` ist bewusst als
+  *ordinaler* Score dokumentiert, nicht als Wahrscheinlichkeit (gemessene
+  Zuordnung Score -> Trefferquote in docs/METHODOLOGY.md). `ambiguous`
+  markiert schwach belegte Entscheidungen und jede, die eine Korrektur
+  getragen hat.
+- **Burst-Fusion**: Pulse desselben Senders (gleiche Mittenfrequenz,
+  gleiche Bandbreite) werden gruppiert und score-gewichtet fusioniert
+  (`burstCount`, `burstModulation`, `burstConfidence`); ein Puls, der der
+  Mehrheit widerspricht, wird als `ambiguous` markiert. Gemessen holt das
+  einen gestoerten Puls von 80.0 % auf 92.6 % (saubere Nachbarn: 94.4 %).
 
 ## Bauen mit CMake
 
@@ -82,8 +128,8 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 
 Einzeln:
 
-    ./build/iqclassify_tests      # Einzelfaelle (206 Szenarien)
-    ./build/iqclassify_quality    # Szenarienmatrix (20 Familien, ~3 s)
+    ./build/iqclassify_tests      # Einzelfaelle (408 Szenarien)
+    ./build/iqclassify_quality    # Szenarienmatrix (27 Familien, ~20 s)
 
 ## Bauen mit qmake
 

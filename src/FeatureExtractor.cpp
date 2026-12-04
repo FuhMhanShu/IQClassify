@@ -171,105 +171,102 @@ Features extractFeatures(const std::vector<std::complex<double>>& y,
     const std::size_t iLo = n1 / 10;
     const std::size_t iHi = n1 - n1 / 10;
     {
+        // Gleitendes Mittel ueber ~n/32 Samples. Bewusst KEIN vorgeschalteter
+        // Medianfilter: bei niedrigem SNR liegt die Momentanfrequenz oft
+        // nahe der Faltgrenze (Phaseninkremente dicht bei +-pi), die Werte
+        // haeufen sich also an den Raendern. Ein Median bildet dann nicht den
+        // Erwartungswert, sondern verschiebt das ganze Kurvenprofil (Bias) -
+        // gemessen brach das R^2 eines 0.40-Chirps bei 2 dB dadurch von 0.86
+        // auf 0.58 ein. Der Mittelwert ist erwartungstreu; einzelne
+        // Ausreisser (Phasen-Entpackungsspruenge) faengt der robuste Fit
+        // (IRLS/Tukey) ab.
+        const std::vector<double> finstDs = f.finst;
         const std::size_t Wsm = n1 / 32 > 8 ? n1 / 32 : 8;
         f.finstSm.assign(n1, 0.0);
         double acc = 0.0;
         for (std::size_t i = 0; i < n1; ++i) {
-            acc += f.finst[i];
-            if (i >= Wsm) acc -= f.finst[i - Wsm];
+            acc += finstDs[i];
+            if (i >= Wsm) acc -= finstDs[i - Wsm];
             const std::size_t cnt = std::min(i + 1, Wsm);
             f.finstSm[i] = acc / static_cast<double>(cnt);
         }
     }
+    double globalSlope = 0.0;
+    double globalIntercept = 0.0;
     {
-        double sw = 0.0;
-        double xm = 0.0;
-        double ym = 0.0;
         const std::size_t iHiEff = std::min(iHi, n1);
-        for (std::size_t i = iLo; i < iHiEff; ++i) {
-            const double w = f.env[i] * f.env[i];
-            sw += w;
-            xm += w * static_cast<double>(i);
-            ym += w * f.finstSm[i];
+        // Robuster Fit (IRLS/Tukey mit MAD-Skala) auf der geglaetteten
+        // f_inst, hoellkurven^2-gewichtet, mittlere 80 % des Pulses.
+        // Ausreisser - Phasen-Entpackungsspruenge, kurze Frequenz-Einbrueche,
+        // Amplituden-Notches (dort ist die Phase Zufall) - bekommen Gewicht
+        // 0, statt den Fit zu verbiegen. R^2 und Steigung stammen aus den
+        // Inliern; der Inlier-Anteil wird mitgeliefert, damit "Gerade mit
+        // Stoerungen" (hoch) von "zwei Moden/Treppe" (niedrig) getrennt
+        // werden kann.
+        const std::size_t nb = iHiEff > iLo ? iHiEff - iLo : 0;
+        std::vector<double> xs(nb, 0.0), ys(nb, 0.0), ws(nb, 0.0);
+        for (std::size_t k = 0; k < nb; ++k) {
+            const std::size_t i = iLo + k;
+            xs[k] = static_cast<double>(i);
+            ys[k] = f.finstSm[i];
+            ws[k] = f.env[i] * f.env[i];
         }
-        xm /= sw > 1e-30 ? sw : 1e-30;
-        ym /= sw > 1e-30 ? sw : 1e-30;
-        double num = 0.0;
-        double den = 0.0;
-        double ssTot = 0.0;
-        for (std::size_t i = iLo; i < iHiEff; ++i) {
-            const double w = f.env[i] * f.env[i];
-            const double dx = static_cast<double>(i) - xm;
-            num += w * dx * (f.finstSm[i] - ym);
-            den += w * dx * dx;
-            ssTot += w * (f.finstSm[i] - ym) * (f.finstSm[i] - ym);
-        }
-        const double slope = num / (den > 1e-30 ? den : 1e-30);
-        double ssRes = 0.0;
-        for (std::size_t i = iLo; i < iHiEff; ++i) {
-            const double w = f.env[i] * f.env[i];
-            const double resid = f.finstSm[i] -
-                (ym + slope * (static_cast<double>(i) - xm));
-            ssRes += w * resid * resid;
-        }
-        f.chirpR2 = 1.0 - ssRes / (ssTot > 1e-30 ? ssTot : 1e-30);
+        const detail::RobustLine rl =
+            detail::robustLineFit(xs.data(), ys.data(), ws.data(), nb);
+        const double slope = rl.slope;
+        globalSlope = rl.slope;
+        globalIntercept = rl.intercept;
+        f.chirpR2 = rl.r2;
+        f.chirpInlierFrac = rl.inlierFrac;
         f.chirpSweep = std::abs(slope) * static_cast<double>(iHi - iLo) /
                        (bw > 1e-9 ? bw : 1e-9);
         f.chirpSweepAbs = std::abs(slope) * static_cast<double>(iHi - iLo);
+        f.chirpSlope = slope;
         // Gefalteter Chirp (V-Form): Extremlage von f_inst suchen, beide
         // Haelften getrennt linear fitten. Nur gesetzt, wenn beide Haelften
         // hochkorreliert sind und gegenlaeufige Steigungen haben.
+        // Eine Halbseite robust fitten (IRLS/Tukey): auch auf den Flanken
+        // eines gefalteten Chirps koennen Spruenge/Einbrueche sitzen.
         auto fitHalf = [&](const std::vector<double>& fi, std::size_t a,
-                           std::size_t b, double* r2, double* sl) {
-            double sw = 0.0, xm = 0.0, ym2 = 0.0;
-            for (std::size_t i = a; i < b; ++i) {
-                const double w = f.env[i] * f.env[i];
-                sw += w;
-                xm += w * static_cast<double>(i);
-                ym2 += w * fi[i];
+                           std::size_t b, double* r2, double* sl,
+                           double* inFrac) {
+            *r2 = 0.0;
+            *sl = 0.0;
+            *inFrac = 0.0;
+            if (b <= a + 2) return;
+            const std::size_t nb = b - a;
+            std::vector<double> xs(nb, 0.0), ys(nb, 0.0), ws(nb, 0.0);
+            for (std::size_t k = 0; k < nb; ++k) {
+                const std::size_t i = a + k;
+                xs[k] = static_cast<double>(i);
+                ys[k] = fi[i];
+                ws[k] = f.env[i] * f.env[i];
             }
-            if (sw <= 1e-30) {
-                *r2 = 0.0;
-                *sl = 0.0;
-                return;
-            }
-            xm /= sw;
-            ym2 /= sw;
-            double num = 0.0, den = 0.0, ssTot = 0.0;
-            for (std::size_t i = a; i < b; ++i) {
-                const double w = f.env[i] * f.env[i];
-                const double dx = static_cast<double>(i) - xm;
-                num += w * dx * (fi[i] - ym2);
-                den += w * dx * dx;
-                ssTot += w * (fi[i] - ym2) * (fi[i] - ym2);
-            }
-            *sl = num / (den > 1e-30 ? den : 1e-30);
-            double ssRes = 0.0;
-            for (std::size_t i = a; i < b; ++i) {
-                const double w = f.env[i] * f.env[i];
-                const double resid =
-                    fi[i] - (ym2 + *sl * (static_cast<double>(i) - xm));
-                ssRes += w * resid * resid;
-            }
-            *r2 = ssTot > 1e-30 ? 1.0 - ssRes / ssTot : 0.0;
+            const detail::RobustLine rl =
+                detail::robustLineFit(xs.data(), ys.data(), ws.data(), nb);
+            *r2 = rl.r2;
+            *sl = rl.slope;
+            *inFrac = rl.inlierFrac;
         };
         // Saegezahn-Erkennung: groesster Abfall von f_inst an einer inneren
         // Stelle (Faltung am Chip-Rand, z. B. P3-Code); beide Seiten muessen
         // linear mit gleichsinniger Steigung sein (entfalteter Chirp).
+        // Groesste positive Auslenkung der geglaetteten f_inst gegen den
+        // globalen robusten Geradenfit. Eine Gerade hat dort nur Rauschen
+        // (auch Spitzen mitteln sich ueber ~n/32 Samples weg), eine Faltung
+        // dagegen die halbe Sprunghoehe. Damit braucht die Erkennung keine
+        // Fenstergeometrie und ist gegen Einzelausreisser unempfindlich.
         std::size_t iPk = iLo;
         double dropBest = 0.0;
         std::vector<double> gf;
         for (std::size_t i = iLo; i < iHiEff; ++i) {
             if (f.env[i] < 0.4 * me) continue;
-            // Auslenkung aus der geglaetteten Kurve (robust gegen Rausch-
-            // Ausreisser im rohen f_inst), Sprung aber auf rohem f_inst.
             gf.push_back(f.finstSm[i]);
-            if (i + 1 < iHiEff && f.env[i + 1] >= 0.4 * me) {
-                const double d = f.finst[i] - f.finst[i + 1];
-                if (d > dropBest) {
-                    dropBest = d;
-                    iPk = i + 1;
-                }
+            const double resid = f.finstSm[i] -
+                (globalSlope * static_cast<double>(i) + globalIntercept);
+            if (resid > dropBest) {
+                dropBest = resid;
+                iPk = i;
             }
         }
         // robuste Auslenkung (Perzentile, gegen Ausreisser an Chip-Raendern)
@@ -289,10 +286,12 @@ Features extractFeatures(const std::vector<std::complex<double>>& y,
             iPk > iLo + marg + (iHiEff - iLo) / 5 &&
             iPk < iHiEff - marg - (iHiEff - iLo) / 5) {
             double r2L = 0.0, r2R = 0.0, sL = 0.0, sR = 0.0;
-            fitHalf(f.finstSm, iLo, iPk - marg, &r2L, &sL);
-            fitHalf(f.finstSm, iPk + marg, iHiEff, &r2R, &sR);
+            double inL = 0.0, inR = 0.0;
+            fitHalf(f.finstSm, iLo, iPk - marg, &r2L, &sL, &inL);
+            fitHalf(f.finstSm, iPk + marg, iHiEff, &r2R, &sR, &inR);
             if (r2L > 0.0 && r2R > 0.0 && sL * sR > 0.0) {
                 f.chirpFoldR2 = std::min(r2L, r2R);
+                f.chirpFoldInlierFrac = std::min(inL, inR);
                 const double foldHub =
                     std::abs(sL) * static_cast<double>(iPk - marg - iLo) +
                     std::abs(sR) * static_cast<double>(iHiEff - iPk - marg) +
@@ -501,7 +500,21 @@ std::vector<std::pair<std::size_t, std::size_t>> timeCrops(
             double gmin = 1e300;
             for (std::size_t g = gapLo; g < gapHi; ++g)
                 gmin = std::min(gmin, energy[g]);
-            if (gapHi > gapLo && gmin > mergeThr) {
+            // Aussetzer-Bruecke: ein kurzer Einbruch bis auf den Rauschboden
+            // (Interferenz-Blanking, Dropout, Notch) ist kein Pulsende.
+            // Die Laenge wird auf den rohen Hysterese-Grenzen gemessen, also
+            // ohne den beidseitigen Sicherheitsrand (die Crop-Grenzen selbst
+            // ueberlappen bei kurzen Loechern bereits). Bis
+            // cropBridgeSamples wird verschmolzen, auch wenn in der Luecke
+            // keine Energie liegt.
+            const std::ptrdiff_t rawGap =
+                static_cast<std::ptrdiff_t>(crops[i].first) -
+                static_cast<std::ptrdiff_t>(merged.back().second) +
+                2 * static_cast<std::ptrdiff_t>(cfg.segMargin);
+            const bool bridged =
+                cfg.cropBridgeSamples > 0 &&
+                rawGap <= static_cast<std::ptrdiff_t>(cfg.cropBridgeSamples);
+            if (bridged || (gapHi > gapLo && gmin > mergeThr)) {
                 merged.back().second = crops[i].second;
             } else {
                 merged.push_back(crops[i]);

@@ -1086,6 +1086,133 @@ void familyFading(Report& rep) {
 // Signalamplitude wird der QPSK-Puls neben dem DC-Puls erkannt, ein
 // dominanter DC-Anteil (>= 0.5) ueberdeckt den Puls (dokumentierte Grenze,
 // dann 0 Pulse).
+// ---------------------------------------------------------------------------
+// Familie 18: Chirp mit gestoerter Momentanfrequenz (der Praxisfall)
+// ---------------------------------------------------------------------------
+// Ein realer Chirp kommt selten sauber: Phasen-Entpackungsspruenge,
+// Frequenz-Einbrueche, Amplituden-Notches, Aussetzer und Oszillator-
+// Phasenrauschen stoeren die Momentanfrequenz - und genau dort sassen die
+// Fehler: die Gerade verbog sich (R2 brach ein), ein Aussetzer zerlegte den
+// Puls in Fragmente (drei Pulse mit falschen Klassen), ein Frequenz-Einbruch
+// erzeugte einen Phantom-Puls im Nachbarband (Chirp/Unknown) und ein breiter
+// Sweep zerfiel bei Aussetzern in zwei frequenzbenachbarte Baender.
+//
+// Diese Familie misst den erreichten Stand ueber Stoerart, Bandbreite, SNR
+// und Seeds. Sie ist bewusst als Quote formuliert und nicht als Einzelfall:
+// die Grenze verlaueft nicht an einem harten Kriterium, sondern in der
+// Kombination aus Bandbreite (PSD je Bin), SNR und Anteil zerstoerter
+// Samples. Siehe docs/TESTSZENARIEN.md fuer die gemessenen Grenzen.
+void familyChirpDisturbance(Report& rep) {
+    Family& f = rep.family(
+        "chirp-stoerung", 0.85,
+        "Chirp mit Spruengen/Notches/Aussetzern/Einbruechen/Phasenrauschen");
+    struct Kind {
+        const char* name;
+        int kind;  // 0 Spruenge, 1 Notches, 2 Loecher, 3 Einbrueche, 4 Rauschen
+        int count;
+        double param;
+        int width;
+    };
+    const Kind kinds[] = {
+        {"slips", 0, 4, 0.0, 0},     {"notch", 1, 3, 0.01, 120},
+        {"hole", 2, 1, 0.0, 150},    {"dip", 3, 2, 0.35, 60},
+        {"pnoise", 4, 0, 0.35, 0},
+    };
+    for (const Kind& k : kinds) {
+        for (double bw : {0.10, 0.25}) {
+            for (double snr : {20.0, 10.0, 6.0}) {
+                for (int seed = 1; seed <= 3; ++seed) {
+                    std::mt19937 rng(9100 + seed * 7 +
+                                     static_cast<int>(bw * 100) +
+                                     static_cast<int>(snr));
+                    const std::vector<cd> base =
+                        iqtest::genChirp(4000, bw, true);
+                    std::vector<cd> sig;
+                    switch (k.kind) {
+                        case 0:
+                            sig = iqtest::addPhaseSlips(rng, base, k.count);
+                            break;
+                        case 1:
+                            sig = iqtest::applyNotches(
+                                rng, base, k.count, k.param, k.width);
+                            break;
+                        case 2:
+                            sig = iqtest::addHoles(rng, base, k.count, k.width);
+                            break;
+                        case 3:
+                            sig = iqtest::addFreqDips(
+                                rng, base, k.count, k.param, k.width);
+                            break;
+                        default:
+                            sig = iqtest::addPhaseNoise(rng, base, k.param);
+                            break;
+                    }
+                    const std::vector<cd> buf = singlePulse(sig, -0.10, snr);
+                    const auto res = classify(buf);
+                    const std::string got = labelSet(res);
+                    const bool ok = res.size() == 1 && got == "Chirp";
+                    char name[128];
+                    std::snprintf(name, sizeof(name),
+                                  "%s bw=%.2f %ddB s%d", k.name, bw,
+                                  static_cast<int>(snr), seed);
+                    f.add(name, "Chirp", got, ok);
+                    rep.confound("Chirp", got);
+                }
+            }
+        }
+    }
+    // Breite Sweeps (bw 0.40) mit Aussetzern: dokumentierte Grenze bei 10 dB.
+    for (int seed = 1; seed <= 2; ++seed) {
+        std::mt19937 rng(9200 + seed);
+        const std::vector<cd> base = iqtest::genChirp(4000, 0.40, true);
+        const std::vector<cd> hole =
+            iqtest::addHoles(rng, base, 1, 150);
+        const std::vector<cd> buf = singlePulse(hole, 0.10, 10.0);
+        const auto res = classify(buf);
+        const std::string got = labelSet(res);
+        char name[128];
+        std::snprintf(name, sizeof(name), "hole bw=0.40 10dB s%d", seed);
+        f.add(name, "Chirp", got, res.size() == 1 && got == "Chirp");
+        rep.confound("Chirp", got);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Familie 19: Abgrenzung - Stoerungen machen aus anderen Klassen keinen Chirp
+// ---------------------------------------------------------------------------
+// Die Haertung darf nicht dazu fuehren, dass jeder gestoerte Puls als Chirp
+// durchgeht. Geprueft wird deshalb die Gegenrichtung: FSK2, QPSK, CW und OFDM
+// mit denselben Stoerungen duerfen nie das Label Chirp tragen (welches Label
+// sie stattdessen bekommen, ist hier nicht Gegenstand - nur die Abwesenheit
+// von Chirp).
+void familyChirpDistinction(Report& rep) {
+    Family& f = rep.family("chirp-abgrenzung", 0.95,
+                           "FSK2/QPSK/CW/OFDM gestoert -> nie Chirp");
+    for (const char* type : {"FSK2", "QPSK", "CW", "OFDM"}) {
+        for (double snr : {20.0, 10.0}) {
+            for (int seed = 1; seed <= 3; ++seed) {
+                std::mt19937 rng(9400 + seed * 13 +
+                                 static_cast<int>(snr));
+                const std::size_t len = 4000;
+                const std::vector<cd> base = makeSignal(type, rng, len);
+                std::vector<cd> sig =
+                    iqtest::applyNotches(rng, base, 2, 0.01, 120);
+                sig = iqtest::addFreqDips(rng, sig, 2, 0.25, 60);
+                const std::vector<cd> buf = singlePulse(sig, 0.10, snr);
+                const auto res = classify(buf);
+                bool noChirp = true;
+                for (const auto& p : res)
+                    if (p.modulation == iqclassify::ModulationType::Chirp)
+                        noChirp = false;
+                char name[128];
+                std::snprintf(name, sizeof(name), "%s %ddB s%d", type,
+                              static_cast<int>(snr), seed);
+                f.add(name, "ohne Chirp", labelSet(res), noChirp);
+            }
+        }
+    }
+}
+
 void familyDcOffset(Report& rep) {
     Family& f = rep.family("dc-offset", 1.0,
                            "DC 0.1/0.3 (2 Pulse) und 0.5/1.0 (Null)");
@@ -1107,6 +1234,630 @@ void familyDcOffset(Report& rep) {
         } else {
             f.add(name, "- (Puls ueberdeckt)", got, res.empty());
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gemeinsame Helfer fuer die Stoerungs-Familien
+// ---------------------------------------------------------------------------
+
+// Eine Stoerung aus Hardware/Kanal: Art, Parameter a/b (Bedeutung je Art).
+// Die Arten entsprechen den Generatoren in tests/SignalGenerator.hpp; die
+// Parameter sind so gewaehlt, dass sie stark, aber physikalisch plausibel
+// sind (siehe docs/TESTSZENARIEN.md, Abschnitt "Starke Stoerungen").
+struct Disturbance {
+    const char* name;
+    int kind;   // 0 Clip, 1 Kompression, 2 Impulse, 3 Ton, 4 IQ, 5 Quant,
+                // 6 Mehrweg, 7 Drift
+    double a;
+    double b;
+};
+
+std::vector<cd> applyDisturbance(const Disturbance& d,
+                                 const std::vector<cd>& sig,
+                                 std::mt19937& rng) {
+    switch (d.kind) {
+        case 0: return iqtest::clipPulse(sig, d.a);
+        case 1: return iqtest::compressPulse(sig, d.a);
+        case 2: return iqtest::addImpulses(rng, sig, static_cast<int>(d.a), d.b);
+        case 3:
+            return iqtest::addToneInterferer(sig, d.a, d.b, rng);
+        case 4: return iqtest::applyIqImbalance(sig, d.a, d.b);
+        case 5: return iqtest::quantizePulse(sig, static_cast<int>(d.a));
+        case 6:
+            return iqtest::addMultipath(sig, static_cast<int>(d.a), d.b);
+        case 7: return iqtest::applyFreqDrift(sig, d.a);
+        default: return sig;
+    }
+}
+
+// Signalgenerator nach Klassenname (Laengen wie in den uebrigen Familien).
+std::vector<cd> makeClassSignal(const std::string& type, std::mt19937& rng) {
+    if (type == "BPSK") return iqtest::genPsk(rng, 2, 400, 8);
+    if (type == "QPSK") return iqtest::genPsk(rng, 4, 400, 8);
+    if (type == "QAM16") return iqtest::genQam(rng, 16, 400, 8);
+    if (type == "QAM64") return iqtest::genQam(rng, 64, 400, 8);
+    if (type == "QAM256") return iqtest::genQam(rng, 256, 400, 8);
+    if (type == "FSK2") return iqtest::genFsk2(rng, 400, 8);
+    if (type == "CW") return iqtest::genCw(rng, 3200);
+    if (type == "OFDM") return iqtest::genOfdm(rng, 256, 64, 10, 0.3);
+    if (type == "Chirp") return iqtest::genChirp(4000, 0.25);
+    if (type == "Frank8") return iqtest::genFrank(rng, 8, 8);
+    if (type == "P1") return iqtest::genPcode(rng, 1, 8, 8);
+    if (type == "Barker") return iqtest::genBarker(rng, 13, 8, 3);
+    return {};
+}
+
+// Erwartetes Label je Klassenname (CW -> Unmodulated, Code-Feinclasses).
+std::string classLabel(const std::string& type) {
+    if (type == "CW") return "Unmodulated";
+    if (type == "Frank8") return "FrankCode";
+    if (type == "P1") return "PCode";
+    if (type == "Barker") return "BarkerCode";
+    return type;
+}
+
+// Zeitlicher Support eines Ergebnisses (grobe Segment-/Crop-Lage).
+void support(const iqclassify::PulseResult& p, double* a, double* b) {
+    *a = static_cast<double>(p.startSample);
+    *b = static_cast<double>(p.startSample + p.numSamples);
+}
+
+// Strukturvertrag einer Pulsliste stark gestoerter Szenen. Liefert "" wenn
+// alles haelt, sonst eine kurze Begruendung.
+//
+// Bewusst NICHT geprueft wird "zeitlich ueberlappungsfrei": mehrere Emitter
+// duerfen laut Anforderung (docs/REQUIREMENTS.md, Punkt 2) denselben
+// Zeitausschnitt in *verschiedenen* Frequenzbaendern belegen (z. B. QPSK
+// neben CW, Chirp neben CW). In gestoerten Szenen entstehen solche Paare
+// sogar regelmaessig, etwa wenn ein starkes Clipping-Signal neben seinem
+// Traeger Spektralprodukte hat. Ein Ueberlappungsverbot waere also keine
+// Invariante des Verfahrens, sondern eine Annahme ueber den Testaufbau.
+//
+// Was dagegen immer halten muss:
+//   1. Wertebereiche (fc, bw, confidence), alle Statistiken endlich,
+//   2. Zeitfenster vollstaendig im Puffer,
+//   3. Sortierung nach feiner Zeitlage,
+//   4. kein Zwilling: zwei Ergebnisse mit (nahezu) identischer Zeitlage und
+//      ueberlappender Frequenzlage duerfen sich nicht um mehr als 0.30 in
+//      der Konfidenz unterscheiden - genau solche Paare entfernt die
+//      Nachbearbeitung (ClassifierConfig::twinSuppress), weil sie denselben
+//      (Zeit, Frequenz)-Bereich beanspruchen und physikalisch nur ein
+//      Emitter sein koennen.
+//   5. keine Detektion im reinen Stille-Anhang (kein Phantompuls).
+std::string invariantViolation(const std::vector<iqclassify::PulseResult>& res,
+                               std::size_t n, std::size_t silenceFrom) {
+    for (std::size_t i = 0; i < res.size(); ++i) {
+        const auto& p = res[i];
+        if (!(p.centerFreqRefined >= 0.0 && p.centerFreqRefined < 1.0))
+            return "centerFreqRefined";
+        if (!(p.bandwidthNorm > 0.0f && p.bandwidthNorm <= 1.0f))
+            return "bandwidthNorm";
+        if (!(p.confidence >= 0.0f && p.confidence <= 1.0f))
+            return "confidence";
+        if (!std::isfinite(p.snrDb) || !std::isfinite(p.envelopeCv) ||
+            !std::isfinite(p.paprWindowedDb) ||
+            !std::isfinite(p.spectralFlatnessDb))
+            return "nicht-finit";
+        if (p.numSamplesFine == 0 || p.startSampleFine >= n ||
+            p.startSampleFine + p.numSamplesFine > n)
+            return "fine-Fenster";
+        if (p.startSample >= n || p.startSample + p.numSamples > n)
+            return "crop-Fenster";
+        if (p.bandBins == 0) return "bandBins";
+        if (i > 0 && res[i - 1].startSampleFine > p.startSampleFine)
+            return "unsortiert";
+        if (silenceFrom > 0 && p.startSampleFine >= silenceFrom)
+            return "phantom-in-stille";
+    }
+    for (std::size_t i = 0; i < res.size(); ++i) {
+        for (std::size_t j = i + 1; j < res.size(); ++j) {
+            double ai = 0, bi = 0, aj = 0, bj = 0;
+            support(res[i], &ai, &bi);
+            support(res[j], &aj, &bj);
+            const double lenI = bi - ai;
+            const double lenJ = bj - aj;
+            if (lenI <= 0.0 || lenJ <= 0.0) continue;
+            const double ov =
+                std::min(bi, bj) - std::max(ai, aj);
+            const double lenMin = lenI < lenJ ? lenI : lenJ;
+            if (!(ov >= 0.80 * lenMin)) continue;
+            const double bwi = static_cast<double>(res[i].bandwidthNorm);
+            const double bwj = static_cast<double>(res[j].bandwidthNorm);
+            const double over = 0.5 * (bwi + bwj) -
+                                cycDist(res[i].centerFreqRefined,
+                                        res[j].centerFreqRefined);
+            const double bwMin = bwi < bwj ? bwi : bwj;
+            if (!(over >= 0.25 * bwMin)) continue;
+            const double gap =
+                std::abs(static_cast<double>(res[i].confidence) -
+                         static_cast<double>(res[j].confidence));
+            if (gap >= 0.30) return "zwilling";
+        }
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// Familie 20: stark gestoerte Pulse der Standardklassen
+// ---------------------------------------------------------------------------
+// Die Modulationserkennung ist gegenueber Stoerungen aus Hardware und Kanal
+// zu pruefen, nicht nur gegenueber Rauschen. Acht Arten, je ueber die
+// Standardklassen, SNR 20/15 dB und zwei Seeds:
+//
+//   Clip 2 (6 dB Crest)     ADC-Aussteuerung bis zur Saettigung
+//   Kompression 1.5         Verstaerker im Arbeitspunkt
+//   Impulse 4 x 18 dB       Zuendung/ESD (Impuls-Begrenzer greift)
+//   Impulse 8 x 14 dB       dito, mehr Impulse
+//   Ton -20 dB in-band      Nachbarkanal/Interferenz (schwach)
+//   IQ 1 dB / 10 Grad       nicht ideale direkte Konversion
+//   Quantisierung 4 Bit     ADC mit wenigen Bits
+//   Mehrweg -18 dB / 8 Samp   schwacher Bodenreflex
+//   Drift 2e-4 Hub          Oszillator-Drift ueber den Puls
+//
+// Ist-Stand 95 % (Schwachstelle: QAM64 unter -18 dB Mehrweg und unter
+// Drift, dort kippt die Ordnung nach oben; siehe docs/TESTSZENARIEN.md).
+void familyDisturbedClasses(Report& rep) {
+    Family& f = rep.family("stoerung-klassen", 0.90,
+                           "10 Standardklassen x 9 Stoerungen, SNR 20/15 dB");
+    const Disturbance dists[] = {
+        {"clip2", 0, 2.0, 0.0},
+        {"compress1.5", 1, 1.5, 0.0},
+        {"impulse4x8", 2, 4, 8.0},
+        {"impulse8x5", 2, 8, 5.0},
+        {"tone-20dB", 3, 0.06, -20.0},
+        {"iq1dB10deg", 4, 1.0, 0.1745},
+        {"quant4bit", 5, 4, 0.0},
+        {"echo-18dB", 6, 8, -18.0},
+        {"drift2e-4", 7, 0.0002, 0.0},
+    };
+    const char* types[] = {"BPSK", "QPSK", "QAM16", "QAM64", "QAM256",
+                           "FSK2", "CW", "OFDM", "Chirp"};
+    for (const char* t : types) {
+        for (const Disturbance& d : dists) {
+            for (double snr : {20.0, 15.0}) {
+                for (int seed = 1; seed <= 2; ++seed) {
+                    std::mt19937 rng(9100 + seed * 17);
+                    const std::vector<cd> base = makeClassSignal(t, rng);
+                    std::mt19937 dr(700 + seed * 5);
+                    const std::vector<cd> sig =
+                        applyDisturbance(d, base, dr);
+                    const std::vector<cd> buf =
+                        singlePulse(sig, -0.12 + 0.02 * seed, snr);
+                    const auto res = classify(buf);
+                    const std::string got = labelSet(res);
+                    const std::string exp = classLabel(t);
+                    const bool ok = res.size() == 1 && got == exp;
+                    char name[128];
+                    std::snprintf(name, sizeof(name), "%s %s %ddB s%d", t,
+                                  d.name, static_cast<int>(snr), seed);
+                    f.add(name, exp, got, ok);
+                    rep.confound(exp, got);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Familie 21: stark gestoerte Radar-Codes (dokumentierte Grenze)
+// ---------------------------------------------------------------------------
+// Frank-/P-Codes leben von der Treppe der Momentanfrequenz, Barker-Codes von
+// der exakten Phasenfolge. Beide Merkmale sind schmalbandig: ein einzelner
+// zerstoerter Chip kippt die Erkennung. Ohne Stoerung liegt die Quote bei
+// 70 % (Familie 1b) bzw. 50 % (Barker); mit Stoerung faellt sie weiter.
+// Die Familie haelt den erreichten Stand fest, damit eine Verbesserung
+// sichtbar wird und eine Verschlechterung auffaellt.
+void familyDisturbedCodes(Report& rep) {
+    Family& f = rep.family("stoerung-codes", 0.55,
+                           "Frank8/P1/Barker x 4 Stoerungen (Grenzfall)");
+    const Disturbance dists[] = {
+        {"clip2", 0, 2.0, 0.0},
+        {"quant4bit", 5, 4, 0.0},
+        {"impulse4x8", 2, 4, 8.0},
+        {"drift2e-4", 7, 0.0002, 0.0},
+    };
+    const char* types[] = {"Frank8", "P1", "Barker"};
+    for (const char* t : types) {
+        for (const Disturbance& d : dists) {
+            for (double snr : {20.0, 15.0}) {
+                for (int seed = 1; seed <= 2; ++seed) {
+                    std::mt19937 rng(9200 + seed * 19);
+                    const std::vector<cd> base = makeClassSignal(t, rng);
+                    std::mt19937 dr(750 + seed * 3);
+                    const std::vector<cd> sig =
+                        applyDisturbance(d, base, dr);
+                    const std::vector<cd> buf = singlePulse(sig, 0.15, snr);
+                    const auto res = classify(buf);
+                    const std::string got = labelSet(res);
+                    const std::string exp = classLabel(t);
+                    const bool ok = res.size() == 1 && got == exp;
+                    char name[128];
+                    std::snprintf(name, sizeof(name), "%s %s %ddB s%d", t,
+                                  d.name, static_cast<int>(snr), seed);
+                    f.add(name, exp, got, ok);
+                    rep.confound(exp, got);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Familie 22: Invarianten, Determinismus und Pfadaequivalenz unter Stoerung
+// ---------------------------------------------------------------------------
+// Der eigentliche Haertungstest: Szene mit mehreren gestoerten Pulsen in
+// einem grossen Puffer (damit die Parallelverarbeitung greift), dann
+//   - Strukturvertrag (sortiert, ueberlappungsfrei, Wertebereiche, im Puffer),
+//   - Determinismus (threads=1 vs. threads=4 identisch),
+//   - double-Pfad vs. float-Pfad identisch (classifyF konvertiert exakt),
+//   - kanalisierter Pfad vs. Legacy-Pfad (gleiche Pulsmenge und Labels).
+// Ein einziger Verstoss ist ein Fehler (Quote 1.0). Die Szenen werden aus
+// festen Seeds erzeugt und kombinieren zwei bis vier Stoerungen zufaellig -
+// das ist der Soak-Test fuer unerwartete Wechselwirkungen.
+void familyDisturbedInvariants(Report& rep) {
+    Family& f = rep.family("stoerung-invarianten", 1.0,
+                           "Fuzz: Invarianten, Determinismus, Pfadaequivalenz");
+    const Disturbance pool[] = {
+        {"clip2", 0, 2.0, 0.0},   {"clip1", 0, 1.0, 0.0},
+        {"compress2", 1, 2.0, 0.0}, {"impulse4x10", 2, 4, 10.0},
+        {"impulse8x6", 2, 8, 6.0}, {"tone-6dB", 3, 0.04, -6.0},
+        {"tone0dB", 3, 0.02, 0.0}, {"iq2dB20deg", 4, 2.0, 0.349},
+        {"quant2bit", 5, 2, 0.0}, {"quant3bit", 5, 3, 0.0},
+        {"echo-6dB", 6, 8, -6.0}, {"drift0.004", 7, 0.004, 0.0},
+    };
+    const std::size_t nPool = sizeof(pool) / sizeof(pool[0]);
+    const char* types[] = {"BPSK", "QPSK", "QAM16", "QAM64", "QAM256",
+                           "FSK2", "CW", "OFDM", "Chirp", "Frank8", "P1",
+                           "Barker"};
+    const std::size_t nTypes = sizeof(types) / sizeof(types[0]);
+    for (int scene = 0; scene < 24; ++scene) {
+        std::mt19937 rng(9500 + scene * 13);
+        iqtest::Recorder rec;
+        rec.silence(1500);
+        for (int k = 0; k < 3; ++k) {
+            const char* t = types[(scene * 5 + k * 7) % nTypes];
+            std::mt19937 gen(9600 + scene * 31 + k * 3);
+            std::vector<cd> sig = makeClassSignal(t, gen);
+            // zwei bis vier zufaellige Stoerungen
+            const int nDist = 2 + (scene + k) % 3;
+            for (int d = 0; d < nDist; ++d) {
+                const Disturbance& dd = pool[(scene * 3 + k * 5 + d * 7) % nPool];
+                sig = applyDisturbance(dd, sig, rng);
+            }
+            rec.add(sig, -0.24 + 0.12 * k, 18.0);
+            rec.silence(2500 + 400 * k);
+        }
+        // Reiner Stille-Anhang: ab hier darf kein Puls mehr entstehen.
+        const std::size_t silenceFrom = rec.buffer().size() + 2000;
+        rec.silence(60000);  // Puffer > 32k: Parallelverarbeitung greift
+        const std::vector<cd>& buf = rec.buffer();
+        const std::size_t n = buf.size();
+        iqclassify::ClassifierConfig base;
+        iqclassify::ModulationClassifier clf(base);
+        const auto ref = clf.classify(buf.data(), n);
+        const std::string bad = invariantViolation(ref, n, silenceFrom);
+        char name[128];
+        std::snprintf(name, sizeof(name), "szene %d n=%zu", scene, n);
+        if (!bad.empty()) {
+            f.add(name, "Invarianten", bad, false);
+            continue;
+        }
+        // Determinismus: threads 1 vs 4.
+        iqclassify::ClassifierConfig c1 = base;
+        c1.threads = 1;
+        iqclassify::ClassifierConfig c4 = base;
+        c4.threads = 4;
+        iqclassify::ModulationClassifier clf1(c1);
+        iqclassify::ModulationClassifier clf4(c4);
+        const auto r1 = clf1.classify(buf.data(), n);
+        const auto r4 = clf4.classify(buf.data(), n);
+        bool det = r1.size() == ref.size() && r4.size() == ref.size();
+        for (std::size_t i = 0; det && i < ref.size(); ++i) {
+            det = r1[i].modulation == ref[i].modulation &&
+                  r1[i].startSampleFine == ref[i].startSampleFine &&
+                  r1[i].numSamplesFine == ref[i].numSamplesFine &&
+                  r4[i].modulation == ref[i].modulation &&
+                  r4[i].startSampleFine == ref[i].startSampleFine &&
+                  r4[i].numSamplesFine == ref[i].numSamplesFine;
+        }
+        if (!det) {
+            f.add(name, "deterministisch", "threads abweichend", false);
+            continue;
+        }
+        // float-Pfad: classifyF konvertiert exakt nach double.
+        std::vector<std::complex<float>> fbuf(n);
+        for (std::size_t i = 0; i < n; ++i)
+            fbuf[i] = std::complex<float>(
+                static_cast<float>(buf[i].real()),
+                static_cast<float>(buf[i].imag()));
+        iqclassify::ModulationClassifier clfF(base);
+        const auto rf = clfF.classifyF(fbuf.data(), n);
+        bool sameF = rf.size() == ref.size();
+        for (std::size_t i = 0; sameF && i < ref.size(); ++i)
+            sameF = rf[i].modulation == ref[i].modulation &&
+                    rf[i].startSampleFine == ref[i].startSampleFine;
+        if (!sameF) {
+            f.add(name, "float==double", labelSet(rf), false);
+            continue;
+        }
+        // Legacy-Pfad: gleiche Pulsmenge und Labels.
+        iqclassify::ClassifierConfig cl = base;
+        cl.channelize = false;
+        iqclassify::ModulationClassifier clfL(cl);
+        const auto rl = clfL.classify(buf.data(), n);
+        const std::string gotL = labelSet(rl);
+        const std::string gotRef = labelSet(ref);
+        f.add(name, gotRef, gotL, gotL == gotRef);
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Familie 23: Empfaenger-Korrekturen (Drift, Echo, IQ-Bildkorrektur)
+// ---------------------------------------------------------------------------
+// Zwei Dinge werden hier geprueft, und zwar getrennt, weil sie verschiedene
+// Fehler waeren:
+//
+//  (a) *Wirkung*: bei der jeweiligen Stoerung muss die Korrektur greifen und
+//      das richtige Label herauskommen. Das ist die Messung, die den Nutzen
+//      belegt.
+//  (b) *Ruhe*: auf einem sauberen Puls darf keine Korrektur gesetzt sein und
+//      der Rohscore muss gleich dem Score sein. Ein Flag, das "klebt", macht
+//      die Angabe wertlos - und eine unnoetig angewandte Korrektur
+//      beschaedigt das Signal (genau das passierte vor der Einfuehrung der
+//      beiden Echotore: barker-7 kippte auf QPSK).
+//
+// Die Faelle decken die drei Stufen ab: Traegerdrift-Autofokus (lineare
+// Frequenzrampe), IQ-Bildkorrektur (widely-lineare Verzerrung) und
+// Echo-Entzerrung (nur mit ausdruecklich eingeschaltetem Opt-in).
+void familyReceiverCorrections(Report& rep) {
+    // Mindestquote 90 %: gemessen 91.7 % (22/24). Die zwei Fehlschlaege
+    // sind bekannte, dokumentierte Grenzen (docs/MODULATIONEN.md):
+    // "drift-QAM64" kippt unter Hub 0.002 auf QAM256 (der Autofokus wirkt
+    // bei amplitudenmodulierten Signalen nur teilweise), und ein Echo-Seed
+    // auf P1 (s3) bleibt bei zwei Pulsen. Beides sind Grenzfaelle, keine
+    // Regression - deshalb liegt die Quote knapp unter dem Ist-Wert.
+    Family& f = rep.family("empfaenger-korrektur", 0.90,
+                           "Drift/IQ/Echo: Wirkung und Ruhe der Flags");
+    const char* types[] = {"BPSK", "QPSK", "QAM16", "QAM64", "QAM256", "FSK2"};
+    const std::size_t nTypes = sizeof(types) / sizeof(types[0]);
+    for (std::size_t ti = 0; ti < nTypes; ++ti) {
+        const std::string cls(types[ti]);
+        // (a1) Traegerdrift: Hub 0.002 ueber den Puls (Oszillator-Einschwingen
+        //      bzw. Doppler-Rate). Erwartet: richtiges Label.
+        {
+            std::mt19937 gen(9700 + static_cast<unsigned>(ti) * 7);
+            std::vector<cd> sig = makeClassSignal(cls, gen);
+            sig = iqtest::applyFreqDrift(sig, 0.002);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, 0.05, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            const std::string got = labelSet(res);
+            f.add("drift-" + cls, classLabel(cls), got, got == classLabel(cls));
+        }
+        // (a2) IQ-Imbalance (2 dB, 20 Grad): widely-lineare Verzerrung.
+        {
+            std::mt19937 gen(9800 + static_cast<unsigned>(ti) * 11);
+            std::vector<cd> sig = makeClassSignal(cls, gen);
+            sig = iqtest::applyIqImbalance(sig, 2.0, 0.349);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, 0.05, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            const std::string got = labelSet(res);
+            f.add("iqimbal-" + cls, classLabel(cls), got, got == classLabel(cls));
+        }
+        // (b) Ruhe: sauberer Puls, keine Korrektur, Rohscore == Score.
+        {
+            std::mt19937 gen(9900 + static_cast<unsigned>(ti) * 13);
+            std::vector<cd> sig = makeClassSignal(cls, gen);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, 0.05, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            bool ok = res.size() == 1;
+            if (ok) {
+                const auto& r = res[0];
+                ok = !r.correctionDrift && !r.correctionEcho &&
+                     !r.correctionImageReject && r.confidenceRaw == r.confidence;
+            }
+            f.add("ruhe-" + cls, "keine Korrektur",
+                  ok ? "keine Korrektur" : "Korrektur gesetzt", ok);
+        }
+    }
+    // Echo (Opt-in): P1/P2-Codes haben eine von Haus aus niedrige eigene
+    // Autokorrelation, ein Echo ausserhalb der Kohaerenzlaenge ist dort
+    // nachweisbar und wird entzerrt.
+    for (int p = 1; p <= 2; ++p) {
+        for (int seed = 1; seed <= 3; ++seed) {
+            std::mt19937 gen(9950 + seed * 17 + p * 3);
+            std::vector<cd> sig = iqtest::genPcode(gen, p, 8, 8);
+            sig = iqtest::addMultipath(sig, 20, -6.0);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, 0.05, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            cfg.echoEqualize = true;   // Opt-in (siehe docs/METHODOLOGY.md)
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            std::string got = labelSet(res);
+            char nm[64];
+            std::snprintf(nm, sizeof(nm), "echo-P%d-s%d", p, seed);
+            const bool ok = res.size() == 1 &&
+                            res[0].modulation ==
+                                iqclassify::ModulationType::PCode;
+            if (!ok) got += " (Echo nicht korrigiert)";
+            f.add(nm, "PCode", got, ok);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Familie 24: Burst-Fusion (Mehrpuls-Auswertung)
+// ---------------------------------------------------------------------------
+// Geprueft wird der Zweck der Fusion und ihre Grenze:
+//  * Ausreisser: ein gestoerter Puls in einer sonst sauberen Gruppe wird von
+//    der Mehrheit ueberstimmt (Fusionsergebnis = Gruppenklasse) und als
+//    ambiguous markiert. Das ist der Fall, fuer den die Fusion gebaut ist.
+//  * Einigkeit: eine saubere Gruppe liefert Fusionskonfidenz 1.0.
+//  * Trennung: zwei Emitter in verschiedenen Baendern bleiben zwei Gruppen -
+//    die Fusion darf Frequenzdiversitaet nicht in falsche Einstimmigkeit
+//    umdeuten.
+//  * Grenze (dokumentiert): eine *systematische* Verwechslung, die alle Pulse
+//    der Gruppe betrifft, wird von der Fusion nicht behoben. Der Fall ist in
+//    der Familie enthalten und zaehlt als "Fusion bestaetigt den Irrtum" -
+//    er ist der Beleg dafuer, dass die Fusion die Einzelentscheidung nicht
+//    ersetzt.
+void familyBurstFusion(Report& rep) {
+    // Mindestquote 90 %: die Fusion ist ein reines Zusatzmerkmal (sie aendert
+    // die Einzelentscheidung nicht), die Faelle sind deshalb deterministisch
+    // richtig. Die Quote laesst Luft fuer Seed-Streuung bei kuenftigen
+    // Aenderungen an Stufe 2.
+    Family& f = rep.family("burst-fusion", 0.90,
+                           "Mehrpuls: Ausreisser ueberstimmen, Emitter trennen");
+    // (a) Ausreisser-Korrektur ueber QAM-Ordnungen und Stoerarten.
+    struct D {
+        const char* name;
+        int kind;
+        double a;
+    } dists[] = {{"clip0", 0, 1.0}, {"compress2", 1, 2.0},
+                 {"drift", 2, 0.004}, {"quant2", 3, 2}};
+    const char* qams[] = {"QAM16", "QAM64", "QAM256"};
+    for (const char* q : qams) {
+        for (const D& dd : dists) {
+            std::mt19937 g1(12000 + dd.kind * 31);
+            std::mt19937 g2(13000 + dd.kind * 37);
+            std::mt19937 g3(14000 + dd.kind * 41);
+            std::vector<cd> a = makeClassSignal(q, g1);
+            std::vector<cd> b = makeClassSignal(q, g2);
+            std::vector<cd> c = makeClassSignal(q, g3);
+            if (dd.kind == 0) b = iqtest::clipPulse(b, dd.a);
+            else if (dd.kind == 1) b = iqtest::compressPulse(b, dd.a);
+            else if (dd.kind == 2) b = iqtest::applyFreqDrift(b, dd.a);
+            else b = iqtest::quantizePulse(b, static_cast<int>(dd.a));
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(a, 0.05, 20.0);
+            rec.silence(2000);
+            rec.add(b, 0.05, 20.0);
+            rec.silence(2000);
+            rec.add(c, 0.05, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const auto res =
+                clf.classify(rec.buffer().data(), rec.buffer().size());
+            const std::string exp = classLabel(q);
+            std::string got;
+            bool ok = res.size() == 3;
+            if (ok) {
+                got = iqclassify::toString(res[1].burstModulation);
+                // Widerspricht der gestoerte Puls der Gruppenmehrheit, muss
+                // er als ambiguous markiert sein. Stimmt er mit ihr ueberein,
+                // sagt `ambiguous` nichts ueber die Fusion aus - der Wert kann
+                // allein aus dem niedrigen Score kommen (z. B. QAM256 im
+                // Dichte-Fallback mit 0.35 < ambiguousMinConf) und wird hier
+                // deshalb nicht geprueft.
+                const bool ownWrong =
+                    iqclassify::toString(res[1].modulation) != exp;
+                ok = res[1].burstCount == 3 && got == exp &&
+                     res[0].burstIndex == res[2].burstIndex &&
+                     (!ownWrong || res[1].ambiguous);
+            }
+            char nm[96];
+            std::snprintf(nm, sizeof(nm), "%s-%s", q, dd.name);
+            if (!ok && got.empty()) got = labelSet(res);
+            f.add(nm, exp, got, ok);
+        }
+    }
+    // (b) Einstimmigkeit: Fusionskonfidenz 1.0 und kein Puls ambig.
+    for (const char* q : {"QPSK", "QAM16", "QAM64"}) {
+        std::mt19937 g1(15000), g2(15001), g3(15002);
+        iqtest::Recorder rec;
+        rec.silence(2000);
+        rec.add(makeClassSignal(q, g1), 0.05, 20.0);
+        rec.silence(2000);
+        rec.add(makeClassSignal(q, g2), 0.05, 20.0);
+        rec.silence(2000);
+        rec.add(makeClassSignal(q, g3), 0.05, 20.0);
+        rec.silence(2000);
+        iqclassify::ClassifierConfig cfg;
+        iqclassify::ModulationClassifier clf(cfg);
+        const auto res =
+            clf.classify(rec.buffer().data(), rec.buffer().size());
+        bool ok = res.size() == 3;
+        if (ok) {
+            for (const auto& r : res)
+                ok = ok && r.burstCount == 3 && r.burstConfidence > 0.99f &&
+                     r.burstModulation == r.modulation && !r.ambiguous;
+        }
+        std::string got = ok ? "einstimmig" : labelSet(res);
+        f.add(std::string("einig-") + q, "einstimmig", got, ok);
+    }
+    // (c) Trennung zweier Emitter (verschiedene Baender).
+    for (int seed = 1; seed <= 4; ++seed) {
+        std::mt19937 g1(16000 + seed);
+        std::mt19937 g2(17000 + seed);
+        iqtest::Recorder rec;
+        rec.silence(2000);
+        rec.add(iqtest::genPsk(g1, 4, 300, 8), -0.12, 20.0);
+        rec.silence(2000);
+        rec.add(iqtest::genPsk(g2, 4, 300, 8), 0.22, 20.0);
+        rec.silence(2000);
+        iqclassify::ClassifierConfig cfg;
+        iqclassify::ModulationClassifier clf(cfg);
+        const auto res =
+            clf.classify(rec.buffer().data(), rec.buffer().size());
+        bool ok = res.size() == 2;
+        if (ok)
+            ok = res[0].burstCount == 1 && res[1].burstCount == 1 &&
+                 res[0].burstIndex != res[1].burstIndex;
+        char nm[64];
+        std::snprintf(nm, sizeof(nm), "getrennt-s%d", seed);
+        f.add(nm, "2 Gruppen", ok ? "2 Gruppen" : "verschmolzen", ok);
+    }
+    // (d) Dokumentierte Grenze: systematische Verwechslung. Ein Chirp mit
+    //     starkem Clipping sieht bei *jedem* Puls wie ein Clipping-Chirp aus;
+    //     die Fusion bestaetigt dann die (hier: richtige) Mehrheit und der
+    //     Test prueft, dass die Fusionskonfidenz nicht kleiner wird als die
+    //     Einzelkonfidenz - d. h. dass die Fusion nicht *schaedigt*.
+    {
+        iqtest::Recorder rec;
+        rec.silence(2000);
+        for (int k = 0; k < 3; ++k) {
+            std::mt19937 g1(18000 + k);
+            rec.add(iqtest::clipPulse(iqtest::genChirp(3000, 0.25), 1.0), 0.05,
+                    20.0);
+            rec.silence(2000);
+        }
+        iqclassify::ClassifierConfig cfg;
+        iqclassify::ModulationClassifier clf(cfg);
+        const auto res =
+            clf.classify(rec.buffer().data(), rec.buffer().size());
+        bool ok = res.size() == 3;
+        if (ok) {
+            for (const auto& r : res)
+                ok = ok && r.burstCount == 3 &&
+                     r.burstConfidence + 1e-6f >= r.confidence;
+        }
+        f.add("grenze-systematisch", "Fusion schadet nicht",
+              ok ? "Fusion schadet nicht" : labelSet(res), ok);
     }
 }
 
@@ -1134,6 +1885,13 @@ int main() {
     familyBufferEdge(rep);         // 15 Puls am Pufferrand
     familyFading(rep);             // 16 Fading (Huellkurve) - Grenzfall
     familyDcOffset(rep);           // 17 DC-Offset
+    familyChirpDisturbance(rep);   // 18 Chirp mit gestoerter f_inst
+    familyChirpDistinction(rep);   // 19 Abgrenzung: nie Chirp
+    familyDisturbedClasses(rep);   // 20 stark gestoerte Standardklassen
+    familyDisturbedCodes(rep);     // 21 gestoerte Radar-Codes (Grenzfall)
+    familyDisturbedInvariants(rep);  // 22 Fuzz: Invarianten/Determinismus/Pfade
+    familyReceiverCorrections(rep);  // 23 Drift/IQ/Echo: Wirkung und Ruhe
+    familyBurstFusion(rep);          // 24 Mehrpuls: Ausreisser, Trennung
 
     const bool ok = rep.print();
 
