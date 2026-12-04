@@ -10,8 +10,11 @@ Dieses Dokument beschreibt die Analyse-API fuer **erkannte Pulse**:
 
 Beide Funktionen arbeiten auf einem `PulseResult` der Stufe 2 und sind
 `const`, thread-sicher (je Thread eine Instanz) und batchweise: es gibt
-**keine Regelschleife mit Einschwingvorgang**. Die Symbole am Pulsanfang
-sind sofort gueltig - wichtig fuer kurze Pulse (Radar, Burst, Bake).
+**keine Regelschleife mit eigenem Einschwingvorgang**. Die Schaetzung selbst
+ist ab dem ersten Symbol gueltig - wichtig fuer kurze Pulse (Radar, Burst,
+Bake). Die Einschwingphase des **Signals** (AGC, Filtergruppe, Synthesizer)
+wird dagegen erwartet, erkannt und am Pulsanfang verworfen
+(`transientSymbols`, Abschnitt 3.3 und 5.2).
 
 Die Header:
 
@@ -54,7 +57,8 @@ for (const auto& p : pulses) {
         // Konstellationsindex k (Gray-Reihenfolge) und idealer Punkt
         // dm.symbols[k]  = empfangenes, entzerrtes Symbol (Leistung 1)
         // dm.decisions[k]= naechster idealer Punkt
-        // Symbolzeit: startSample + timingOffset + k * sps
+        // Symbolzeit: startSample + transientSamples + timingOffset
+        //             + k * sps   (Einschwingphase, Abschnitt 3.3)
     }
     for (std::uint8_t bit : dm.bits) std::printf("%d", int(bit));
 }
@@ -62,12 +66,16 @@ for (const auto& p : pulses) {
 
 Beispielausgabe (QPSK, 400 Symbole, sps = 8, SNR 20 dB, fc = 0.05 fs):
 
-    QPSK valid=1 t=[2027,+3174) fc=0.049935 ph0=-0.098 dF=+3.25e-03
-    sps=8.000 Rs=0.125000 tau=4.78 M=4 bits/sym=2 sym=397 amp=1.009 (0.1 dB)
-    bw=0.1785 alpha=0.43 snr=26.6 dB evm=6.6 % mer=23.6 dB dc=0.016
-    iq=0.49 dB/350.54 deg
-    QPSK valid=1 sps=8.000 Rs=0.125000 tau=4.78 M=4 bits=794 bits/sym=2
-    amb=0/4 (1.571 rad) fc=0.049935 ph0=-0.098 evm=6.6 % mer=23.6 dB conf=0.93
+    QPSK valid=1 t=[2028,+3173) fc=0.050038 ph0=-0.001 dF=+7.29e-05
+    sps=8.000 Rs=0.125004 tau=4.31 M=4 bits/sym=2 sym=397 settle=0
+    amp=1.008 (0.1 dB) bw=0.1790 alpha=0.43 snr=26.5 dB evm=7.5 % mer=22.5 dB
+    dc=0.015 iq=-0.75 dB/-0.33 deg
+    QPSK valid=1 sps=8.000 Rs=0.125004 tau=4.31 M=4 symsettle=0 bits=794
+    bits/sym=2 amb=0/4 (1.571 rad) fc=0.050038 ph0=-0.001 evm=7.5 % mer=22.5 dB
+    conf=0.92
+
+`sym=397 settle=0` steht fuer "397 Symbole, davon 0 als Einschwingphase
+verworfen"; bei einem Puls mit Einlauf waere es z. B. `settle=6`.
 
 (`toString()` ist eine stabile Textform fuer Logging und Diagnose.)
 
@@ -87,6 +95,7 @@ Beispielausgabe (QPSK, 400 Symbole, sps = 8, SNR 20 dB, fc = 0.05 fs):
 | `freqOffsetNorm` | Lage relativ zur Bandmitte (`carrierFreqNorm - centerFreqRefined`) |
 | `sps` / `symbolRateNorm` | Samples je Symbol / Symbolrate (1/sps) |
 | `timingOffset` | Zeitpunkt des ersten Symbols in [0, sps) |
+| `transientSymbols` / `transientSamples` | Einschwingphase am Pulsanfang: Anzahl verworfener Symbole / Samples (Abschnitt 3.3) |
 | `numSymbols` | Anzahl ausgewerteter Symbole (bzw. Chips, M^2 bei Codes) |
 | `order` / `bitsPerSymbol` | Konstellationsordnung M / log2(M) |
 | `amplitudeRms` / `powerDb` | RMS-Pegel des Pulsfensters (Eingangsskala) |
@@ -98,7 +107,9 @@ Beispielausgabe (QPSK, 400 Symbole, sps = 8, SNR 20 dB, fc = 0.05 fs):
 | `iqImbalanceValid` | IQ-Diagnose bestimmbar (nur QPSK/QAM, N >= 64) |
 | `iqGainImbalanceDb`, `iqQuadratureErrorDeg` | I/Q-Verstaerkungs- und Quadraturfehler |
 
-Zeitbezug: Symbol k liegt bei `startSample + timingOffset + k * sps`.
+Zeitbezug: Symbol k liegt bei
+`startSample + transientSamples + timingOffset + k * sps` (ohne erkannte
+Einschwingphase ist `transientSamples == 0`).
 Frequenzbezug: `f_phys = carrierFreqNorm * fs`.
 
 ### 2.2 Typabhaengige Bloecke
@@ -143,7 +154,8 @@ die Werte sind mit der bisherigen API identisch.
 | `carrierFreqNorm`, `carrierPhaseAtStart` | Traeger (siehe Ambiguitaet, Abschnitt 6) |
 | `order`, `bitsPerSymbol` | Konstellationsordnung |
 | `ambiguityCandidates`, `ambiguityStepRad`, `ambiguityIndex` | Phasenambiguitaet (Abschnitt 6) |
-| `symbols` | entzerrte Empfangssymbole (Leistung 1, Resttraeger entfernt) |
+| `transientSymbols`, `transientSamples` | Einschwingphase am Pulsanfang: Anzahl verworfener Symbole/Samples (Abschnitt 3.3) |
+| `symbols` | entzerrte Empfangssymbole (Leistung 1, Resttraeger entfernt); sie beginnen **nach** der Einschwingphase |
 | `decisions` | naechste ideale Konstellationspunkte |
 | `symbolIndex` | Konstellationsindex je Symbol (0 .. M-1, Gray-Reihenfolge) |
 | `bits` | Bits, MSB zuerst, `bitsPerSymbol` Bits je Symbol |
@@ -176,6 +188,44 @@ gesamte Pulsfenster ab (auch die Flanken). Die **ersten und letzten Symbole
 eines Pulses sind durch die Fensterung gestoert** (Abschnitt 8); fuer
 Bitfehlerraten empfehlen wir, je 2-3 Symbole am Rand zu verwerfen - so
 rechnen auch die Tests der Suite (dort `kGuardSym = 3`).
+
+### 3.3 Einschwingphase (Settling) - was vor dem ersten Nutz-Symbol liegt
+
+Ein realer Puls beginnt **nicht** mit Nutzdaten: AGC, Filtergruppe und
+Synthesizer/PLL schwingen ein. Der Demodulator geht deshalb grundsaetzlich
+davon aus, dass am Pulsanfang eine Einschwingphase liegt und erst danach
+Symbole uebertragen werden. Die davon betroffenen Symbole werden nicht
+geliefert, sondern gezaehlt:
+
+| Feld | Bedeutung |
+|---|---|
+| `transientSymbols` | Anzahl der Symbole, die am Pulsanfang verworfen wurden (OFDM: ganze OFDM-Symbole/Zeilen) |
+| `transientSamples` | dieselbe Strecke in Samples (`transientSymbols * sps`) |
+
+Damit gilt fuer die gelieferten Daten:
+
+    Symbol k (und seine Bits) liegt bei
+        startSample + transientSamples + timingOffset + k * sps
+    Nutzdaten beginnen bei
+        startSample + transientSamples
+
+`timingOffset` bleibt dabei auf den Slice-Anfang bezogen (`[0, sps)`) - es
+aendert sich durch das Verwerfen nicht, weil immer ganze Symbole
+abgeschnitten werden. `ModulationParams::transientSymbols`/`transientSamples`
+melden dieselbe Zahl, damit Parameter und Demodulation nie widersprechen.
+`DemodResult::evmRmsPercent`/`merDb` werden auf den **Nutz**daten neu
+gerechnet; die Einschwingphase verfaelscht die Qualitaetsmasse also nicht.
+
+Wer die Einschwingphase selbst sehen will (Laborvergleich, synthetische
+Signale ohne Einlauf):
+
+    iqclassify::DemodOptions opt;
+    opt.detectTransient = false;   // Voreinstellung: true
+    const auto dm = clf.demodulate(iq.data(), iq.size(), pulse, opt);
+
+Nicht erkannt wird die Einschwingphase bei **FSK2**: das Signal hat eine
+konstante Huellkurve, ein Pegelleinlauf ist dort physikalisch nicht messbar
+(die Information steckt in der Frequenz). `transientSymbols` bleibt dort 0.
 
 ---
 
@@ -264,6 +314,12 @@ ablesbar - sie wird deshalb geschaetzt, und zwar mit einer eigenen Kette.
 
 #### 4.2.1 Kette der OFDM-Demodulation
 
+0. **Einschwingzeilen zuerst verwerfen** (Abschnitt 5.2). Bei OFDM schalten
+   alle Untertraeger gemeinsam, die Einschwingphase ist deshalb eine ganze
+   Zahl von OFDM-Symbolen; sie wird **vor** allen blinden Schaetzungen
+   entfernt. Das ist keine Kosmetik: eine mitverrechnete Rampe ueber vier
+   Zeilen hebt die EVM so weit an, dass die Ordnungssuche QPSK als 16-QAM
+   "erklaert" (gemessen: Ordnung 16 statt 4 bei 25 dB, danach 0 Fehler).
 1. **Ungefilterter Slice.** OFDM wird **ohne** die Bandmaske von
    `extractPulse` ausgeschnitten. Die Maske ist eine Fensterung im
    Frequenzbereich, also eine Faltung im Zeitbereich; sie verletzt die
@@ -375,8 +431,11 @@ sps = 8, 400 Symbole, RRC-Rolloff 0.25, Rauschbandbreite = Signalbandbreite.
 
 Weitere Eigenschaften:
 
-* **Kein Einschwingvorgang** - auch das erste Symbol eines Bursts ist
-  richtig (batchweise Schaetzung, kein PLL/Clock-Sync).
+* **Kein Einschwingvorgang der Schaetzung** - auch das erste Symbol eines
+  Bursts ist richtig (batchweise Schaetzung, kein PLL/Clock-Sync).
+* **Einschwingphase des Signals wird verworfen** - ein AGC-/Filter-/
+  Synthesizer-Einlauf am Pulsanfang wird erkannt und nicht als Nutzdaten
+  ausgegeben (Abschnitt 5.2).
 * **Schaetzung je Puls** - mehrere Pulse im Puffer beeinflussen sich nicht.
 * **Ausreisserfest** - die Phasen-/Frequenzschaetzung nutzt eine robuste
   Regression mit Median-Absolutabweichung; einzelne Fehlentscheidungen oder
@@ -409,6 +468,70 @@ Drift. Wer solche Pulse erwartet, nimmt `decisionDirected = true`
 `correctionDrift` als Hinweis, die Aufnahme zu wiederholen.
 
 ---
+
+### 5.2 Einschwingphase erkennen und verwerfen (Messwerte)
+
+**Messgroesse.** Gemessen wird die mittlere Leistung je Symbolintervall des
+Slices, also die Huellkurve - nicht die entschiedenen Symbole. Eine
+Entscheidung setzt einen korrekten Pegel schon voraus, und bei QAM haengt die
+Symbolleistung vom gesendeten Punkt ab (16-QAM: innen 0.2, aussen 1.8). Beides
+macht den Symbolbereich als Pegelmass unbrauchbar. Nachgemessen: die
+Verstaerkung gegen die eigene Entscheidung lieferte bei 16-QAM mit einer Rampe
+ueber 14 Symbole am Anfang Werte von 0.6 bis 1.8 (ein zu klein empfangenes
+Symbol wird auf einen **inneren** Punkt entschieden) - daraus laesst sich kein
+Einlauf ablesen.
+
+**Glaettung.** Die Huellkurve einer einzelnen linear geformten Konstellation
+schwankt je Symbol um bis zu 50 % (die RRC-Form hat innerhalb eines Symbols
+Nulldurchgaenge, und die Symbolgrenzen fallen nicht mit ihren Extrema
+zusammen). Ohne Glaettung waere die Schwellenentscheidung Rauschen: ein
+fehlerfreier BPSK-Puls verlor mit einer festen Schwelle (80 %, ohne
+Rauschbezug) drei Symbole. Deshalb wird ueber **drei Symbole** gemittelt.
+
+**Entscheidung** (`settleSymbolCount`), drei Bedingungen zusammen:
+
+1. Das Mittel der ersten `m` Symbole (`m = Puls/20`, 2..8) liegt um mehr als
+   `max(25 % der Referenz, 3 sigma/sqrt(m))` unter der Referenz. `sigma` ist
+   die Streuung des eingeschwungenen Teils (1.4826 x MAD der mittleren
+   Haelfte). Der Rauschbezug ist der eigentliche Trick: bei hohem SNR ist die
+   Schwelle 25 %, bei niedrigem waechst sie mit dem Rauschen - ein sauberer
+   Puls wird dadurch **nie** beschnitten.
+2. Referenz ist der Median der mittleren Haelfte (robust gegen Rand und gegen
+   die Einschwingphase selbst).
+3. Eingeschwungen ist der Puls ab dem ersten **Symbolpaar** mit mindestens
+   90 % der Referenzleistung (-0.5 dB). Bewusst deutlich ueber "gerade eben
+   entscheidbar" (das waeren ~50 %): bei hohen QAM-Ordnungen ruecken die
+   Entscheidergrenzen sichtbar naeher.
+4. Verworfen wird hoechstens **ein Viertel** des Pulses; sonst lieber gar
+   nichts (ein zu grosser Schnitt waere schlimmer als ein unsauberes erstes
+   Symbol).
+
+**Messwerte** (Test-Suite, Szenario 31; Pegel linear von `1-depth` auf 1
+hochgezogen, zusaetzlich teils ein abklingender Resttraeger):
+
+| Fall | Modulation | Einlauf (Symbole) | erkannt | Symbolfehler | EVM |
+|---|---|---|---|---|---|
+| `settle-qpsk-agc` | QPSK 20 dB | 12 | 6 | 0 | 10.2 % |
+| `settle-qpsk-agc-f` | QPSK 20 dB, Resttraeger | 16 | 11 | 0 | 6.5 % |
+| `settle-bpsk-agc` | BPSK 15 dB | 10 | 7 | 0 | 7.8 % |
+| `settle-qam16-agc` | 16-QAM 25 dB | 14 | 8 | 0 | 6.7 % |
+| `settle-qpsk-8db` | QPSK **8 dB** | 12 | 9 | 0 | 17.2 % |
+| `settle-clean-qpsk` | QPSK, sauber | 0 | **0** | 0 | 11.0 % |
+| `settle-clean-bpsk` | BPSK, sauber | 0 | **0** | 0 | 5.3 % |
+| `settle-cap-qpsk` | QPSK, Einlauf 90 von 200 | 90 | **0** (Grenze) | - | 19.8 % |
+| `settle-ofdm-agc` | OFDM QPSK 25 dB | 4 Zeilen | 2 Zeilen | 0 von 3876 | 6.3 % |
+
+Die erkannte Zahl liegt systematisch **etwas unter** dem wahren Einlauf: der
+Matched Filter (RRC, `mfSpan = 8`) mittelt ueber die Nachbarsymbole und zieht
+die ersten Symbole mit dem hoeheren Pegel der spaeteren an. Fuer die Bitfolge
+ist das unkritisch (die verbleibenden Einlaufsymbole sind bereits entscheidbar
+- gemessen 0 Symbolfehler in allen Faellen), es ist aber der Grund, warum
+`transientSymbols` als "verworfen" und nicht als "Laenge des Einlaufs" zu lesen
+ist.
+
+Der Grenzfall `settle-cap-qpsk` zeigt die Obergrenze: bei einem Einlauf ueber
+45 % des Pulses wird nichts verworfen (die Sicherung aus Bedingung 4 greift).
+Ein solcher Puls ist als Nutzsignal ohnehin unbrauchbar.
 
 ## 6. Phasenambiguitaet (wichtig fuer die Bitrichtung)
 
@@ -539,7 +662,16 @@ Gleichanteil, waehrend der Puls selbst im Slice auf 0 Hz liegt.
 5. **CW/Chirp/Radar-Codes ohne Bits.** Diese Arten haben keine
    bitdefinierte Modulation; `demodulate` liefert `valid == false`.
    Parameter (Frequenz, Phase, Hub, Code-Phasen) gibt es vollstaendig.
-6. **Kein Entzerrer.** Es gibt keinen Kanalentzerrer (nur die
+6. **Einschwingphase nur im Pulsfenster.** Erkannt und verworfen wird, was
+   im analysierten Pulsfenster liegt; den tiefsten Teil des Einlaufs
+   schneidet die Pulsdetektion (25 %-Huellkurvenschwelle) ohnehin ab. Bei
+   einem Einlauf ueber mehr als ein Viertel des Pulses wird nichts verworfen
+   (Sicherung gegen zu grossen Schnitt), und bei FSK2 ist eine
+   Amplituden-Einschwingphase physikalisch nicht messbar (konstante
+   Huellkurve). Was verworfen wurde, steht in `transientSymbols`; die
+   Feinstruktur (z. B. ein Einlauf von weniger als einem Symbol) ist nicht
+   aufloesbar.
+7. **Kein Entzerrer.** Es gibt keinen Kanalentzerrer (nur die
    matched-filter-basierte Skalierung). Frequenzselektiver Schwund
    innerhalb des Pulses verzerrt die Konstellation; die robuste
    Nachregelung faengt langsame Amplituden-/Phasendrift ab, keine
@@ -548,7 +680,7 @@ Gleichanteil, waehrend der Puls selbst im Slice auf 0 Hz liegt.
    obere Schranke (die detektierte Bandbreite enthaelt Masken-Waechter);
    der tatsaechliche RRC-Rolloff wird nicht geschaetzt. Die
    matched-Filter-Formung nutzt `ClassifierConfig::mfAlpha`.
-8. **`snrDb` ist der Detektions-SNR.** Er stammt aus dem Band-/Rauschboden-
+9. **`snrDb` ist der Detektions-SNR.** Er stammt aus dem Band-/Rauschboden-
    Verhaeltnis und kann (z. B. bei OFDM mit vollem Band) sehr gross werden.
    Der belastbare Qualitaetswert fuer PSK/QAM ist `merDb`/`snrSymbolDb`.
 
@@ -569,7 +701,7 @@ Gleichanteil, waehrend der Puls selbst im Slice auf 0 Hz liegt.
 
 ## 10. Tests
 
-Die Szenarien 28 und 29 in `tests/test_main.cpp` pruefen:
+Die Szenarien 28, 29, 30 und 31 in `tests/test_main.cpp` pruefen:
 
 * Parameter (Ordnung, Symboltakt, Traeger, Symbolzahl) und Symbole/Bits
   gegen die **gesendete** Folge - mit einer vom Test unabhaengig
@@ -579,6 +711,13 @@ Die Szenarien 28 und 29 in `tests/test_main.cpp` pruefen:
   4/16, negative Frequenzlage, 15 dB, Fading, NaN-Dropout.
 * FSK2-Bits, Barker-Chips, CW-, OFDM-, Chirp- und Frank-Parameter,
   `analyzeAll`, Nullzeiger/`Unknown`/float-Pfad.
+* OFDM-Bitpfad (Szenario 30): Untertraeger-Entzerrung, Ordnungserkennung und
+  Bits gegen die **gesendeten** Punkte.
+* Einschwingphase (Szenario 31): Erkennung und Verwerfen mit AGC-Einlauf
+  (auch bei 8 dB), Gegenprobe mit sauberen Pulsen (duerfen nicht beschnitten
+  werden), `detectTransient = false`, OFDM-Zeilen und die Obergrenze
+  "hoechstens ein Viertel". Die Ausrichtung wird dabei eng um die gemeldete
+  Symbolzahl gesucht (+/-2) - die Meldung muss die Bitfolge selbst erklaeren.
 
 Ausfuehren:
 

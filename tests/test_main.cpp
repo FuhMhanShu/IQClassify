@@ -488,10 +488,15 @@ struct DemodFit {
 // docs/DEMODULATION.md als Grenze dokumentiert (Empfehlung: Rand-Symbole
 // verwerfen, wie in Burst-Empfaengern mit Praeambel-Schutz ueblich).
 const int kGuardSym = 3;
+// shiftCenter/shiftSpan grenzen die Suche ein. Das wird fuer die
+// Einschwingphase gebraucht: dort muss die vom Demodulator GEMELDETE Anzahl
+// verworfener Symbole die Ausrichtung erklaeren (Versatz ~ k0), sonst waere
+// die Meldung wertlos.
 DemodFit bestDemodFit(const iqclassify::ModulationClassifier& clf,
                       const std::vector<iqtest::cd>& buf,
                       const iqclassify::PulseResult& p,
-                      const std::vector<int>& tx, int m) {
+                      const std::vector<int>& tx, int m,
+                      int shiftCenter = 0, int shiftSpan = 12) {
     DemodFit best;
     best.symErr = 1 << 30;
     best.bitErr = 1 << 30;
@@ -510,7 +515,8 @@ DemodFit bestDemodFit(const iqclassify::ModulationClassifier& clf,
         if (d.bits.size() != d.symbolIndex.size() *
                                      static_cast<std::size_t>(bits))
             continue;
-        for (int shift = -12; shift <= 12; ++shift) {
+        for (int shift = shiftCenter - shiftSpan;
+             shift <= shiftCenter + shiftSpan; ++shift) {
             int se = 0;
             int be = 0;
             int cnt = 0;
@@ -4234,6 +4240,232 @@ int main() {
             } else {
                 std::printf("[FAIL] %-24s nPulse=%zu\n", "ofdm-grenze-4sym",
                             res.size());
+            }
+        }
+    }
+
+    // 31. Einschwingphase (Settling) am Pulsanfang: der Puls schwingt ein
+    //     (AGC, Filtergruppe, Synthesizer) und traegt erst danach Nutzdaten.
+    //     Geprueft wird beides: die Einschwingphase wird erkannt und
+    //     verworfen (transientSymbols/transientSamples), und die gelieferten
+    //     Symbole/Bits passen ERST NACH dieser Phase zur Sendung. Saubere
+    //     Pulse duerfen NICHT beschnitten werden.
+    //
+    //     Der Versatz der Ausrichtung wird bewusst eng um die gemeldete
+    //     Symbolzahl gesucht (+/-2): die Meldung ist nur dann brauchbar, wenn
+    //     sie die Ausrichtung selbst erklaert.
+    {
+        struct SettleCase {
+            const char* name;
+            int m;
+            int sps;
+            std::size_t nsym;
+            int settleSyms;   // Einschwingphase in Symbolen (0 = sauber)
+            double depth;     // Pegeltiefe am Pulsanfang (0.85 = -16 dB)
+            double fSettle;   // abklingender Resttraeger (Zyklen/Sample)
+            double snrDb;
+            int seed;
+            bool expectTrim;  // Einschwingphase muss erkannt werden
+            int maxSymErr;    // zulaessige Symbolfehler (-1 = keine Pruefung)
+        };
+        const SettleCase cases[] = {
+            // Amplitude schwingt ein (AGC), teils mit abklingendem Resttraeger
+            {"settle-qpsk-agc", 4, 8, 200, 12, 0.85, 0.0, 20.0, 101, true, 0},
+            {"settle-qpsk-agc-f", 4, 8, 200, 16, 0.75, 3e-4, 20.0, 102, true, 0},
+            {"settle-bpsk-agc", 2, 8, 200, 10, 0.80, 0.0, 15.0, 103, true, 0},
+            {"settle-qam16-agc", 16, 8, 200, 14, 0.80, 0.0, 25.0, 104, true, 0},
+            // Grenzfall Rauschen: die Erkennung muss auch bei 8 dB halten
+            // (die Einschwingphase selbst ist dann nicht mehr entscheidbar).
+            {"settle-qpsk-8db", 4, 8, 200, 12, 0.85, 0.0, 8.0, 107, true, 2},
+            // Gegenprobe: sauberer Puls wird NICHT beschnitten
+            {"settle-clean-qpsk", 4, 8, 200, 0, 0.0, 0.0, 20.0, 105, false, 0},
+            {"settle-clean-bpsk", 2, 8, 200, 0, 0.0, 0.0, 20.0, 106, false, 0},
+            // Grenze: laenger als ein Viertel des Pulses wird NICHT verworfen
+            // (ein zu grosser Schnitt waere schlimmer als ein unsauberes
+            // erstes Symbol) - dokumentiert in docs/DEMODULATION.md.
+            {"settle-cap-qpsk", 4, 8, 200, 90, 0.90, 0.0, 25.0, 108, false, -1},
+        };
+        for (const SettleCase& c : cases) {
+            ++g_total;
+            std::mt19937 rng(static_cast<std::mt19937::result_type>(c.seed));
+            std::vector<int> tx;
+            std::vector<iqtest::cd> sig =
+                (c.m <= 4) ? iqtest::genPskSymbols(rng, c.m, c.nsym, c.sps, tx)
+                           : iqtest::genQamSymbols(rng, c.m, c.nsym, c.sps, tx);
+            sig = iqtest::applyTransient(sig, c.sps, c.settleSyms, c.depth,
+                                         c.fSettle, 3.0);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, 0.05, c.snrDb);
+            rec.silence(2000);
+            const std::vector<iqtest::cd> buf = rec.buffer();
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const std::vector<iqclassify::PulseResult> res =
+                clf.classify(buf.data(), buf.size());
+            bool ok = res.size() == 1;
+            std::size_t k0 = 0;
+            int symErr = -1;
+            double evm = 0.0;
+            iqclassify::ModulationParams pm;
+            iqclassify::DemodResult d;
+            if (ok) {
+                pm = clf.analyzeParameters(buf.data(), buf.size(), res[0]);
+                d = clf.demodulate(buf.data(), buf.size(), res[0]);
+                k0 = d.transientSymbols;
+                evm = d.evmRmsPercent;
+                ok = pm.valid && d.valid;
+                if (ok && c.maxSymErr >= 0) {
+                    const DemodFit fit =
+                        bestDemodFit(clf, buf, res[0], tx, c.m,
+                                     static_cast<int>(k0), 2);
+                    symErr = fit.valid ? fit.symErr : -1;
+                    ok = fit.valid && fit.symErr <= c.maxSymErr;
+                }
+                // Bitfolge und Symbole muessen zusammenpassen (nach dem
+                // Verwerfen darf nichts verschoben sein).
+                if (ok)
+                    ok = d.bits.size() ==
+                         d.symbols.size() *
+                             static_cast<std::size_t>(d.bitsPerSymbol);
+                if (ok && c.expectTrim)
+                    ok = k0 >= static_cast<std::size_t>(c.settleSyms) / 3 &&
+                         k0 <= static_cast<std::size_t>(c.settleSyms) &&
+                         pm.transientSymbols == k0 &&
+                         d.transientSamples == static_cast<std::size_t>(
+                             std::lround(static_cast<double>(k0) * d.sps));
+                else if (ok)
+                    ok = k0 == 0 && pm.transientSymbols == 0 &&
+                         d.transientSamples == 0;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s M=%3d settle=%2d: erkannt=%zu "
+                            "Symbole, Symbole=%zu Fehler=%d EVM=%.1f%%\n",
+                            c.name, c.m, c.settleSyms, k0, d.symbols.size(),
+                            symErr, evm);
+            } else {
+                std::printf("[FAIL] %-24s M=%3d settle=%2d: nPulse=%zu "
+                            "erkannt=%zu Symbole=%zu Fehler=%d EVM=%.1f%%\n",
+                            c.name, c.m, c.settleSyms, res.size(), k0,
+                            d.symbols.size(), symErr, evm);
+                for (const auto& r : res) printPulse(r);
+            }
+        }
+        // 31b. detectTransient = false: die Einschwingphase bleibt in der
+        //      Bitfolge (Laborvergleich mit idealisierten Signalen). Die
+        //      Symbole muessen dann genau um die sonst verworfene Anzahl
+        //      laenger sein.
+        {
+            ++g_total;
+            std::mt19937 rng(109);
+            std::vector<int> tx;
+            std::vector<iqtest::cd> sig =
+                iqtest::genPskSymbols(rng, 4, 200, 8, tx);
+            sig = iqtest::applyTransient(sig, 8, 12, 0.85, 0.0, 3.0);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, 0.05, 20.0);
+            rec.silence(2000);
+            const std::vector<iqtest::cd> buf = rec.buffer();
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const std::vector<iqclassify::PulseResult> res =
+                clf.classify(buf.data(), buf.size());
+            bool ok = res.size() == 1;
+            std::size_t k0 = 0;
+            std::size_t nOff = 0;
+            std::size_t nOn = 0;
+            std::uint8_t bOff = 0;
+            std::uint8_t bOn = 0;
+            if (ok) {
+                const iqclassify::DemodResult on =
+                    clf.demodulate(buf.data(), buf.size(), res[0]);
+                iqclassify::DemodOptions o;
+                o.detectTransient = false;
+                const iqclassify::DemodResult off =
+                    clf.demodulate(buf.data(), buf.size(), res[0], o);
+                k0 = on.transientSymbols;
+                nOn = on.symbols.size();
+                nOff = off.symbols.size();
+                bOn = on.bitsPerSymbol;
+                bOff = off.bitsPerSymbol;
+                ok = on.valid && off.valid && k0 >= 4 && off.transientSymbols == 0 &&
+                     off.transientSamples == 0 && bOn == bOff &&
+                     nOff == nOn + k0 &&
+                     off.bits.size() == nOff * static_cast<std::size_t>(bOff);
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s       settle=12: erkannt=%zu "
+                            "Symbole, ohne Erkennung=%zu (Differenz %zu)\n",
+                            "settle-nodet-qpsk", k0, nOff, nOff - nOn);
+            } else {
+                std::printf("[FAIL] %-24s       settle=12: nPulse=%zu "
+                            "erkannt=%zu mit=%zu ohne=%zu\n",
+                            "settle-nodet-qpsk", res.size(), k0, nOn, nOff);
+                for (const auto& r : res) printPulse(r);
+            }
+        }
+        // 31c. OFDM: die Einschwingphase wird zeilenweise verworfen (eine
+        //      Zeile = ein OFDM-Symbol ueber alle belegten Untertraeger),
+        //      weil die Untertraeger eines OFDM-Symbols gemeinsam ein- und
+        //      ausschalten. Geprueft wird die Zeilenzahl und die Bitfehler
+        //      gegen die gesendeten Punkte.
+        {
+            ++g_total;
+            std::mt19937 rng(110);
+            const std::size_t nsym = 24;
+            std::vector<iqtest::cd> pts;
+            std::vector<int> bins;
+            std::vector<iqtest::cd> sig =
+                iqtest::genOfdmOrder(rng, 256, 64, nsym, 0.8, 4, pts, &bins);
+            sig = iqtest::applyTransient(sig, 256 + 64, 4, 0.8, 0.0, 3.0);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, 0.0, 25.0);
+            rec.silence(2000);
+            const std::vector<iqtest::cd> buf = rec.buffer();
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const std::vector<iqclassify::PulseResult> res =
+                clf.classify(buf.data(), buf.size());
+            bool ok = res.size() == 1 &&
+                      res[0].modulation == iqclassify::ModulationType::OFDM;
+            std::size_t k0 = 0;
+            std::size_t errs = 0;
+            std::size_t cmp = 0;
+            iqclassify::ModulationParams pm;
+            if (ok) {
+                pm = clf.analyzeParameters(buf.data(), buf.size(), res[0]);
+                const iqclassify::DemodOptions o;
+                const OfdmFit fit =
+                    bestOfdmFit(clf, buf, res[0], pts, bins, nsym, o);
+                const iqclassify::DemodResult d =
+                    clf.demodulate(buf.data(), buf.size(), res[0]);
+                k0 = d.transientSymbols;
+                errs = fit.errors;
+                cmp = fit.compared;
+                ok = pm.valid && d.valid && fit.valid && k0 >= 1 && k0 <= 6 &&
+                     d.transientSamples ==
+                         k0 * static_cast<std::size_t>(d.sps > 0.0
+                                                           ? std::lround(d.sps)
+                                                           : 0) &&
+                     d.numOfdmSymbols == d.symbols.size() / d.numSubcarriers &&
+                     fit.errors <= 4;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s       settle= 4: erkannt=%zu "
+                            "Zeilen, Zeilen=%zu Fehler=%zu/%zu\n",
+                            "settle-ofdm-agc", k0,
+                            pm.ofdm.ofdmSymbols, errs, cmp);
+            } else {
+                std::printf("[FAIL] %-24s       settle= 4: nPulse=%zu "
+                            "erkannt=%zu Zeilen=%zu Fehler=%zu/%zu\n",
+                            "settle-ofdm-agc", res.size(), k0,
+                            pm.ofdm.ofdmSymbols, errs, cmp);
+                for (const auto& r : res) printPulse(r);
             }
         }
     }
