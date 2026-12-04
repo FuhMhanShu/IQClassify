@@ -138,7 +138,7 @@ Auch Signale unterhalb von 6 dB SNR müssen erkannt werden, Ziel ~2 dB:
 - Grenzen (dokumentiert): Rand-Symbole durch die Pulsfensterung, OFDM ohne
   Bitausgabe, sehr kurze Pulse bei der Ratenschaetzung, QAM256 erst ab
   ~30 dB SNR. Details: docs/DEMODULATION.md.
-- Testsuite Szenarien 28/29 (Parameter, Symbole/Bits gegen die gesendete
+- Testsuite Szenarien 28/29/30 (Parameter, Symbole/Bits - auch OFDM - gegen die gesendete
   Folge mit unabhaengiger Gray-Referenz, Robustheitsvarianten, IQ-Diagnose);
   Testgeneratoren `iqtest::genPskSymbols`, `genQamSymbols`, `genFsk2Bits`
   liefern die gesendeten Indizes/Bits mit.

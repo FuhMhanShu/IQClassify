@@ -544,7 +544,7 @@ gestoert, 12 Klassen x 6 Stoerarten x 3 Seeds):
 | gestoerter Puls (Einzelpuls) | 172/215 = 80.0 % |
 | Fusionsergebnis der Gruppe | 187/202 = 92.6 % |
 
-## Hauptsuite 28/29 - Modulationsparameter und Demodulation
+## Hauptsuite 28/29 - Modulationsparameter und Demodulation (lineare Arten, FSK, Codes)
 
 Die Parameter- und Demodulations-API (`analyzeParameters`/`analyzeAll`,
 `demodulate`) wird in der **Hauptsuite** geprueft, nicht in der
@@ -575,6 +575,31 @@ Implementierungsdetails festschreiben:
 |---|---|
 | `bestDemodFit` sucht ueber alle `ambiguityCandidates` und ±12 Symbolverschiebungen | Die absolute Phase ist physikalisch unbestimmt (BPSK: pi, QPSK/QAM: pi/2). Welcher Kandidat der Voreinstellung entspricht, kann bei kurzen/verrauschten Pulsen zwischen Rechnern kippen - ein Test darf das nicht als Ergebnis festschreiben. |
 | Barker-Chips werden ebenfalls ueber alle Kandidaten geprueft (mind. 30 Chips, hoechstens 2 Fehler) | Genau dieser Punkt ist in der CI aufgefallen: lokal traf Kandidat 0, auf dem Runner der invertierte. Die Chipfehler waren 20/38 gegen 49/49 - der Demodulator war in beiden Faellen korrekt, nur die Bitrichtung unterschiedlich. |
+
+## Hauptsuite 30 - OFDM-Bitpfad
+
+Szenario 30 prueft die OFDM-Demodulation (`demodulate`) gegen die
+**gesendete** Belegung: der Generator erzeugt OFDM mit bekannter
+QPSK/16-QAM/64-QAM-Beladung und gibt die idealen Punkte je (OFDM-Symbol,
+Untertraeger) zurueck. Verglichen wird ueber `subcarrierIndex`, also mit
+explizit adressiertem Traeger, mit einer Suche ueber
+
+* die acht Ambiguitaetskandidaten (vier Drehlagen x zwei Orientierungen der
+  Frequenzachse, siehe `docs/DEMODULATION.md`, 4.2.2) und
+* einen Zeilenversatz: der Puls-Slice ist oft ein bis zwei Samples kuerzer
+  als der Puls, sodass das erste oder letzte OFDM-Symbol fehlt.
+
+| Fall | Prueft |
+|---|---|
+| `ofdm-qpsk-25dB` / `-15dB` (16 OFDM-Symbole) | Ordnung automatisch, 0 Symbolfehler, EVM-Grenze |
+| `ofdm-qam16-32dB` (32 Symbole) | Ordnung automatisch erkannt, 0 Fehler |
+| `ofdm-qam64-38dB` (64 Symbole, Ordnung vorgegeben) | 0 Fehler, EVM <= 3 % |
+| `ofdm-qam64-auto` (64 Symbole, 45 dB) | Ordnungserkennung ohne Vorgabe |
+| `ofdm-grenze-4sym` | Dokumentierte Grenze: vier Symbole je Traeger liefern kein belastbares Ergebnis |
+
+Zusaetzlich prueft jeder Fall die Parameter: `fftSize == 256`,
+`cpLen` im Fenster 48..80, `ofdmSymbols` nahe der gesendeten Zahl,
+`activeSubcarriers >= 190`, `subcarrierOrder`, `bitsPerSymbol`.
 
 ## Merkmalsbezug der OFDM-Gruppe (Kern der Kurzpuls-Korrektur)
 

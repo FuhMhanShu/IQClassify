@@ -258,9 +258,84 @@ unkorreliert). Sein normierter Wert ist
     rho ~ G / (N + G)        =>  G = N * rho / (1 - rho)
 
 Damit sind FFT-Laenge und CP-Laenge direkt messbar (Messfehler wenige
-Samples, Beispiel N = 256, G = 63..68 bei wahrem G = 64). Die
-Subtraeger-Beladung ist aus dem Puls allein **nicht** bestimmbar, deshalb
-gibt es fuer OFDM keine Bitdemodulation.
+Samples, Beispiel N = 256, G = 63..68 bei wahrem G = 64). Die **Beladung**
+(belegte Traeger, Ordnung, Orientierung) ist dagegen nicht ohne weiteres
+ablesbar - sie wird deshalb geschaetzt, und zwar mit einer eigenen Kette.
+
+#### 4.2.1 Kette der OFDM-Demodulation
+
+1. **Ungefilterter Slice.** OFDM wird **ohne** die Bandmaske von
+   `extractPulse` ausgeschnitten. Die Maske ist eine Fensterung im
+   Frequenzbereich, also eine Faltung im Zeitbereich; sie verletzt die
+   Orthogonalitaet der Traeger an den Bandraendern und verschmiert die
+   CP-Selbstaehnlichkeit. Gemessen an einem QPSK-OFDM-Puls: **EVM 15.8 %
+   mit Maske gegen 0.86 % ohne**. Alle anderen Modulationsarten behalten
+   die Maske (Rauschunterdrueckung).
+2. **Symboldauer suchen, nicht ableiten.** `N` ist exakt (Lag der
+   Autokorrelation), `G` nur auf wenige Samples. Ein Raster
+   `P = N + G` driftet deshalb um ~1 Sample je Symbol; im Frequenzbereich
+   ist das eine Phasenrampe von bis zu `pi` an den oberen Traegern
+   (gemessen: **EVM 31 %**). Deshalb wird `P` ueber die Periodizitaet der
+   CP-Aktivitaet gesucht: Bewertungsmass ist der **Median** der normierten
+   CP-Korrelation ueber alle Symbole - ein falsches Raster trifft die
+   ersten Symbole noch und verliert dann mit jedem Symbol, der Median
+   bricht ein. Das Raster ist ganzzahlig und exakt aequidistant; Symbole
+   ohne Leistung (Stille am Slice-Rand) fallen weg.
+3. **Belegung** ueber eine **Otsu-Schwelle** auf den Logarithmen der
+   Bin-Leistungen. Ein fester Faktor auf den Median scheitert bei hoher
+   Belegung, weil der Median dann selbst Signalpegel hat und die Schwelle
+   ueber dem Maximum liegt.
+4. **Phasenbezug je Traeger** aus dem Potenzgesetz (`E[Y^4]` traegt die
+   vierfache Phase, bei quadratischen Gittern mit `-pi/4`-Bias), Entfaltung
+   modulo `pi/2` und ein **robuster Geradenfit** ueber die Frequenz. Die
+   Stuetzstellen sind die **vorzeichenbehafteten** Traegernummern, nicht
+   die laufende Positionsnummer: die belegten Traeger bilden zwei
+   getrennte Bloecke (z. B. -102..-1 und 1..102), und eine Phasenrampe ist
+   nur in der Frequenz linear. Genau dieser Punkt kostete vorher 20-40
+   Grad auf den oberen Traegern (EVM 31 %).
+5. **Amplitude je Traeger** aus der mittleren Leistung; die **erste**
+   Entscheidung benutzt zusaetzlich den globalen (Median-)Massstab, weil
+   der traegerweise RMS-Wert bei wenigen Symbolen um Prozent schwankt und
+   ein QAM-Gitter nicht skalierungsinvariant ist (sonst 68 %
+   Fehlentscheidungen bei 64-QAM trotz 12 % EVM).
+6. **Entscheidungsrueckgekoppelte Entzerrung:** komplexe Verstaerkung je
+   Traeger (flacher Kanal je Bin), **Verstaerkung je OFDM-Symbol** (AGC,
+   Pegeljitter) und eine **Phasenrampe je OFDM-Symbol** (Restphase +
+   Restzeitfehler von Bruchteilen eines Samples).
+7. **Ordnung**: kleinste erklaerende Ordnung (4 -> 16 -> 64) mit einer
+   Toleranz aus dem gemessenen Rauschabstand
+   (`max(13 %, 2.5 x Rausch-EVM)`), weil die Gitter quadratischer QAM
+   ineinander verschachtelt sind. 256 wird nie automatisch gewaehlt.
+   Wer die Ordnung kennt, setzt `DemodOptions::ofdmSubcarrierOrder`.
+
+#### 4.2.2 Zwei Ambiguitaeten - beide werden berichtet
+
+Bei OFDM kommen zur Phasenambiguitaet (`pi/2`, Abschnitt 6) zwei weitere
+Freiheitsgrade hinzu, die ein blinder Empfaenger **nicht** aufloesen kann:
+
+| Freiheitsgrad | Warum unaufloesbar | Aufloesung |
+|---|---|---|
+| Drehlage `k*pi/2` | Gittersymmetrie | Kandidat 0..3 |
+| **Orientierung der Frequenzachse** (konjugiert komplex = gespiegeltes Spektrum) | Signal und gespiegeltes Signal haben dieselbe Statistik (Gitter und CP-Korrelation sind konjugationssymmetrisch) | Kandidaten 4..7 (mit Konjugation) |
+
+`ambiguityCandidates` ist deshalb **8** (bei BPSK 4), `ambiguityIndex`
+waehlt. Ein Sender loest beides mit Piloten/Praeambel; ohne sie ist die
+Bitrichtung nicht bestimmt - das ist dieselbe Aussage wie bei den linearen
+Arten, nur einen Freiheitsgrad groesser.
+
+#### 4.2.3 Messwerte (Test-Suite, Szenario 30)
+
+N = 256, G = 64, 204 belegte Traeger (Last 0.8), QPSK/16-QAM/64-QAM
+Beladung, Rolloff-freies OFDM (Rechteck-Spektrum):
+
+| Fall | OFDM-Symbole | Ergebnis |
+|---|---|---|
+| QPSK, 25 dB | 16 | **0 Symbolfehler** von 2856, EVM 4.8 %, MER 26.3 dB |
+| QPSK, 15 dB | 16 | **0 Fehler** von 3264, EVM 15.3 % |
+| 16-QAM, 32 dB | 32 | **0 Fehler** von 6120, EVM 2.9 % |
+| 64-QAM, 38 dB | 64 | **0 Fehler** von 12852, EVM 2.1 % |
+| 64-QAM, 45 dB, Ordnung automatisch | 64 | **0 Fehler**, EVM 0.5 %, Ordnung korrekt erkannt |
+| 4 OFDM-Symbole | 4 | kein belastbares Ergebnis (Grenze, siehe 8.) |
 
 ### 4.3 CW, Chirp, Radar-Codes
 
@@ -453,9 +528,14 @@ Gleichanteil, waehrend der Puls selbst im Slice auf 0 Hz liegt.
    Symbolpositionen driften dann ueber den Puls. Fuer solche Bursts
    `ClassifierConfig::shortPulseProfile()` verwenden und die
    Pulslaenge im Auge behalten (Test 20).
-4. **OFDM ohne Bits.** Subtraeger-Beladung und Pilotmuster sind aus einem
-   Puls allein nicht bestimmbar; geliefert werden N, G, Symbolperiode und
-   Subtraegerabstand.
+4. **OFDM braucht Symbole je Traeger.** Die blinde Phasen- und
+   Pegelschaetzung je Traeger lebt von der Statistik ueber die
+   OFDM-Symbole: ab ~8 Symbolen ist QPSK sicher, 16-QAM braucht ~16,
+   64-QAM ~32-64 (gemessen). Bei 4 Symbolen ist das Ergebnis nicht
+   belastbar. Ausserdem: 64- und 256-QAM sind ohne Piloten nicht
+   unterscheidbar (256 nur ueber die Option), und einzelne Traeger unter
+   dem Rauschboden gelten als nicht belegt und fehlen in der Bitfolge
+   (`subcarrierIndex` nennt den Traeger je Symbol).
 5. **CW/Chirp/Radar-Codes ohne Bits.** Diese Arten haben keine
    bitdefinierte Modulation; `demodulate` liefert `valid == false`.
    Parameter (Frequenz, Phase, Hub, Code-Phasen) gibt es vollstaendig.

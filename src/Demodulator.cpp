@@ -54,9 +54,12 @@
 //     symmetrisch: BPSK pi, QPSK/QAM pi/2. Ohne Piloten/ bekannte
 //     Praeambel ist sie nicht aus den Daten bestimmbar; DemodOptions::
 //     ambiguityIndex waehlt den Kandidaten.
-//   * OFDM wird parametriert (FFT-Laenge, CP-Laenge), aber nicht bitweise
-//     demoduliert: die Beladung der Subtraeger ist aus dem Puls allein
-//     nicht bestimmbar.
+//   * OFDM wird vollstaendig demoduliert (CP-Sync, FFT je Symbol, blinde
+//     Untertraeger-Entzerrung, Ordnungsschaetzung, Gray-Bits). Die
+//     Beladung ist aus dem Puls allein nicht eindeutig bestimmbar; die
+//     Kette berichtet deshalb zwei Ambiguitaeten (Drehlage und Orientierung
+//     der Frequenzachse) und braucht je Traeger genug OFDM-Symbole fuer die
+//     Statistik (siehe ofdmSync und docs/DEMODULATION.md, 4.2).
 //   * CW, Chirp sowie Frank-, P- und Barker-Codes liefern Parameter,
 //     aber keine Bits (Barker wird als BPSK-Chipfolge demoduliert).
 //   * Ein Chirp hat keinen Symboltakt; Symbolrate/Timing bleiben 0.
@@ -134,6 +137,11 @@ struct Constellation {
     int side = 0;         // sqrt(M) bei quadratischer QAM, 0 bei PSK
     int branchBits = 0;   // log2(side) (QAM) bzw. = bits (PSK)
     double scale = 1.0;   // Pegel -> Einheitsleistung
+    // Drehlage des Phasenrasters in rad. Bei der linearen Demodulation 0
+    // (Punkte auf den Achsen); fuer OFDM-Untertraeger pi/4, weil dort die
+    // uebliche QPSK-Konvention die Diagonale ist und das Potenzgesetz die
+    // Phase ohnehin nur modulo 2*pi/M liefert.
+    double rot = 0.0;
     std::vector<cd> points;
 
     // Nachster Konstellationspunkt (Maximum-Likelihood bei weissem
@@ -144,7 +152,8 @@ struct Constellation {
         if (psk) {
             if (!(std::abs(s) > 0.0)) return 0;
             const double step = 2.0 * kPi / static_cast<double>(order);
-            long k = std::lround(std::atan2(s.imag(), s.real()) / step);
+            long k = std::lround((std::atan2(s.imag(), s.real()) - rot) /
+                                 step);
             k %= order;
             if (k < 0) k += order;
             return static_cast<int>(k);
@@ -189,18 +198,12 @@ struct Constellation {
     }
 };
 
-Constellation makeConstellation(ModulationType t) {
+// Konstellation fuer eine Ordnung M mit Rasterausrichtung rot (rad). Die
+// OFDM-Untertraeger brauchen dieselbe Ordnung wie die linearen Arten, aber
+// eine andere Drehlage (pi/4 statt 0), deshalb ist die Ordnung hier der
+// Parameter und die Modulationsart nur eine Zuordnung.
+Constellation makeOrderConstellation(int m, double rot) {
     Constellation c;
-    int m = 0;
-    switch (t) {
-        case ModulationType::BPSK:
-        case ModulationType::BarkerCode: m = 2; break;
-        case ModulationType::QPSK: m = 4; break;
-        case ModulationType::QAM16: m = 16; break;
-        case ModulationType::QAM64: m = 64; break;
-        case ModulationType::QAM256: m = 256; break;
-        default: return c;
-    }
     if (m == 2 || m == 4) {
         // Phasenraster 2*pi*k/M. Die Punkte liegen bei 0/180 Grad (BPSK)
         // bzw. 0/90/180/270 Grad (QPSK) - also auf den Achsen. Das ist die
@@ -215,9 +218,10 @@ Constellation makeConstellation(ModulationType t) {
         c.side = 0;
         c.branchBits = c.bits;
         c.scale = 1.0;
+        c.rot = rot;
         for (int k = 0; k < m; ++k) {
-            const double a = 2.0 * kPi * static_cast<double>(k) /
-                             static_cast<double>(m);
+            const double a = rot + 2.0 * kPi * static_cast<double>(k) /
+                                       static_cast<double>(m);
             c.points.push_back(cd(std::cos(a), std::sin(a)));
         }
         return c;
@@ -245,6 +249,20 @@ Constellation makeConstellation(ModulationType t) {
         }
     }
     return c;
+}
+
+// Konstellation einer Modulationsart (lineare Demodulation, Raster auf den
+// Achsen, also rot = 0).
+Constellation makeConstellation(ModulationType t) {
+    switch (t) {
+        case ModulationType::BPSK:
+        case ModulationType::BarkerCode: return makeOrderConstellation(2, 0.0);
+        case ModulationType::QPSK: return makeOrderConstellation(4, 0.0);
+        case ModulationType::QAM16: return makeOrderConstellation(16, 0.0);
+        case ModulationType::QAM64: return makeOrderConstellation(64, 0.0);
+        case ModulationType::QAM256: return makeOrderConstellation(256, 0.0);
+        default: return Constellation{};
+    }
 }
 
 // Mittlerer quadratischer Abstand der Symbole zur Konstellation (kleiner
@@ -315,6 +333,69 @@ cd leastSquaresGain(const std::vector<cd>& s, const std::vector<int>& idx,
 // Gewichtung mit der Symbolleistung, Ausreisserausschluss ueber die
 // Median-Absolutabweichung (MAD): Spitzen (Dropouts, Fading-Einbrueche,
 // Fehlentscheidungen) verschieben die Schaetzung nicht. Zwei Durchlaeufe.
+// Robuste gewichtete Gerade durch (x, e) mit einem Ausreisserausschluss
+// ueber die Median-Absolutabweichung. Anders als fitPhaseRamp() ist die
+// Stuetzstellenachse frei waehlbar - bei OFDM sind die belegten Untertraeger
+// zwei getrennte Bloecke (z. B. -102..-1 und 1..102), und eine Phasenrampe
+// ueber der Frequenz ist nur in der Frequenz linear, nicht in der laufenden
+// Positionsnummer.
+void fitPhaseLine(const std::vector<double>& x, const std::vector<double>& e,
+                  const std::vector<double>& w, double outlierRad,
+                  double* aOut, double* bOut) {
+    const std::size_t n = e.size();
+    *aOut = 0.0;
+    *bOut = 0.0;
+    if (n == 0) return;
+    if (n == 1) {
+        *aOut = e[0];
+        return;
+    }
+    std::vector<char> keep(n, 1);
+    double a = 0.0;
+    double b = 0.0;
+    for (int pass = 0; pass < 2; ++pass) {
+        double sw = 0.0;
+        double sx = 0.0;
+        double sy = 0.0;
+        for (std::size_t k = 0; k < n; ++k) {
+            if (!keep[k]) continue;
+            sw += w[k];
+            sx += w[k] * x[k];
+            sy += w[k] * e[k];
+        }
+        if (sw <= 1e-30) break;
+        const double xm = sx / sw;
+        const double ym = sy / sw;
+        double num = 0.0;
+        double den = 0.0;
+        for (std::size_t k = 0; k < n; ++k) {
+            if (!keep[k]) continue;
+            const double dx = x[k] - xm;
+            num += w[k] * dx * (e[k] - ym);
+            den += w[k] * dx * dx;
+        }
+        const double slope = den > 1e-30 ? num / den : 0.0;
+        a = ym - slope * xm;
+        b = slope;
+        if (pass == 1) break;
+        std::vector<double> res(n, 0.0);
+        for (std::size_t k = 0; k < n; ++k)
+            res[k] = std::fabs(e[k] - (a + b * x[k]));
+        std::vector<double> sorted = res;
+        std::sort(sorted.begin(), sorted.end());
+        const double mad = sorted[sorted.size() / 2];
+        const double thr = std::max(4.0 * 1.4826 * mad, 0.25);
+        long kept = 0;
+        for (std::size_t k = 0; k < n; ++k) {
+            keep[k] = res[k] <= std::max(thr, outlierRad) ? 1 : 0;
+            if (keep[k]) ++kept;
+        }
+        if (kept < 2) break;
+    }
+    *aOut = a;
+    *bOut = b;
+}
+
 void fitPhaseRamp(const std::vector<double>& e, const std::vector<double>& w,
                   double outlierRad, double* phi0Out, double* dfOut) {
     const std::size_t n = e.size();
@@ -890,6 +971,623 @@ bool ofdmParams(const std::vector<cd>& y, const ClassifierConfig& cfg,
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// OFDM: Feinsynchronisation, Spektrum, blinde Untertraeger-Entzerrung
+// ---------------------------------------------------------------------------
+// Ein OFDM-Puls traegt keine Symbole im Sinne der Einkanal-Demodulation,
+// sondern ein zweidimensionales Raster: je OFDM-Symbol (Zeit) und
+// Untertraeger (Frequenz) ein Konstellationspunkt. Die Empfangskette ist
+// hier batchweise gerechnet - dieselbe Philosophie wie bei den linearen
+// Arten (kein PLL, kein Einschwingvorgang):
+//
+//   1. Slice. Fuer OFDM wird der Puls UNGEFILTERT ausgeschnitten
+//      (rawPulseSlice). Die Bandmaske von extractPulse ist eine
+//      Fensterung im Frequenzbereich und damit eine Faltung im Zeitbereich;
+//      sie verletzt die Orthogonalitaet der Traeger an den Bandraendern und
+//      verschmiert die CP-Selbstaehnlichkeit (Messung: EVM 16 % mit Maske
+//      gegen 0.9 % ohne). OFDM braucht keine Vorauswahl des Bandes - die
+//      FFT trennt die Traeger selbst.
+//   2. Symboltakt. Die CP-Autokorrelation liefert die Nutzlaenge N exakt,
+//      die CP-Laenge G nur auf wenige Samples. Ein daraus fortgeschriebenes
+//      Raster laeuft um ein Sample je Symbol weg und verdreht die oberen
+//      Traeger um bis zu pi (EVM 31 %). Die Symboldauer wird deshalb
+//      GESUCHT: Bewertungsmass ist der Median der normierten
+//      CP-Korrelation ueber alle Symbole (siehe ofdmSymbolOffsets).
+//   3. Belegung. Welche Traeger belegt sind, ist eine Zweiklassenfrage;
+//      entschieden wird sie mit einer Otsu-Schwelle auf den Logarithmen der
+//      Bin-Leistungen (unabhaengig von Belegungsdichte und Pegel). Der
+//      Bin 0 (DC der Slice-Mitte) bleibt aussen vor.
+//   4. Phasenbezug je Traeger aus dem Potenzgesetz: E[Y^4] traegt die
+//      vierfache Phase, bei quadratischen Gittern mit einem -pi/4-Bias
+//      (E[a^4] ist negativ reell). Die Phase ist damit nur modulo pi/2
+//      bekannt; die Entfaltung ueber die Frequenz und ein robuster
+//      Geradenfit (Stuetzstellen = vorzeichenbehaftete Traegernummer)
+//      reduzieren das auf EINE gemeinsame Drehlage. Genau dieser Schritt
+//      macht aus "jeder Traeger einzeln" eine zusammenhaengende Bitfolge.
+//   5. Amplitude je Traeger aus der mittleren Leistung (Normierung auf
+//      mittlere Leistung 1, passend zur Konstellation).
+//   6. Ordnung der Traeger: ohne Piloten nicht eindeutig, weil die Gitter
+//      quadratischer QAM ineinander verschachtelt sind. Es gilt das Prinzip
+//      der kleinsten erklaerenden Ordnung (4 -> 16 -> 64) mit einer Toleranz,
+//      die sich am gemessenen Rauschabstand orientiert.
+//   7. Entscheidungsrueckgekoppelte Entzerrung: komplexe Verstaerkung je
+//      Traeger (flacher Kanal je Bin) und zusaetzlich eine Phasenrampe JE
+//      OFDM-SYMBOL. Der zweite Teil faengt Restzeitfehler im Bereich von
+//      Bruchteilen eines Samples ab - im Frequenzbereich ist das eine
+//      Rampe, die sich mit dem Traegerindex multipliziert.
+//
+// Grenzen (bewusst, dokumentiert in docs/DEMODULATION.md):
+//   * Die absolute Phasenlage bleibt um k*pi/2 unsicher (BPSK: k*pi); sie
+//     wird wie bei den linearen Arten ueber DemodOptions::ambiguityIndex
+//     gewaehlt.
+//   * Weniger als zwei OFDM-Symbole oder weniger als vier belegte Traeger
+//     liefern kein Ergebnis.
+//   * Einzelne Traeger unter dem Rauschboden gelten als nicht belegt; sie
+//     fehlen dann in der Bitfolge (subcarrierIndex nennt den Traeger).
+//   * 64- und 256-QAM sind ohne Piloten nicht unterscheidbar; 256 wird
+//     deshalb nur ueber die Option gewaehlt.
+
+// Ungefilterter Puls-Slice (nur Ausschnitt, keine Bandmaske).
+std::vector<cd> rawPulseSlice(const std::complex<double>* iq, std::size_t n,
+                              const PulseResult& pulse) {
+    std::vector<cd> out;
+    if (iq == nullptr || n == 0) return out;
+    std::size_t s = pulse.startSampleFine;
+    std::size_t len = pulse.numSamplesFine;
+    if (len == 0 || s >= n) {
+        s = pulse.startSample;
+        len = pulse.numSamples;
+    }
+    if (len == 0 || s >= n) return out;
+    len = std::min(len, n - s);
+    out.assign(iq + s, iq + s + len);
+    return out;
+}
+
+// Belegte Untertraeger ueber eine Otsu-Schwelle auf den Logarithmen der
+// Bin-Leistungen. Ein fester Faktor auf den Median scheitert bei hoher
+// Belegung (dann ist der Median selbst Signalpegel und die Schwelle liegt
+// ueber dem Maximum). noiseOut erhaelt das Leistungsverhaeltnis
+// unbelegte/belegte Traeger - daraus folgt die Rausch-EVM, an der sich die
+// Ordnungssuche orientiert.
+std::vector<std::size_t> ofdmActiveBins(const std::vector<double>& pw,
+                                       std::size_t N, double* noiseOut) {
+    if (noiseOut) *noiseOut = 0.0;
+    std::vector<std::size_t> act;
+    if (N < 3) return act;
+    double lo = 1e300;
+    double hi = -1e300;
+    double maxPw = 0.0;
+    for (std::size_t i = 1; i < N; ++i) {
+        const double v = std::log10(pw[i] + 1e-30);
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+        maxPw = std::max(maxPw, pw[i]);
+    }
+    double thr = 0.25 * maxPw;
+    if (hi - lo > 0.5) {
+        const int kBins = 64;
+        const double scale = static_cast<double>(kBins - 1) / (hi - lo);
+        std::vector<double> hist(static_cast<std::size_t>(kBins), 0.0);
+        for (std::size_t i = 1; i < N; ++i) {
+            const double v = std::log10(pw[i] + 1e-30);
+            int b = static_cast<int>((v - lo) * scale);
+            if (b < 0) b = 0;
+            if (b >= kBins) b = kBins - 1;
+            hist[static_cast<std::size_t>(b)] += 1.0;
+        }
+        const double total = static_cast<double>(N - 1);
+        double sum = 0.0;
+        for (int b = 0; b < kBins; ++b)
+            sum += static_cast<double>(b) * hist[static_cast<std::size_t>(b)];
+        double wB = 0.0;
+        double sumB = 0.0;
+        double bestVar = -1.0;
+        int bestB = -1;
+        for (int b = 0; b < kBins; ++b) {
+            const double hb = hist[static_cast<std::size_t>(b)];
+            wB += hb;
+            if (wB <= 0.0) continue;
+            const double wF = total - wB;
+            if (wF <= 0.0) break;
+            sumB += static_cast<double>(b) * hb;
+            const double mB = sumB / wB;
+            const double mF = (sum - sumB) / wF;
+            const double var = wB * wF * (mB - mF) * (mB - mF);
+            if (var > bestVar) {
+                bestVar = var;
+                bestB = b;
+            }
+        }
+        if (bestB >= 0) {
+            const double tLog = lo + (static_cast<double>(bestB) + 0.5) / scale;
+            thr = std::pow(10.0, tLog);
+            for (std::size_t i = 1; i < N; ++i)
+                if (std::log10(pw[i] + 1e-30) > tLog) act.push_back(i);
+            if (act.size() < 4 || act.size() > (N - 1) * 95 / 100) {
+                act.clear();
+                thr = 0.25 * maxPw;
+            }
+        }
+    }
+    if (act.empty()) {
+        for (std::size_t i = 1; i < N; ++i)
+            if (pw[i] > thr) act.push_back(i);
+    }
+    if (noiseOut && !act.empty()) {
+        double pn = 0.0;
+        double ps = 0.0;
+        std::size_t nn = 0;
+        std::size_t ns = 0;
+        for (std::size_t i = 1; i < N; ++i) {
+            if (pw[i] > thr) {
+                ps += pw[i];
+                ++ns;
+            } else {
+                pn += pw[i];
+                ++nn;
+            }
+        }
+        if (ns > 0 && nn > 0 && ps > 1e-30) {
+            const double noiseMean = pn / static_cast<double>(nn);
+            const double sigMean = ps / static_cast<double>(ns);
+            if (sigMean > 1e-30) *noiseOut = std::sqrt(noiseMean / sigMean);
+        }
+    }
+    return act;
+}
+
+// Symbolanfaenge (Slice-Samples) der OFDM-Symbole.
+//
+// N ist exakt (Autokorrelations-Lag), G nur auf wenige Samples genau. Statt
+// P = N + G zu uebernehmen, wird P gesucht:
+//
+//   * Fuer jeden Kandidaten P wird der Rasteranfang aus dem ERSTEN Symbol
+//     bestimmt (Maximum der normierten CP-Korrelation ueber alle Versaetze).
+//   * Bewertet wird der MEDIAN der normierten CP-Korrelation ueber alle
+//     Symbole: ein falsches Raster trifft die ersten Symbole noch und
+//     verliert dann mit jedem Symbol - der Median bricht bei jedem Fehler
+//     ein, waehrend eine Summe oder ein Einzelwert ihn nicht sieht.
+//   * Nur die wahre, ganzzahlige Symboldauer haelt alle Symbole gleichzeitig
+//     im Raster. Sie ist ganzzahlig, weil N und G Sample-Zahlen sind.
+//
+// Rueckgabe: Anfangssample je Symbol (aequidistant), Symbole ohne Leistung
+// (Stille am Slice-Rand) entfallen.
+std::vector<std::size_t> ofdmSymbolOffsets(const std::vector<cd>& y,
+                                          std::size_t N, std::size_t G,
+                                          std::size_t P) {
+    std::vector<std::size_t> out;
+    if (P <= N || y.size() < 2 * N + G) return out;
+    const std::size_t last = y.size() - N - G;
+
+    // Normierte CP-Korrelation eines Fensters.
+    const auto cpNorm = [&](std::size_t b, std::size_t g) {
+        cd c(0.0, 0.0);
+        double pw = 0.0;
+        for (std::size_t i = 0; i < g; ++i) {
+            c += y[b + i] * std::conj(y[b + i + N]);
+            pw += std::norm(y[b + i]);
+        }
+        return pw > 1e-30 ? std::abs(c) / pw : 0.0;
+    };
+
+    const std::size_t pLo = N + 4;
+    const std::size_t pHi = std::min(N + G + 16, y.size() / 2);
+    std::size_t bestP = 0;
+    std::size_t bestStart = 0;
+    double bestScore = -1.0;
+    for (std::size_t p = pLo; p <= pHi; ++p) {
+        const std::size_t g = std::min(p > N ? p - N : G, G + 16);
+        if (g == 0) continue;
+        if (p + N + g > y.size()) break;
+        // Rasteranfang aus dem ersten Symbol
+        std::size_t o = 0;
+        double oBest = -1.0;
+        for (std::size_t oc = 0; oc < p; ++oc) {
+            if (oc + N + g > y.size()) break;
+            const double v = cpNorm(oc, g);
+            if (v > oBest) {
+                oBest = v;
+                o = oc;
+            }
+        }
+        if (!(oBest > 0.0)) continue;
+        // Median der normierten Korrelation ueber alle Symbole
+        std::vector<double> vals;
+        for (std::size_t b = o; b + N + g <= y.size(); b += p) {
+            double pw = 0.0;
+            for (std::size_t i = 0; i < N; ++i) pw += std::norm(y[b + i]);
+            pw /= static_cast<double>(N);
+            if (pw <= 1e-30) continue;
+            vals.push_back(cpNorm(b, g));
+        }
+        if (vals.size() < 2) continue;
+        std::sort(vals.begin(), vals.end());
+        const double med = vals[vals.size() / 2];
+        if (med > bestScore) {
+            bestScore = med;
+            bestP = p;
+            bestStart = o;
+        }
+    }
+    if (bestP == 0 || !(bestScore > 0.0)) return out;
+    const std::size_t g = bestP > N ? bestP - N : G;
+
+    // Raster, Symbole ohne Leistung verwerfen (Stille/Teilfenster).
+    std::vector<std::size_t> cand;
+    std::vector<double> power;
+    for (std::size_t s = 0;; ++s) {
+        const std::size_t b = bestStart + s * bestP;
+        if (b > last) break;
+        double pw = 0.0;
+        for (std::size_t i = 0; i < N; ++i) pw += std::norm(y[b + i]);
+        cand.push_back(b);
+        power.push_back(pw / static_cast<double>(N));
+    }
+    if (cand.size() < 2) return out;
+    std::vector<double> sorted = power;
+    std::sort(sorted.begin(), sorted.end());
+    const double med = sorted[sorted.size() / 2];
+    if (!(med > 1e-30)) return out;
+    for (std::size_t s = 0; s < cand.size(); ++s)
+        if (power[s] > 0.25 * med) out.push_back(cand[s]);
+    (void)g;
+    return out;
+}
+
+// Ein entschiedenes OFDM-Raster (symbolweise, Traeger aufsteigend).
+struct OfdmGrid {
+    std::vector<cd> sym;
+    std::vector<int> idx;
+    double evm = 0.0;
+};
+
+// Entscheidung mit entscheidungsrueckgekoppelter Entzerrung:
+//   (1) komplexe Verstaerkung je Untertraeger (flacher Kanal je Bin),
+//   (2) Phasenrampe je OFDM-Symbol ueber der Frequenz (Restzeitfehler),
+//   (3) neue Entscheidungen.
+// xBins sind die vorzeichenbehafteten Traegernummern (Stuetzstellen).
+OfdmGrid ofdmDecide(const std::vector<cd>& z, std::size_t S, std::size_t m,
+                    const Constellation& con, int iters,
+                    const std::vector<double>& xBins,
+                    const std::vector<double>& bootScale) {
+    OfdmGrid g;
+    g.sym = z;
+    if (!bootScale.empty()) {
+        // Erste Entscheidung mit dem GLOBALEN Amplitudenmassstab: der
+        // traegerweise RMS-Wert schwankt bei wenigen Symbolen je Traeger um
+        // einige Prozent (64-QAM: ~5 %), und ein QAM-Gitter ist nicht
+        // skalierungsinvariant - die inneren Punkte springen dann eine Stufe
+        // weiter (gemessen: 70 % Fehlentscheidungen bei EVM 12 %). Der
+        // Median ueber alle Traeger ist dagegen auf ~1 % genau.
+        for (std::size_t s = 0; s < S; ++s)
+            for (std::size_t b = 0; b < m; ++b)
+                g.sym[s * m + b] *= bootScale[b];
+    }
+    g.idx.assign(z.size(), 0);
+    for (std::size_t k = 0; k < g.sym.size(); ++k)
+        g.idx[k] = con.nearest(g.sym[k]);
+    std::vector<cd> col;
+    std::vector<int> colIdx;
+    col.reserve(S);
+    colIdx.reserve(S);
+    std::vector<double> e(m, 0.0);
+    std::vector<double> w(m, 0.0);
+    for (int it = 0; it < iters; ++it) {
+        for (std::size_t b = 0; b < m; ++b) {
+            col.clear();
+            colIdx.clear();
+            for (std::size_t s = 0; s < S; ++s) {
+                col.push_back(g.sym[s * m + b]);
+                colIdx.push_back(g.idx[s * m + b]);
+            }
+            const cd a = leastSquaresGain(col, colIdx, con);
+            const double am = std::abs(a);
+            if (!(am > 1e-12)) continue;
+            for (std::size_t s = 0; s < S; ++s) g.sym[s * m + b] /= a;
+        }
+        for (std::size_t s = 0; s < S; ++s) {
+            // (2a) Verstaerkung je OFDM-Symbol (reell, Least Squares ueber
+            //      alle Traeger): faengt eine symbolweise Pegelschwankung ab
+            //      (AGC-Nachfuehrung bzw. per-Symbol-Normierung im Sender).
+            //      Ohne diesen Schritt bleibt bei 64-QAM ein Pegelfehler von
+            //      wenigen Prozent stehen, und ein QAM-Gitter ist nicht
+            //      skalierungsinvariant (Messung: 68 % Fehlentscheidungen bei
+            //      nur 12 % EVM).
+            double num = 0.0;
+            double den = 0.0;
+            for (std::size_t b = 0; b < m; ++b) {
+                const cd d = con.points[static_cast<std::size_t>(
+                    g.idx[s * m + b])];
+                const cd u = g.sym[s * m + b] * std::conj(d);
+                num += u.real();
+                den += std::norm(d);
+            }
+            if (den > 1e-30) {
+                const double gain = num / den;
+                if (gain > 1e-12) {
+                    const double k = 1.0 / gain;
+                    for (std::size_t b = 0; b < m; ++b) g.sym[s * m + b] *= k;
+                }
+            }
+            // (2b) Restphase und Rest-Timing je Symbol: beides ist eine
+            //      Gerade ueber der Frequenz (konstante Phase + Zeitversatz),
+            //      also wird je Symbol eine Phasenrampe robust gefittet.
+            for (std::size_t b = 0; b < m; ++b) {
+                const cd d = con.points[static_cast<std::size_t>(
+                    g.idx[s * m + b])];
+                const cd u = g.sym[s * m + b] * std::conj(d);
+                e[b] = std::atan2(u.imag(), u.real());
+                w[b] = std::norm(d);
+            }
+            double phi0 = 0.0;
+            double slope = 0.0;
+            fitPhaseLine(xBins, e, w, 0.6, &phi0, &slope);
+            if (!std::isfinite(phi0) || !std::isfinite(slope)) continue;
+            if (std::fabs(phi0) < 1e-7 && std::fabs(slope) < 1e-12) continue;
+            for (std::size_t b = 0; b < m; ++b) {
+                const double ph = phi0 + slope * xBins[b];
+                g.sym[s * m + b] *= cd(std::cos(-ph), std::sin(-ph));
+            }
+        }
+        bool changed = false;
+        for (std::size_t k = 0; k < g.sym.size(); ++k) {
+            const int i = con.nearest(g.sym[k]);
+            if (i != g.idx[k]) changed = true;
+            g.idx[k] = i;
+        }
+        if (!changed && it > 0) break;
+    }
+    double se = 0.0;
+    double sp = 0.0;
+    for (std::size_t k = 0; k < g.sym.size(); ++k) {
+        const cd d = con.points[static_cast<std::size_t>(g.idx[k])];
+        se += std::norm(g.sym[k] - d);
+        sp += std::norm(d);
+    }
+    g.evm = sp > 1e-30 ? std::sqrt(se / sp) : 0.0;
+    return g;
+}
+
+// Ergebnis der OFDM-Demodulation.
+struct OfdmSync {
+    bool valid = false;
+    Constellation con;
+    std::size_t fftSize = 0;
+    std::size_t cpLen = 0;
+    std::size_t period = 0;
+    std::size_t off = 0;
+    std::size_t numSymbols = 0;
+    std::vector<int> bins;
+    std::vector<int> binOf;
+    std::vector<cd> symbols;
+    std::vector<cd> decisions;
+    std::vector<int> index;
+    double phaseOffset = 0.0;
+    double phasePerBin = 0.0;
+    double noiseEvm = 0.0;
+    double evm = 0.0;
+    double merDb = 0.0;
+    double confidence = 0.0;
+    int ambiguityCandidates = 1;
+    int ambiguityIndex = 0;
+    double ambiguityStep = 0.0;
+};
+
+// Toleranz der Ordnungssuche, wenn der Rauschabstand keine groessere
+// zulaesst (13 % EVM entsprechen ~17.7 dB SNR).
+const double kOfdmOrderTol = 0.13;
+
+OfdmSync ofdmSync(const std::vector<cd>& y, const ClassifierConfig& cfg,
+                  const DemodOptions& opts) {
+    OfdmSync r;
+    OfdmParams of;
+    if (!ofdmParams(y, cfg, &of)) return r;
+    const std::size_t N = of.fftSize;
+    const std::size_t G = of.cpLen;
+    if (N < 32 || G == 0 || G >= N) return r;
+    const std::size_t P = N + G;
+    if (y.size() < 2 * N) return r;
+
+    const std::vector<std::size_t> starts = ofdmSymbolOffsets(y, N, G, P);
+    const std::size_t S = starts.size();
+    if (S < 2) return r;
+
+    // ---- Spektren der OFDM-Symbole (CP entfernt)
+    std::vector<cd> Y(S * N);
+    {
+        std::vector<cd> buf(N);
+        for (std::size_t s = 0; s < S; ++s) {
+            for (std::size_t i = 0; i < N; ++i) buf[i] = y[starts[s] + i];
+            detail::fftInPlace(buf, false);
+            for (std::size_t i = 0; i < N; ++i) Y[s * N + i] = buf[i];
+        }
+    }
+
+    // ---- Belegte Untertraeger
+    std::vector<double> pw(N, 0.0);
+    for (std::size_t i = 0; i < N; ++i) {
+        double acc = 0.0;
+        for (std::size_t s = 0; s < S; ++s) acc += std::norm(Y[s * N + i]);
+        pw[i] = acc / static_cast<double>(S);
+    }
+    double noiseEvm = 0.0;
+    const std::vector<std::size_t> act = ofdmActiveBins(pw, N, &noiseEvm);
+    if (act.size() < 4) return r;
+    r.noiseEvm = noiseEvm;
+
+    // Belegung in Frequenzreihenfolge (vorzeichenbehaftet) sortieren: die
+    // Phasenrampe und die Entfaltung laufen ueber die Frequenz, nicht ueber
+    // den unsignierten Bin-Index.
+    std::vector<std::size_t> ord(act.size());
+    for (std::size_t j = 0; j < ord.size(); ++j) ord[j] = j;
+    const auto signedBin = [N](std::size_t i) {
+        return i * 2 > N ? static_cast<double>(i) - static_cast<double>(N)
+                         : static_cast<double>(i);
+    };
+    std::sort(ord.begin(), ord.end(), [&](std::size_t a, std::size_t b) {
+        return signedBin(act[a]) < signedBin(act[b]);
+    });
+    std::vector<double> xBins(act.size());
+    for (std::size_t j = 0; j < ord.size(); ++j)
+        xBins[j] = signedBin(act[ord[j]]);
+
+    // ---- Phasenbezug je Traeger (Potenzgesetz) + Entfaltung + Geradenfit
+    const int wanted = (opts.ofdmSubcarrierOrder == 4 ||
+                        opts.ofdmSubcarrierOrder == 16 ||
+                        opts.ofdmSubcarrierOrder == 64)
+                           ? opts.ofdmSubcarrierOrder
+                           : 0;
+    std::vector<double> ph(act.size(), 0.0);
+    std::vector<double> amp(act.size(), 0.0);
+    std::vector<double> wgt(act.size(), 0.0);
+    for (std::size_t j = 0; j < act.size(); ++j) {
+        const std::size_t i = act[ord[j]];
+        cd acc(0.0, 0.0);
+        for (std::size_t s = 0; s < S; ++s) {
+            const cd t = Y[s * N + i];
+            acc += (t * t) * (t * t);
+        }
+        amp[j] = std::sqrt(pw[i]);
+        ph[j] = wrapPi(std::atan2(acc.imag(), acc.real()) / 4.0 - kPi / 4.0);
+        wgt[j] = pw[i];
+    }
+    const double step = kPi / 2.0;
+    for (std::size_t j = 1; j < ph.size(); ++j) {
+        const double d = ph[j] - ph[j - 1];
+        ph[j] -= std::lround(d / step) * step;
+    }
+    double phi0 = 0.0;
+    double slope = 0.0;
+    fitPhaseLine(xBins, ph, wgt, opts.outlierRad, &phi0, &slope);
+    if (!std::isfinite(phi0) || !std::isfinite(slope)) return r;
+
+    // ---- Entzerrung
+    std::vector<cd> z(S * act.size());
+    for (std::size_t s = 0; s < S; ++s) {
+        for (std::size_t j = 0; j < act.size(); ++j) {
+            const double pj = phi0 + slope * xBins[j];
+            const cd e(std::cos(-pj), std::sin(-pj));
+            const double a = amp[j] > 1e-30 ? amp[j] : 1.0;
+            z[s * act.size() + j] = Y[s * N + act[ord[j]]] * e / a;
+        }
+    }
+
+    // Globaler Amplitudenmassstab fuer die ersten Entscheidungen: Median der
+    // traegerweisen Amplituden (robust gegen Traeger mit Einbruechen).
+    std::vector<double> bootScale(act.size(), 1.0);
+    {
+        std::vector<double> sortedAmp = amp;
+        std::sort(sortedAmp.begin(), sortedAmp.end());
+        const double medAmp = sortedAmp[sortedAmp.size() / 2];
+        if (medAmp > 1e-30)
+            for (std::size_t j = 0; j < amp.size(); ++j)
+                bootScale[j] = amp[j] / medAmp;
+    }
+
+    // ---- Ordnung: kleinste erklaerende Ordnung, Toleranz aus dem Rauschen
+    // Drehlage: OFDM-QPSK liegt auf der Diagonale (pi/4), quadratische QAM
+    // auf den Achsen (0). Das Potenzgesetz liefert die Phase in beiden
+    // Faellen modulo pi/2 mit demselben -pi/4-Bias (E[a^4] ist negativ
+    // reell); nur das Gitter selbst sitzt anders.
+    const auto makeCon = [](int m) {
+        return makeOrderConstellation(m, m == 4 ? kPi / 4.0 : 0.0);
+    };
+    int order = wanted;
+    if (order == 0) {
+        const double tol = std::max(kOfdmOrderTol, 2.5 * noiseEvm);
+        int chosen = 0;
+        double bestEvm = 1e300;
+        for (int m : {4, 16, 64}) {
+            const OfdmGrid g = ofdmDecide(z, S, act.size(), makeCon(m), 3, xBins, bootScale);
+            if (g.evm <= tol) {
+                chosen = m;
+                break;
+            }
+            if (g.evm < bestEvm) {
+                bestEvm = g.evm;
+                chosen = m;
+            }
+        }
+        order = chosen;
+    }
+    if (order == 0) return r;
+    r.con = makeCon(order);
+    if (!r.con.valid) return r;
+
+    // ---- Ambiguitaet: Drehlage der Konstellation UND Orientierung der
+    // Frequenzachse.
+    //
+    // Die Phasenlage ist um k*pi/2 unsicher (Symmetrie des Gitters) - das
+    // kennt man von den linearen Arten. Bei OFDM kommt eine zweite,
+    // strukturelle Ambiguitaet hinzu: die blinde Entzerrung kann "Signal"
+    // und "gespiegeltes Spektrum" (konjugiert komplex) nicht unterscheiden,
+    // weil beide dieselbe Statistik haben (das Gitter ist
+    // konjugationssymmetrisch, die CP-Korrelation ebenfalls). Ein Sender
+    // loest das mit Piloten oder einer Praeambel; hier wird die
+    // Orientierung deshalb BERICHETET und ueber ambiguityIndex gewaehlt -
+    // Kandidaten 0..rot-1 ohne, rot..2*rot-1 mit Konjugation.
+    {
+        const int rotCand = r.con.ambiguityCandidates();
+        const int cand = 2 * rotCand;
+        r.ambiguityCandidates = cand;
+        r.ambiguityStep = r.con.ambiguityStep();
+        std::vector<cd> rot(z.size());
+        int bestC = 0;
+        double bestScore = -1e300;
+        for (int c = 0; c < rotCand; ++c) {
+            const double ang = -static_cast<double>(c) * r.ambiguityStep;
+            const cd e(std::cos(ang), std::sin(ang));
+            for (std::size_t k = 0; k < z.size(); ++k) rot[k] = z[k] * e;
+            const double sc = gridFitScore(rot, r.con);
+            if (sc > bestScore) {
+                bestScore = sc;
+                bestC = c;
+            }
+        }
+        const int ambIdx = ((opts.ambiguityIndex % cand) + cand) % cand;
+        r.ambiguityIndex = ambIdx;
+        const bool mirror = ambIdx >= rotCand;
+        const int rotIdx = ambIdx % rotCand;
+        if (mirror)
+            for (cd& v : z) v = std::conj(v);
+        const double ang =
+            (static_cast<double>(rotIdx) - static_cast<double>(bestC)) *
+            r.ambiguityStep;
+        if (ang != 0.0) {
+            const cd e(std::cos(ang), std::sin(ang));
+            for (cd& v : z) v *= e;
+        }
+    }
+
+    // ---- Endentscheidung
+    const OfdmGrid g = ofdmDecide(z, S, act.size(), r.con, 4, xBins, bootScale);
+    r.symbols = g.sym;
+    r.index = g.idx;
+    r.decisions.resize(g.idx.size());
+    r.binOf.reserve(g.idx.size());
+    r.bins.clear();
+    r.bins.reserve(act.size());
+    for (std::size_t j = 0; j < ord.size(); ++j)
+        r.bins.push_back(static_cast<int>(signedBin(act[ord[j]])));
+    for (std::size_t k = 0; k < g.idx.size(); ++k) {
+        r.decisions[k] = r.con.points[static_cast<std::size_t>(g.idx[k])];
+        r.binOf.push_back(r.bins[k % r.bins.size()]);
+    }
+    r.evm = g.evm;
+    r.merDb = r.evm > 1e-12 ? -20.0 * std::log10(r.evm) : 200.0;
+    r.confidence = clamp01(1.0 - r.evm);
+    r.fftSize = N;
+    r.cpLen = P > N ? P - N : G;
+    r.period = P > N && S > 1 ? starts[1] - starts[0] : P;
+    r.off = starts.front();
+    r.numSymbols = S;
+    r.phaseOffset = wrapPi(phi0);
+    r.phasePerBin = slope;
+    r.valid = true;
+    return r;
+}
+
 // Traegerphase eines tonartigen Slices am Slice-Anfang: Winkel des
 // kohaerenten Mittelwerts nach Entfernung des Resttraegers.
 double tonePhaseAtStart(const std::vector<cd>& y, double fResid) {
@@ -947,7 +1645,13 @@ ModulationParams ModulationClassifier::analyzeParameters(
     r.snrDb = pulse.snrDb;
     if (iq == nullptr || n == 0) return r;
     if (pulse.modulation == ModulationType::Unknown) return r;
-    std::vector<cd> y = extractPulse(iq, n, pulse);
+    // OFDM arbeitet auf dem ungefilterten Slice (die Bandmaske von
+    // extractPulse ist eine Frequenz-Fensterung und verschmiert die
+    // Orthogonalitaet der Untertraeger), alle anderen Arten auf dem
+    // bandmaskierten Slice (Rauschunterdrueckung ausserhalb des Bandes).
+    std::vector<cd> y = pulse.modulation == ModulationType::OFDM
+                            ? rawPulseSlice(iq, n, pulse)
+                            : extractPulse(iq, n, pulse);
     detail::sanitizeSlice(y);
     if (y.size() < 16) return r;
     {   // Haertung: Extremamplituden normalisieren (skaleninvariant).
@@ -1006,6 +1710,26 @@ ModulationParams ModulationClassifier::analyzeParameters(
             r.carrierFreqNorm = wrap01(pulse.centerFreqRefined);
             r.freqOffsetNorm = 0.0;
             r.valid = r.ofdm.valid;
+            // Untertraeger-Analyse mit demselben Estimator wie demodulate(),
+            // damit Parameter und Demodulation nie widersprechende Ordnungen
+            // melden.
+            if (r.ofdm.valid) {
+                const OfdmSync s = ofdmSync(y, cfg_, def);
+                if (s.valid) {
+                    r.ofdm.ofdmSymbols = s.numSymbols;
+                    r.ofdm.activeSubcarriers = s.bins.size();
+                    r.ofdm.subcarrierOrder = s.con.order;
+                    r.order = s.con.order;
+                    r.bitsPerSymbol = s.con.bits;
+                    r.numSymbols = s.numSymbols;
+                    r.sps = static_cast<double>(s.period);
+                    r.symbolRateNorm = 1.0 / static_cast<double>(s.period);
+                    r.timingOffset = static_cast<double>(s.off);
+                    r.evmRmsPercent = 100.0 * s.evm;
+                    r.merDb = s.merDb;
+                    r.snrSymbolDb = s.merDb;
+                }
+            }
             break;
         }
         case ModulationType::FrankCode: {
@@ -1183,11 +1907,18 @@ DemodResult ModulationClassifier::demodulate(const std::complex<double>* iq,
         case ModulationType::QAM256:
         case ModulationType::BarkerCode:
         case ModulationType::FSK2:
+        case ModulationType::OFDM:
             break;
         default:
             return r;
     }
-    std::vector<cd> y = extractPulse(iq, n, pulse);
+    // OFDM arbeitet auf dem ungefilterten Slice (die Bandmaske von
+    // extractPulse ist eine Frequenz-Fensterung und verschmiert die
+    // Orthogonalitaet der Untertraeger), alle anderen Arten auf dem
+    // bandmaskierten Slice (Rauschunterdrueckung ausserhalb des Bandes).
+    std::vector<cd> y = pulse.modulation == ModulationType::OFDM
+                            ? rawPulseSlice(iq, n, pulse)
+                            : extractPulse(iq, n, pulse);
     detail::sanitizeSlice(y);
     if (y.size() < 64) return r;
     {
@@ -1200,6 +1931,41 @@ DemodResult ModulationClassifier::demodulate(const std::complex<double>* iq,
         extractFeatures(y, pulse.centerFreqRefined, pulse.bandwidthNorm,
                         pulse.bandBins, pulse.snrDb, pulse.spectralFlatnessDb,
                         cfg_);
+
+    if (pulse.modulation == ModulationType::OFDM) {
+        const OfdmSync s = ofdmSync(y, cfg_, opts);
+        if (!s.valid) return r;
+        r.valid = true;
+        r.sps = static_cast<double>(s.period);
+        r.symbolRateNorm = 1.0 / static_cast<double>(s.period);
+        r.timingOffset = static_cast<double>(s.off);
+        r.order = s.con.order;
+        r.bitsPerSymbol = s.con.bits;
+        r.ambiguityCandidates = s.ambiguityCandidates;
+        r.ambiguityStepRad = s.ambiguityStep;
+        r.ambiguityIndex = s.ambiguityIndex;
+        r.carrierFreqNorm = wrap01(pulse.centerFreqRefined);
+        r.carrierPhaseAtStart = s.phaseOffset;
+        r.fftSize = s.fftSize;
+        r.cpLen = s.cpLen;
+        r.numSubcarriers = s.bins.size();
+        r.numOfdmSymbols = s.numSymbols;
+        r.symbols = s.symbols;
+        r.decisions = s.decisions;
+        r.symbolIndex = s.index;
+        r.subcarrierIndex = s.binOf;
+        r.bits.resize(s.index.size() * static_cast<std::size_t>(s.con.bits));
+        for (std::size_t k = 0; k < s.index.size(); ++k) {
+            s.con.bitsOf(
+                s.index[k],
+                r.bits.data() + k * static_cast<std::size_t>(s.con.bits));
+        }
+        r.evmRmsPercent = 100.0 * s.evm;
+        r.merDb = s.merDb;
+        r.snrEstDb = s.merDb;
+        r.confidence = s.confidence;
+        return r;
+    }
 
     if (pulse.modulation == ModulationType::FSK2) {
         const FskSync s = fskSync(f, cfg_);

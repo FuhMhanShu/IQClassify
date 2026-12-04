@@ -56,12 +56,13 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
   und DC-Anteil sowie die typabhaengigen Bloecke: FSK-Toene und -Hub,
   OFDM-FFT-/CP-Laenge, Chirp-, Frank-, P-Code- und Barker-Parameter.
 - **Robuste Demodulatoren**: `demodulate` liefert fuer BPSK, QPSK,
-  QAM16/64/256, FSK2 und Barker-Codes entzerrte Symbole,
+  QAM16/64/256, FSK2, OFDM-Untertraeger und Barker-Codes entzerrte Symbole,
   Konstellationsindizes und die Bits (Gray-codiert). Batchweise ohne
   Einschwingvorgang, robust gegen Amplitudenskalierung, Resttraeger,
   konstante Phase, Timingfehler und Ausreisser (Dropouts/Fading); die
   Phasenambiguitaet wird berichtet und ueber `DemodOptions::ambiguityIndex`
-  aufgeloest. Tutorial, Konventionen und Grenzen:
+  aufgeloest; bei OFDM zusaetzlich die Orientierung der Frequenzachse
+  (8 Kandidaten) und die Traegerordnung (`ofdmSubcarrierOrder`). Tutorial, Konventionen und Grenzen:
   [docs/DEMODULATION.md](docs/DEMODULATION.md).
 - Analyse-API je Puls: `synchronizePsk` synchronisiert einen PSK-Puls
   phasenrichtig auf den Pulsanfang (Traegerfrequenz/-phase, Symboltakt,
@@ -71,7 +72,7 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
   Symbol-Schnittstelle fuer PSK und FSK2 bereit.
 - Klassenkapselung: eine Fassade (`ModulationClassifier`), alle
   Schwellwerte konfigurierbar (`ClassifierConfig`).
-- Deterministische Testsuite ohne externes Testframework: 443 Szenarien
+- Deterministische Testsuite ohne externes Testframework: 449 Szenarien
   (SNR-Raster, Oversampling, Frequenzlagen, Chirp-Varianten, Pulslaengen,
   Mehrpuls, Seed-Streuung, Radar-Codes, gestoerte Momentanfrequenz, stark
   gestoerte Pulse) plus Haertungsfaelle (Nullzeiger, leere und
@@ -141,7 +142,7 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 
 Einzeln:
 
-    ./build/iqclassify_tests      # Einzelfaelle (443 Szenarien)
+    ./build/iqclassify_tests      # Einzelfaelle (449 Szenarien)
     ./build/iqclassify_quality    # Szenarienmatrix (27 Familien, ~20 s)
 
 ## Bauen mit qmake

@@ -63,8 +63,13 @@ struct OfdmParams {
     std::size_t symbolPeriod = 0;    // N + G
     double subcarrierSpacingNorm = 0.0;  // 1/N (fraktional)
     double cpRatio = 0.0;            // G / N
-    double numSymbols = 0.0;         // Nutzlaenge / (N + G)
+    double numSymbols = 0.0;         // Nutzlaenge / (N + G), fraktional
     double cpPeak = 0.0;             // normierte CP-Autokorrelation [0,1]
+    // Ergebnisse der Untertraeger-Analyse (docs/DEMODULATION.md, 4.2):
+    std::size_t ofdmSymbols = 0;         // ausgewertete OFDM-Symbole
+    std::size_t activeSubcarriers = 0;   // belegte Untertraeger
+    int subcarrierOrder = 0;             // Ordnung je Untertraeger
+                                         // (0 = nicht bestimmbar)
 };
 
 // Saemtliche geschaetzten Parameter eines erkannten Pulses. Nicht jede
@@ -159,6 +164,15 @@ struct DemodOptions {
     // Ausreisser aus der Phasen-/Frequenzschaetzung entfernt (robuste
     // Regression). rad.
     double outlierRad = 0.45;
+    // Konstellationsordnung der OFDM-Untertraeger (4, 16 oder 64), 0 =
+    // automatisch. Die Ordnung ist aus dem Puls allein nicht eindeutig
+    // bestimmbar, weil die Gitter quadratischer QAM ineinander verschachtelt
+    // sind (die Punkte von 16-QAM liegen auf dem 64-QAM-Gitter); die
+    // Automatik nimmt deshalb die kleinste Ordnung, die die Beobachtung
+    // erklaert (4 -> 16 -> 64), mit einer Toleranz aus dem geschaetzten
+    // Rauschabstand. Wer die Ordnung kennt, setzt sie und spart die Suche.
+    // 256 wird nie automatisch gewaehlt.
+    int ofdmSubcarrierOrder = 0;
 };
 
 // Ergebnis einer Demodulation. Die Bitfolge ist die Verkettung der
@@ -205,6 +219,18 @@ struct DemodResult {
     // Tonentscheidung (0 = unterer Ton, 1 = oberer Ton).
     std::vector<double> symbolFreqs;
     std::vector<int> fskTone;
+
+    // OFDM: Rasterparameter. Die Ergebnisvektoren (symbols/decisions/
+    // symbolIndex/subcarrierIndex/bits) sind symbolweise gefuellt - je
+    // OFDM-Symbol alle belegten Untertraeger in aufsteigender Frequenz.
+    // symbolIndex ist auch bei OFDM der Konstellationsindex; der Traeger
+    // steht in subcarrierIndex (vorzeichenbehaftet, 0 = Bandmitte des
+    // Slices). sps ist die OFDM-Symboldauer N + G in Samples.
+    std::size_t fftSize = 0;         // N in Samples
+    std::size_t cpLen = 0;           // G in Samples
+    std::size_t numSubcarriers = 0;  // belegte Untertraeger
+    std::size_t numOfdmSymbols = 0;  // ausgewertete OFDM-Symbole
+    std::vector<int> subcarrierIndex;
 
     double evmRmsPercent = 0.0;    // EVM (RMS) in Prozent
     double merDb = 0.0;            // Modulationsfehlerverhaeltnis in dB
