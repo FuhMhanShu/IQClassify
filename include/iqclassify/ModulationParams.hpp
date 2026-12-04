@@ -83,6 +83,10 @@ struct ModulationParams {
     // ---- Lage im Puffer
     std::size_t startSample = 0;   // PulseResult::startSampleFine
     std::size_t numSamples = 0;    // PulseResult::numSamplesFine
+    // Einschwingphase am Pulsanfang (Settling): Symbole/Samples, die vor dem
+    // ersten Nutz-Symbol liegen (siehe DemodResult).
+    std::size_t transientSymbols = 0;
+    std::size_t transientSamples = 0;
 
     // ---- Traeger
     // Absolute Traegerfrequenz des Pulses, zyklisch in [0,1). Bei
@@ -173,6 +177,12 @@ struct DemodOptions {
     // Rauschabstand. Wer die Ordnung kennt, setzt sie und spart die Suche.
     // 256 wird nie automatisch gewaehlt.
     int ofdmSubcarrierOrder = 0;
+    // Einschwingphase am Pulsanfang erkennen und verwerfen (Voreinstellung
+    // an). Ein realer Puls schwingt ein, bevor er Nutzdaten traegt; die
+    // betroffenen Symbole werden nicht geliefert, sondern in
+    // DemodResult::transientSymbols gezaehlt. Abschalten nur fuer
+    // Laborvergleiche (idealisierte Signale ohne Settling).
+    bool detectTransient = true;
 };
 
 // Ergebnis einer Demodulation. Die Bitfolge ist die Verkettung der
@@ -192,10 +202,17 @@ struct DemodResult {
 
     double sps = 0.0;              // Samples pro Symbol/Chip
     double symbolRateNorm = 0.0;   // 1/sps
-    // Zeitpunkt des ersten Symbols relativ zu startSample, in [0, sps).
-    // Symbol k (und seine Bits) liegt bei
+    // Zeitpunkt des ersten Nutz-Symbols relativ zu startSample, in
+    // [0, sps). Symbol k (und seine Bits) liegt bei
     //     startSample + timingOffset + k * sps .
     double timingOffset = 0.0;
+    // Einschwingphase am Pulsanfang: Anzahl der Symbole, die als Settling
+    // verworfen wurden. Ein realer Puls schwingt ein (AGC, Filtergruppe,
+    // Synthesizer/PLL); in dieser Zeit traegt er keine Nutzdaten. Die
+    // gelieferten Symbole/Bits beginnen deshalb NACH dieser Phase, und
+    // startSample + transientSamples ist der Beginn der Nutzdaten.
+    std::size_t transientSymbols = 0;
+    std::size_t transientSamples = 0;
 
     double carrierFreqNorm = 0.0;      // Traeger, zyklisch [0,1)
     double carrierPhaseAtStart = 0.0;  // Traegerphase am Slice-Anfang, rad

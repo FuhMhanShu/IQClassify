@@ -601,6 +601,43 @@ Zusaetzlich prueft jeder Fall die Parameter: `fftSize == 256`,
 `cpLen` im Fenster 48..80, `ofdmSymbols` nahe der gesendeten Zahl,
 `activeSubcarriers >= 190`, `subcarrierOrder`, `bitsPerSymbol`.
 
+## Hauptsuite 31 - Einschwingphase (Settling) am Pulsanfang
+
+Szenario 31 prueft die Annahme, dass ein Puls **einlaeuft** (AGC,
+Filtergruppe, Synthesizer) und erst danach Nutzdaten traegt. Der Generator
+(`iqtest::applyTransient`) zieht den Pegel ueber `settleSymbols` linear von
+`1-depth` auf 1 hoch und kann zusaetzlich einen exponentiell abklingenden
+Resttraeger aufpraegen - die Symbole ab dem Ende des Einlaufs sind exakt die
+gesendeten.
+
+Geprueft wird nicht nur "wurde etwas verworfen", sondern dass die Meldung die
+Bitfolge **erklaert**: die Ausrichtung gegen die gesendete Folge wird eng um
+`transientSymbols` gesucht (`bestDemodFit(..., k0, 2)`, also +/-2 Symbole).
+Waere die gemeldete Zahl falsch, faende der Test keine ausgerichtete Folge
+und schluege fehl. Zusaetzlich muss `bits.size() == symbols.size() *
+bitsPerSymbol` gelten und `ModulationParams::transientSymbols` dieselbe Zahl
+melden wie `DemodResult::transientSymbols`.
+
+| Fall | Signal | Erwartung |
+|---|---|---|
+| `settle-qpsk-agc` | QPSK 20 dB, Einlauf 12 Symbole, Tiefe 0.85 | erkannt 6, 0 Symbolfehler |
+| `settle-qpsk-agc-f` | QPSK 20 dB, Einlauf 16, zusaetzlich Resttraeger | erkannt 11, 0 Fehler |
+| `settle-bpsk-agc` | BPSK 15 dB, Einlauf 10 | erkannt 7, 0 Fehler |
+| `settle-qam16-agc` | 16-QAM 25 dB, Einlauf 14 | erkannt 8, 0 Fehler |
+| `settle-qpsk-8db` | QPSK **8 dB**, Einlauf 12 | erkannt 9, hoechstens 2 Fehler |
+| `settle-clean-qpsk` | QPSK 20 dB, **kein** Einlauf | **0 verworfen** (Gegenprobe) |
+| `settle-clean-bpsk` | BPSK 20 dB, **kein** Einlauf | **0 verworfen** (Gegenprobe) |
+| `settle-cap-qpsk` | QPSK 25 dB, Einlauf 90 von 200 Symbolen | **0 verworfen** (Obergrenze ein Viertel) |
+| `settle-nodet-qpsk` | `detectTransient = false` | 0 verworfen, genau `k0` Symbole mehr |
+| `settle-ofdm-agc` | OFDM QPSK 25 dB, Einlauf 4 Zeilen | 2 Zeilen verworfen, 0 Fehler von 3876 |
+
+Die beiden **Gegenproben** sind der eigentliche Kern des Szenarios: eine
+feste Schwelle auf der Huellkurve hatte zuvor einem fehlerfreien BPSK-Puls
+drei Symbole weggeschnitten (`transientSymbols = 3` bei 0 Fehlern). Erst der
+Rauschbezug der Schwelle (`max(25 %, 3 sigma/sqrt(m))`) macht die Erkennung
+zu einer Entscheidung und nicht zu einem Muenzwurf. Die Messwerte und die
+Herleitung stehen in `docs/DEMODULATION.md`, Abschnitt 5.2.
+
 ## Merkmalsbezug der OFDM-Gruppe (Kern der Kurzpuls-Korrektur)
 
 Die Stufe 1 entscheidet ueber `NoiseLike` (OFDM-Gruppe) mit

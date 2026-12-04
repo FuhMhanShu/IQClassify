@@ -302,6 +302,7 @@ steht in [DEMODULATION.md](DEMODULATION.md).
         bool valid;
         ModulationType type;
         std::size_t startSample, numSamples;
+        std::size_t transientSymbols, transientSamples;  // Einschwingphase
         double carrierFreqNorm, carrierPhaseAtStart, freqOffsetNorm;
         double sps, symbolRateNorm, timingOffset;
         std::size_t numSymbols;
@@ -322,12 +323,14 @@ steht in [DEMODULATION.md](DEMODULATION.md).
         bool decisionDirected = true; // robuste Nachregelung
         int maxIterations = 5;
         double outlierRad = 0.45;     // Ausreisser-Mindestschwelle
+        bool detectTransient = true;  // Einschwingphase erkennen/verwerfen
     };
 
     struct DemodResult {
         bool valid;
         ModulationType type;
         std::size_t startSample, numSamples;
+        std::size_t transientSymbols, transientSamples;  // Einschwingphase
         double sps, symbolRateNorm, timingOffset;
         double carrierFreqNorm, carrierPhaseAtStart;
         int order, bitsPerSymbol;
@@ -356,12 +359,17 @@ steht in [DEMODULATION.md](DEMODULATION.md).
 - `analyzeAll` ist die Komfortvariante fuer eine Pulsliste aus `classify`
   (gleiche Reihenfolge, ein Eintrag je Puls).
 - `demodulate` unterstuetzt `BPSK`, `QPSK`, `QAM16`, `QAM64`, `QAM256`,
-  `FSK2` und `BarkerCode` und liefert entzerrte Symbole, Entscheidungen,
-  Konstellationsindizes und die Bits (Gray-Konventionen in
+  `FSK2`, `BarkerCode` und `OFDM` und liefert entzerrte Symbole,
+  Entscheidungen, Konstellationsindizes und die Bits (Gray-Konventionen in
   [DEMODULATION.md](DEMODULATION.md), Abschnitt 3.1). Fuer `Unmodulated`,
-  `Chirp`, `OFDM`, `FrankCode` und `PCode` ist `valid == false`.
+  `Chirp`, `FrankCode` und `PCode` ist `valid == false`.
+- Einschwingphase: der Demodulator geht davon aus, dass ein Puls am Anfang
+  einlaeuft (AGC, Filtergruppe, Synthesizer) und erst danach Nutzdaten
+  traegt. Die betroffenen Symbole werden **nicht** geliefert, sondern in
+  `transientSymbols`/`transientSamples` gezaehlt (OFDM: ganze Zeilen).
+  Abschalten mit `DemodOptions::detectTransient = false`.
 - Zeitbezug: Symbol `k` liegt bei
-  `startSample + timingOffset + k * sps`; `bits` enthaelt
+  `startSample + transientSamples + timingOffset + k * sps`; `bits` enthaelt
   `bitsPerSymbol` Bits je Symbol in der Reihenfolge von `symbolIndex`.
   `carrierFreqNorm * fs` ist die absolute Traegerfrequenz.
 - Die absolute Phase ist bei allen unterstuetzten Konstellationen
@@ -371,7 +379,9 @@ steht in [DEMODULATION.md](DEMODULATION.md).
 - Robustheit: Amplitudenskalierung beliebig (Normierung je Puls),
   Resttraeger bis Bruchteile der Symbolrate, beliebige konstante Phase,
   Symboltakt untersample-genau geschaetzt, robuste Regression gegen
-  Ausreisser (Dropouts, Fading-Einbrueche). Kein Einschwingvorgang.
+  Ausreisser (Dropouts, Fading-Einbrueche). Die Schaetzung hat keinen
+  eigenen Einschwingvorgang; die Einschwingphase des Signals wird erkannt
+  und verworfen (siehe oben).
 - Haertung: Nullzeiger/leere Eingabe liefern ein leeres/invalides Ergebnis;
   `ModulationType::Unknown` ist immer ungueltig; NaN/Inf-Samples wirken wie
   Ausfaelle (der Puls bleibt analysierbar).
