@@ -20,6 +20,8 @@ HEADERS += \
     include/iqclassify/BandExtractor.hpp \
     include/iqclassify/Channelizer.hpp \
     include/iqclassify/FeatureExtractor.hpp \
+    include/iqclassify/ModulationParams.hpp \
+    include/iqclassify/SymbolSync.hpp \
     include/iqclassify/Classifier.hpp \
     third_party/pocketfft/pocketfft_hdronly.h
 
@@ -29,6 +31,8 @@ SOURCES += \
     src/BandExtractor.cpp \
     src/Channelizer.cpp \
     src/FeatureExtractor.cpp \
-    src/Classifier.cpp
+    src/Classifier.cpp \
+    src/Demodulator.cpp \
+    src/SymbolSync.cpp
 
 INCLUDEPATH += include third_party/pocketfft

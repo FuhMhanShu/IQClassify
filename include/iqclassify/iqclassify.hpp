@@ -8,6 +8,7 @@
 #pragma once
 
 #include "Config.hpp"
+#include "ModulationParams.hpp"
 #include "Types.hpp"
 #include "PulseSegmenter.hpp"
 #include "BandExtractor.hpp"

@@ -544,6 +544,38 @@ gestoert, 12 Klassen x 6 Stoerarten x 3 Seeds):
 | gestoerter Puls (Einzelpuls) | 172/215 = 80.0 % |
 | Fusionsergebnis der Gruppe | 187/202 = 92.6 % |
 
+## Hauptsuite 28/29 - Modulationsparameter und Demodulation
+
+Die Parameter- und Demodulations-API (`analyzeParameters`/`analyzeAll`,
+`demodulate`) wird in der **Hauptsuite** geprueft, nicht in der
+Qualitaetsmatrix: dort geht es um Bitrichtigkeit je Fall, nicht um Quoten.
+Verfahren und Konventionen stehen in [`DEMODULATION.md`](DEMODULATION.md);
+geprueft werden zwei Szenarien mit 35 Einzelfaellen:
+
+- **Fall 28 (lineare Arten)** - 16 Faelle ueber BPSK, QPSK, QAM16/64/256:
+  Ordnung, Symboltakt, Traeger, Symbolzahl sowie Symbole und Bits gegen die
+  **gesendete** Folge (unabhaengige Gray-Referenz im Test, nicht die
+  Tabelle des Demodulators). Robustheitsvarianten je Fall: Pegel 1e-3 und
+  1e3, konstante Phase 2.1 rad, zusaetzliche Mischung 3e-4 (Resttraeger),
+  Oversampling 4 und 16, negative Frequenzlage (fc = -0.30), 15 dB SNR,
+  IQ-Image 1 dB, Quadraturfehler 10 Grad und Traegerdrift 1 rad, Fading.
+  Die ersten und letzten **3 Symbole** bleiben ungeprueft: dort laeuft das
+  Analysefenster ueber den Pulsrand (dokumentierte Grenze).
+- **Fall 29 (uebrige Arten)** - FSK2 (Tonabstand/Hub/Bits), Barker-Codes
+  (Chips bei sps = 16), CW (Traeger, Pegel, *keine* Bits), OFDM
+  (FFT-/CP-Laenge, Symbolzahl), Chirp up/down (Start, Ende, Hub),
+  Frank-Code (Ordnung, Code-Laenge, Chip-Rate), `analyzeAll`,
+  IQ-Imbalance-Diagnose in vier Varianten sowie Haertung (Nullzeiger,
+  unbekannte Art, float-Pfad, NaN-Dropout, Fading).
+
+Zwei Testkonstruktionen sind bewusst so gebaut, dass sie **keine**
+Implementierungsdetails festschreiben:
+
+| Konstruktion | Grund |
+|---|---|
+| `bestDemodFit` sucht ueber alle `ambiguityCandidates` und ±12 Symbolverschiebungen | Die absolute Phase ist physikalisch unbestimmt (BPSK: pi, QPSK/QAM: pi/2). Welcher Kandidat der Voreinstellung entspricht, kann bei kurzen/verrauschten Pulsen zwischen Rechnern kippen - ein Test darf das nicht als Ergebnis festschreiben. |
+| Barker-Chips werden ebenfalls ueber alle Kandidaten geprueft (mind. 30 Chips, hoechstens 2 Fehler) | Genau dieser Punkt ist in der CI aufgefallen: lokal traf Kandidat 0, auf dem Runner der invertierte. Die Chipfehler waren 20/38 gegen 49/49 - der Demodulator war in beiden Faellen korrekt, nur die Bitrichtung unterschiedlich. |
+
 ## Merkmalsbezug der OFDM-Gruppe (Kern der Kurzpuls-Korrektur)
 
 Die Stufe 1 entscheidet ueber `NoiseLike` (OFDM-Gruppe) mit

@@ -505,6 +505,33 @@ Basisband-Slice des Pulses (Zeitfenster der feinen Lage):
   die Mittenfrequenz (Median über ±2 Samples um das Symbolzentrum) und die
   Ton-Entscheidung 0/1.
 
+## Modulare Symbol-Synchronisation (SymbolSync)
+
+Die batchweisen Schaetzer, die Klassifikation und Analyse-API gemeinsam
+nutzen, liegen in `include/iqclassify/SymbolSync.hpp` /
+`src/SymbolSync.cpp` (Namespace `iqclassify::detail`):
+
+| Funktion | Aufgabe |
+|---|---|
+| `rsFromCyclic` | Symbolratenlinie im zyklischen Spektrum der Huellkurvenleistung, parabolisch + Kohaerenz sub-bin verfeinert |
+| `rsLineFull` | Ratenlinie in einem reellen Signal ohne Huellkurvenstruktur (z. B. `|Delta f_inst|` bei FSK) |
+| `eyeOffset` | Abtastphase aus der Augenoeffnung (1/8 Sample, parabolisch) |
+| `estimateSymbolGrid` | fraktionales Symbolgitter `{sps, off}` inkl. Fallback fuer kurze Pulse |
+| `estimateSymbolsRobust` | ganzzahlige Symbolpositionen (Klassifikationspfad) |
+| `mfSymbols` | Symbolabtastung mit Empfangs-RRC an gegebenen Positionen |
+| `carrierFromSymbols` | Resttraeger aus dem `z^4`-Spektrum |
+| `cpAutocorrPeak`, `cpHalfConsistency` | zyklische Praefix-Evidenz (OFDM) |
+| `sanitizeSlice` | NaN/Inf-Haertung eines Slices |
+
+Damit gibt es genau eine Implementierung je Schaetzer; der Klassifikator und
+die Parameter-/Demodulations-API (`src/Demodulator.cpp`) sehen dieselben
+Werte. Die Demodulation nutzt zusaetzlich das **fraktionale** Gitter
+(`estimateSymbolGrid` statt der gerundeten Positionen) und eine stetige
+RRC-Impulsantwort, weil das Runden auf ganze Samples fuer hohe
+QAM-Ordnungen mehrere Prozent EVM kostet. Die vollstaendige Kette, die
+Robustheitsaussagen und die Grenzen stehen in
+[docs/DEMODULATION.md](DEMODULATION.md).
+
 ## Phase 2: Merkmale
 
 Auf jedem (Band, Crop):

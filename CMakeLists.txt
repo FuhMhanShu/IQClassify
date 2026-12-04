@@ -20,9 +20,11 @@ add_library(IQClassify STATIC
     src/BandExtractor.cpp
     src/Channelizer.cpp
     src/Classifier.cpp
+    src/Demodulator.cpp
     src/Dsp.cpp
     src/FeatureExtractor.cpp
-    src/PulseSegmenter.cpp)
+    src/PulseSegmenter.cpp
+    src/SymbolSync.cpp)
 
 target_include_directories(IQClassify
     PUBLIC

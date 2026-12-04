@@ -1,0 +1,510 @@
+# Modulationsparameter und Demodulation
+
+Dieses Dokument beschreibt die Analyse-API fuer **erkannte Pulse**:
+
+| Frage | API | Ergebnis |
+|---|---|---|
+| Welche Modulationsparameter hat der Puls? | `ModulationClassifier::analyzeParameters` | `ModulationParams` |
+| Parameter aller Pulse aus `classify` | `ModulationClassifier::analyzeAll` | `std::vector<ModulationParams>` |
+| Welche Symbole und Bits stecken im Puls? | `ModulationClassifier::demodulate` | `DemodResult` |
+
+Beide Funktionen arbeiten auf einem `PulseResult` der Stufe 2 und sind
+`const`, thread-sicher (je Thread eine Instanz) und batchweise: es gibt
+**keine Regelschleife mit Einschwingvorgang**. Die Symbole am Pulsanfang
+sind sofort gueltig - wichtig fuer kurze Pulse (Radar, Burst, Bake).
+
+Die Header:
+
+    #include "iqclassify/iqclassify.hpp"
+    // enthaelt ModulationParams.hpp (ModulationParams, DemodOptions,
+    // DemodResult, FskParams, OfdmParams) und Classifier.hpp
+
+---
+
+## 1. Schnellstart
+
+```cpp
+#include <cstdio>
+#include <vector>
+#include "iqclassify/iqclassify.hpp"
+
+std::vector<std::complex<float>> iq = /* Abtaststrom, fs = 1 */;
+
+iqclassify::ClassifierConfig cfg;                    // Defaults = Kalibrierung
+iqclassify::ModulationClassifier clf(cfg);
+
+const auto pulses = clf.classifyF(iq.data(), iq.size());
+
+for (const auto& p : pulses) {
+    // (a) alle Modulationsparameter des Pulses
+    const iqclassify::ModulationParams pm =
+        clf.analyzeParametersF(iq.data(), iq.size(), p);
+
+    std::printf("%s: Rs=%.6f fs, sps=%.3f, fc=%.6f fs, M=%d, "
+                "SNR=%.1f dB, EVM=%.1f %%, MER=%.1f dB\n",
+                iqclassify::toString(pm.type), pm.symbolRateNorm, pm.sps,
+                pm.carrierFreqNorm, pm.order, pm.snrDb, pm.evmRmsPercent,
+                pm.merDb);
+
+    // (b) Symbole und Bits
+    const iqclassify::DemodResult dm = clf.demodulateF(iq.data(), iq.size(), p);
+    if (!dm.valid) continue;                    // keine bitweise Modulation
+
+    for (std::size_t k = 0; k < dm.symbolIndex.size(); ++k) {
+        // Konstellationsindex k (Gray-Reihenfolge) und idealer Punkt
+        // dm.symbols[k]  = empfangenes, entzerrtes Symbol (Leistung 1)
+        // dm.decisions[k]= naechster idealer Punkt
+        // Symbolzeit: startSample + timingOffset + k * sps
+    }
+    for (std::uint8_t bit : dm.bits) std::printf("%d", int(bit));
+}
+```
+
+Beispielausgabe (QPSK, 400 Symbole, sps = 8, SNR 20 dB, fc = 0.05 fs):
+
+    QPSK valid=1 t=[2027,+3174) fc=0.049935 ph0=-0.098 dF=+3.25e-03
+    sps=8.000 Rs=0.125000 tau=4.78 M=4 bits/sym=2 sym=397 amp=1.009 (0.1 dB)
+    bw=0.1785 alpha=0.43 snr=26.6 dB evm=6.6 % mer=23.6 dB dc=0.016
+    iq=0.49 dB/350.54 deg
+    QPSK valid=1 sps=8.000 Rs=0.125000 tau=4.78 M=4 bits=794 bits/sym=2
+    amb=0/4 (1.571 rad) fc=0.049935 ph0=-0.098 evm=6.6 % mer=23.6 dB conf=0.93
+
+(`toString()` ist eine stabile Textform fuer Logging und Diagnose.)
+
+---
+
+## 2. ModulationParams - welche Parameter gibt es?
+
+### 2.1 Gemeinsame Felder (alle Modulationsarten)
+
+| Feld | Bedeutung |
+|---|---|
+| `valid` | Parameter vollstaendig geschaetzt |
+| `type` | Modulationsart (aus `PulseResult::modulation`) |
+| `startSample`/`numSamples` | samplegenaue Lage im Puffer (`*Fine` des Pulses) |
+| `carrierFreqNorm` | Traegerfrequenz, fraktional, zyklisch in [0,1) |
+| `carrierPhaseAtStart` | Traegerphase am Slice-Anfang (`startSample`) in rad |
+| `freqOffsetNorm` | Lage relativ zur Bandmitte (`carrierFreqNorm - centerFreqRefined`) |
+| `sps` / `symbolRateNorm` | Samples je Symbol / Symbolrate (1/sps) |
+| `timingOffset` | Zeitpunkt des ersten Symbols in [0, sps) |
+| `numSymbols` | Anzahl ausgewerteter Symbole (bzw. Chips, M^2 bei Codes) |
+| `order` / `bitsPerSymbol` | Konstellationsordnung M / log2(M) |
+| `amplitudeRms` / `powerDb` | RMS-Pegel des Pulsfensters (Eingangsskala) |
+| `bandwidthNorm` / `excessBandwidth` | belegte Bandbreite / Rolloff-Obergrenze |
+| `snrDb` | SNR aus der Detektion (`PulseResult::snrDb`) |
+| `evmRmsPercent` / `merDb` | EVM (RMS, %) und Modulationsfehlerverhaeltnis |
+| `snrSymbolDb` | SNR-Schaetzung aus den Symbolen (= MER; FSK: Ton-Trennschaerfe) |
+| `dcOffsetNorm` | Gleichanteil des **rohen** Pulsfensters / RMS |
+| `iqImbalanceValid` | IQ-Diagnose bestimmbar (nur QPSK/QAM, N >= 64) |
+| `iqGainImbalanceDb`, `iqQuadratureErrorDeg` | I/Q-Verstaerkungs- und Quadraturfehler |
+
+Zeitbezug: Symbol k liegt bei `startSample + timingOffset + k * sps`.
+Frequenzbezug: `f_phys = carrierFreqNorm * fs`.
+
+### 2.2 Typabhaengige Bloecke
+
+| Block | Gueltig fuer | Inhalt |
+|---|---|---|
+| `fsk` (`FskParams`) | FSK2 | `toneLowNorm`, `toneHighNorm`, `deviationNorm` (Hub = halber Tonabstand), `toneSpacingNorm`, `separationDb` (Ton-Trennschaerfe) |
+| `ofdm` (`OfdmParams`) | OFDM | `fftSize` (N), `cpLen` (G), `symbolPeriod` (N+G), `subcarrierSpacingNorm` (1/N), `cpRatio`, `numSymbols`, `cpPeak` |
+| `chirp` (`ChirpParams`) | Chirp | `fStartNorm`, `fEndNorm`, `bandwidthNorm`, `slopeNorm`, `up`, `r2` |
+| `frank` (`FrankParams`) | FrankCode | `order` (M), `codeLength` (M^2), `chipRateNorm`, `codePhases`, `r2` |
+| `pcode` (`PcodeParams`) | PCode | `subtype` (P1/P2), `order`, `codeLength`, `chipRateNorm`, `lawErr`, `codePhases` |
+| `barker` (`BarkerParams`) | BarkerCode | `length` (7/11/13), `code` (+/-1), `repeats`, `sps` |
+
+Die Bloecke delegieren an die bestehenden Einzelanalysen
+(`analyzeChirp`, `analyzeFrank`, `analyzePcode`, `analyzeBarker`), d. h.
+die Werte sind mit der bisherigen API identisch.
+
+### 2.3 Was bedeuten die Qualitaetsmasse?
+
+* **EVM (RMS)** = `sqrt( sum |s_k/a - d_k|^2 / sum |d_k|^2 )` mit der
+  komplexen Least-Squares-Verstaerkung `a`. Bezug ist die mittlere
+  Symbolleistung (1 nach der Normierung).
+* **MER** = `-20 log10(EVM)`; identisch zum SNR-Schaetzwert
+  `snrSymbolDb` fuer PSK/QAM (der SNR *auf den entschiedenen Symbolen*,
+  nicht der Detektions-SNR des Bandes - beide unterscheiden sich, weil die
+  Bandmaske Rauschen entfernt).
+* Fuer FSK2 ist EVM nicht definiert; `merDb`/`separationDb` ist
+  `20 log10(Hub / Streuung der Symbolfrequenzen)` (wie gut die beiden Toene
+  getrennt sind).
+* Fuer CW, OFDM, Chirp und die Radar-Codes bleiben `evmRmsPercent = 0` und
+  `merDb = 0` (keine Konstellationsentscheidung); `snrSymbolDb` faellt auf
+  den Detektions-SNR zurueck.
+
+---
+
+## 3. DemodResult - Symbole und Bits
+
+| Feld | Bedeutung |
+|---|---|
+| `valid` | Demodulation erfolgreich (nur BPSK, QPSK, QAM16/64/256, FSK2, BarkerCode) |
+| `sps`, `symbolRateNorm`, `timingOffset` | Symboltakt (fraktional, untersample-genau) |
+| `carrierFreqNorm`, `carrierPhaseAtStart` | Traeger (siehe Ambiguitaet, Abschnitt 6) |
+| `order`, `bitsPerSymbol` | Konstellationsordnung |
+| `ambiguityCandidates`, `ambiguityStepRad`, `ambiguityIndex` | Phasenambiguitaet (Abschnitt 6) |
+| `symbols` | entzerrte Empfangssymbole (Leistung 1, Resttraeger entfernt) |
+| `decisions` | naechste ideale Konstellationspunkte |
+| `symbolIndex` | Konstellationsindex je Symbol (0 .. M-1, Gray-Reihenfolge) |
+| `bits` | Bits, MSB zuerst, `bitsPerSymbol` Bits je Symbol |
+| `symbolFreqs`, `fskTone` | FSK2: Frequenz je Symbol und Tonentscheidung (0/1) |
+| `evmRmsPercent`, `merDb`, `snrEstDb` | Qualitaet |
+| `confidence` | Heuristik `1 - EVM` auf [0,1] (kein kalibrierter Zuverlaessigkeitswert) |
+
+### 3.1 Bit- und Gray-Konventionen
+
+Die Zuordnung ist so gewaehlt, dass **benachbarte Konstellationspunkte sich
+in genau einem Bit unterscheiden** (Gray), und ist fuer alle Ausgaben
+verbindlich:
+
+| Modulation | Konstellationsindex | Bits |
+|---|---|---|
+| BPSK | 0 = `+1` (Phase 0), 1 = `-1` (Phase pi) | 1 Bit = Index |
+| QPSK | `2*bI + bQ`, `bI = (Re < 0)`, `bQ = (Im < 0)`; Punkte `+1, +j, -1, -j` | `gray(Index)` als 2 Bit, MSB = I-Zweig |
+| QAM16/64/256 | `iI*side + iQ`, `side = sqrt(M)`, Levelindex 0 = kleinster Pegel | `gray(iI)` mit log2(side) Bit, dann `gray(iQ)`; MSB zuerst |
+| FSK2 | Ton 0 = unterer Ton, 1 = oberer Ton | 1 Bit = Ton |
+| BarkerCode | wie BPSK (Chip `+1` = 0, `-1` = 1) | 1 Bit je Chip |
+
+`gray(i) = i ^ (i >> 1)` (binomialreflektierter Gray-Code). Beispiel 16-QAM:
+Levelindex 0..3 -> Gray 00, 01, 11, 10, also Pegel -3 -> `00`, -1 -> `01`,
++1 -> `11`, +3 -> `10`.
+
+### 3.2 Bitanzahl und Rand-Symbole
+
+`bits.size() == symbolIndex.size() * bitsPerSymbol`. Die Symbole decken das
+gesamte Pulsfenster ab (auch die Flanken). Die **ersten und letzten Symbole
+eines Pulses sind durch die Fensterung gestoert** (Abschnitt 8); fuer
+Bitfehlerraten empfehlen wir, je 2-3 Symbole am Rand zu verwerfen - so
+rechnen auch die Tests der Suite (dort `kGuardSym = 3`).
+
+---
+
+## 4. Verarbeitungskette (wie die Parameter entstehen)
+
+Alle Schaetzer sind **batchweise** (ueber den ganzen Puls), nicht
+regelnd. Fuer jede Stufe ist angegeben, wogegen sie robust ist.
+
+1. **Slice extrahieren** (`extractPulse`): Bandmaske um
+   `centerFreqRefined`, Zeitfenster `[startSampleFine, +numSamplesFine)`,
+   Mischung auf 0 Hz. NaN/Inf-Samples werden als 0 behandelt (Haertung).
+2. **Merkmale** (`extractFeatures`): Huellkurve, entfaltete Phase,
+   Momentanfrequenz und deren Median als Resttraeger (`residF`).
+3. **Symboltakt** (`detail::estimateSymbolGrid`): Linie im zyklischen
+   Spektrum der Huellkurvenleistung `|y|^2` (Suchbereich aus der
+   Pulsbandbreite), parabolische Peakinterpolation und anschliessende
+   **Sub-Bin-Verfeinerung** ueber die Kohaerenz `|sum |y|^2 e^{-j2pi f i}|`
+   auf ~1e-6 genau. Ergebnis ist die *fraktionale* Symbolrate - das Runden
+   auf ganze Samples wuerde ueber hunderte Symbole eine Phasendrift
+   erzeugen. Die Abtastphase liefert die **Augenoeffnung** (Maximum der
+   mittleren Symbolenergie, parabolisch verfeinert).
+   *Robust gegen*: Amplitudenskalierung (alle Groessen sind Verhaeltnisse).
+4. **Matched-Filter-Abtastung** mit fraktionaler Root-Raised-Cosine
+   (gleiche analytische Form wie `detail::rrcTaps`, aber stetig
+   ausgewertet): damit ist eine Abtastphase *zwischen* zwei Samples
+   darstellbar. Aeussere Samples werden mit Nullen fortgesetzt (der Puls
+   ist dort physikalisch nicht vorhanden).
+5. **Feinsuche der Abtastphase**: 32 Kandidaten ueber +/-0.5 Sample,
+   Bewertung mit dem Gitterscore (mittlerer quadratischer Abstand zur
+   naechsten Konstellation, nach Entfernen der Grobphase),
+   parabolische Interpolation des Maximums. Ein halbes Sample
+   Timingfehler kostet sonst mehrere Prozent EVM.
+6. **Resttraeger grob**: Linie im `z^4`-Spektrum (`detail::carrierFromSymbols`,
+   parabolisch + Kohaerenz-Verfeinerung) - unabhaengig von der
+   Konstellation, weil `E[z^4]` einer konstanten Phase entspricht.
+7. **Kohaerente Grobphase** (Potenzgesetz): BPSK `arg(sum z^2)/2`,
+   QPSK/QAM `arg(sum z^4)/4`. Fuer quadratische QAM ab 16 Stufen ist
+   `E[z^4] = 2E[a^4] - 6E[a^2]^2 < 0` (16-QAM: -68), der Zeiger zeigt also
+   45 Grad neben der Gitterausrichtung - dieser Bias wird korrigiert.
+   Ohne diesen Schritt waere keine QAM-Entscheidung moeglich.
+8. **Ambiguitaet der Konstellation**: die Symmetriegruppe
+   (BPSK 2, QPSK/QAM 4 Kandidaten) wird durchprobiert; der Kandidat mit dem
+   kleinsten mittleren Fehlerquadrat gewinnt (Abschnitt 6).
+9. **Robuste entscheidungsrueckgekoppelte Nachregelung** (bis zu
+   `DemodOptions::maxIterations` Durchlaeufe):
+   1. Entscheidungen (Maximum-Likelihood je Zweig),
+   2. komplexe Verstaerkung `a = sum(s*conj(d)) / sum|d|^2` (Least Squares),
+   3. Phasenfehler `e_k = arg(s_k/a * conj(d_k))`,
+   4. **robuster linearer Fit** `e_k ~ phi0 + 2pi*delta f*k`: gewichtet mit
+      `|d_k|^2`, Ausreisser (Dropouts, Fading-Einbrueche, Fehlentscheidungen)
+      werden ueber die Median-Absolutabweichung entfernt (Schwelle
+      `max(4*1.4826*MAD, 0.25)`),
+   5. Korrektur `s_k *= exp(-j(phi0 + 2pi*delta f*k))`, Wiederholung bis
+      zur Konvergenz (`|phi0| < 1e-6`, `|delta f| < 1e-9`).
+   Damit werden Resttraeger, konstante Phase und (langsame) Amplituden-
+   bzw. Phasendrift nachgezogen - **ohne** Einschwingzeit.
+10. **Bits** ueber die Gray-Zuordnung, **EVM/MER** aus den entschiedenen
+    Symbolen, **IQ-Imbalance** aus dem Zirkularitaetskoeffizienten
+    (Abschnitt 7).
+
+### 4.1 FSK2 (nichtlineare Abtastung)
+
+1. Symboltakt aus dem zyklischen Spektrum von `|Delta f_inst|`
+   (Sprungstellen der Momentanfrequenz, Vollsuche ueber die Ratenlinie).
+2. Abtastphase: Maximum der mittleren `|f_inst|` an den Symbolmitten (die
+   Uebergaenge ziehen `|f_inst|` nach unten).
+3. Tonfrequenzen: **robustes 2-Means** auf den Symbolfrequenzen (Start bei
+   `+-Median(|f|)`, Zentren neu bilden, 8 Iterationen). Entscheidung ueber
+   die Naehe zum Ton, nicht ueber das Vorzeichen - dadurch ist ein
+   Resttraeger oder ein unsymmetrischer Tonabstand unschaedlich.
+4. `deviationNorm` = halber Tonabstand, `separationDb` =
+   `20 log10(Hub / Streuung innerhalb der Toene)`.
+
+### 4.2 OFDM
+
+Die zyklische Praefix-Korrelation hat bei Lag `N` (Nutzteillaenge) einen
+**scharfen** Peak (nur die Praefixkopie traegt bei; die Daten sind
+unkorreliert). Sein normierter Wert ist
+
+    rho ~ G / (N + G)        =>  G = N * rho / (1 - rho)
+
+Damit sind FFT-Laenge und CP-Laenge direkt messbar (Messfehler wenige
+Samples, Beispiel N = 256, G = 63..68 bei wahrem G = 64). Die
+Subtraeger-Beladung ist aus dem Puls allein **nicht** bestimmbar, deshalb
+gibt es fuer OFDM keine Bitdemodulation.
+
+### 4.3 CW, Chirp, Radar-Codes
+
+* **CW**: Frequenz = `centerFreqRefined + residF` (Median der
+  Momentanfrequenz), Phase = Winkel des kohaerenten Mittelwerts nach
+  Entfernen dieses Resttraegers, `order = 1`, keine Symbolrate.
+* **Chirp**: vollstaendige Parameter aus `analyzeChirp` (gewichtete
+  Regression der Momentanfrequenz ueber die mittleren 80 % des Pulses).
+* **FrankCode/PCode**: Ordnung, Code-Laenge, Chip-Rate und Code-Phasen aus
+  `analyzeFrank`/`analyzePcode`; die Chip-Rate wird zusaetzlich als
+  `symbolRateNorm`/`sps` gemeldet.
+
+---
+
+## 5. Robustheit - was die Kette leistet (mit Messwerten)
+
+Alle Zahlen aus der Testsuite (`iqclassify_tests`, Szenarien 28/29),
+sps = 8, 400 Symbole, RRC-Rolloff 0.25, Rauschbandbreite = Signalbandbreite.
+
+| Bedingung | Ergebnis |
+|---|---|
+| BPSK/QPSK/QAM16/64 bei 20-30 dB SNR | **0 Symbolfehler** (Symbole exakt, Bits Gray-korrekt) |
+| QAM256 bei 35 dB, 1200 Symbole | 0 Symbolfehler (ohne die 3 Rand-Symbole) |
+| Eingangsverstaerkung 1e-3 und 1e3 | identische Symbole/Bits (Normierung auf mittlere Leistung, Verstaerkung je Puls neu geschaetzt) |
+| konstante Phase 2.1 rad | identische Symbole (Ambiguitaet wird berichtet, nicht "versteckt") |
+| Resttraeger +3e-4 fs | identische Symbole (z^4-Grobphase + DD-Nachregelung), EVM +5 Prozentpunkte |
+| Oversampling sps 4 und 16 | 0 Symbolfehler |
+| negative Frequenzlage (fc = -0.30 fs) | 0 Symbolfehler (zyklische Frequenzachse) |
+| QAM16 bei 15 dB | 0 Symbolfehler, EVM 8.1 %, MER 21.9 dB |
+| langsames Fading (Tiefe 40 %, 25 dB) | 0 Symbolfehler (EVM 18 % - der Fading-Einbruch ist sichtbar, die Entscheidungen bleiben richtig) |
+| 8 NaN-Samples mitten im Puls | definiertes Ergebnis (Puls erkannt, EVM 10.8 %, Bits vollstaendig) |
+| FSK2 bei 20 dB | alle 399/400 Bits richtig, Tonabstand 0.129 statt 0.125 (3 %) |
+| IQ-Image 1 dB (eps = 0.115) | 0 Symbolfehler, EVM 6.8 %, MER 23.4 dB |
+| Quadraturfehler 10 Grad | 0 Symbolfehler, EVM 9.3 %, MER 20.6 dB |
+| Traegerdrift 1 rad ueber den Puls | 0 Symbolfehler, EVM 8.2 %, MER 21.7 dB |
+| Traegerdrift 3 rad ueber den Puls | 35 von 390 Symbolen falsch (Grenze, EVM 18.7 %) |
+
+Weitere Eigenschaften:
+
+* **Kein Einschwingvorgang** - auch das erste Symbol eines Bursts ist
+  richtig (batchweise Schaetzung, kein PLL/Clock-Sync).
+* **Schaetzung je Puls** - mehrere Pulse im Puffer beeinflussen sich nicht.
+* **Ausreisserfest** - die Phasen-/Frequenzschaetzung nutzt eine robuste
+  Regression mit Median-Absolutabweichung; einzelne Fehlentscheidungen oder
+  Dropouts ziehen weder Phase noch Frequenz weg.
+* **Deterministisch** - gleiche Eingabe, gleiches Ergebnis (keine
+  Zufallszahlen, keine Thread-Abhaengigkeit).
+
+### 5.1 Zusammenspiel mit den Empfaenger-Korrekturstufen
+
+`classify` kann melden, dass eine Korrekturstufe das Signal fuer die
+*Klassifikation* ersetzt hat (`correctionDrift`, `correctionEcho`,
+`correctionImageReject`). Die Parameter- und Demodulations-API arbeitet
+bewusst **nicht** auf diesen Kopien, sondern schneidet den Puls wie jede
+andere Auswertung neu aus dem Originalpuffer:
+
+* die Ergebnisse bleiben reproduzierbar und unabhaengig davon, welche
+  Korrekturheuristik gerade angesprungen ist (keine doppelte Korrektur),
+* der Demodulator schaetzt Verstaerkung und Phase je Puls ohnehin neu,
+  die Stoerungen sind also Teil des Modells und nicht des Vorfilters,
+* die Flags sind damit ein **Qualitaetssignal** fuer den Anwender: sie
+  sagen, dass der Puls gestoert war - nicht, dass die Symbole unbrauchbar
+  sind (Messwerte oben: 1 dB IQ-Image und 10 Grad Quadraturfehler kosten
+  keine Symbole).
+
+Die Grenze liegt dort, wo die Stoerung selbst entscheidungsrelevant wird:
+bei 3 rad Traegerdrift ueber den Puls kippen 9 % der Symbole, weil die
+Nachregelung eine konstante Restphase annimmt und keine Chirp-artige
+Drift. Wer solche Pulse erwartet, nimmt `decisionDirected = true`
+(Voreinstellung), prueft `evmRmsPercent`/`merDb` und nutzt
+`correctionDrift` als Hinweis, die Aufnahme zu wiederholen.
+
+---
+
+## 6. Phasenambiguitaet (wichtig fuer die Bitrichtung)
+
+Alle unterstuetzten Konstellationen sind **rotationssymmetrisch**:
+
+* BPSK: invariant gegen Drehung um pi (2 Kandidaten),
+* QPSK und quadratische QAM: invariant gegen pi/2 (4 Kandidaten).
+
+Der Demodulator entfernt die *absolute* Phase (Potenzgesetz), kann aber
+nicht entscheiden, welches Element der Symmetriegruppe der Sender verwendet
+hat - das ist ohne Piloten, Praeambel oder differentielle Codierung
+informationstheoretisch nicht moeglich. Er meldet deshalb:
+
+    ambiguityCandidates = 2 (BPSK) bzw. 4 (QPSK/QAM)
+    ambiguityStepRad    = pi bzw. pi/2
+    ambiguityIndex      = verwendeter Kandidat (aus DemodOptions)
+
+`DemodOptions::ambiguityIndex = k` dreht das Ergebnis um `k * step`. Die
+Richtung ist deterministisch; wenn Sie die Bitrichtung kennen (Praeambel,
+bekannter Testvektor, differentielle Codierung), waehlen Sie `k` einmal aus
+und behalten es bei:
+
+```cpp
+iqclassify::DemodOptions opt;
+opt.ambiguityIndex = 2;                  // z. B. per Praeambel bestimmt
+const auto dm = clf.demodulateF(iq.data(), iq.size(), p, opt);
+```
+
+`carrierPhaseAtStart` bezieht sich auf die gewaehlte Ausrichtung, d. h.
+`bits`/`symbolIndex` und `carrierPhaseAtStart` sind konsistent.
+
+Die Grobphase ist eine *statistische* Schaetzung. Bei kurzen Pulsen, hohem
+Rauschen oder Grenzfaellen der Symbolrate liegen die Fit-Scores zweier
+Kandidaten dicht beieinander, und die Auswahl des Voreinstellungs-Kandidaten
+(`ambiguityIndex = 0`) kann dann zwischen Rechnern/Libm-Versionen kippen. Das
+ist kein Fehler, sondern die physikalische Ambiguitaet selbst: der Empfaenger
+soll **alle** `ambiguityCandidates` durchprobieren und den plausibelsten
+behalten (Praeambel, CRC, Codekorrelation). Genau so arbeitet der Testtreiber
+(`bestDemodFit` fuer die linearen Faelle, Kandidatenschleife fuer die
+Barker-Chips) - ein Test darf nie unterstellen, dass Kandidat 0 der richtige
+ist.
+
+Weitere Optionen:
+
+| Option | Default | Wirkung |
+|---|---|---|
+| `ambiguityIndex` | 0 | Rotation um `k * ambiguityStepRad` |
+| `decisionDirected` | `true` | entscheidungsrueckgekoppelte Nachregelung aus/an |
+| `maxIterations` | 5 | maximale Iterationen der Nachregelung |
+| `outlierRad` | 0.45 | Mindest-Schwelle (rad) fuer den Ausreisserausschluss |
+
+`decisionDirected = false` liefert die reine Grobschaetzung (schneller,
+aber mit Resttraeger/Restphase). Fuer Diagnose und zum Vergleich der
+Verfahren nuetzlich.
+
+---
+
+## 7. IQ-Imbalance und DC-Offset (Diagnose)
+
+Modell `y = alpha*x + beta*conj(x)`. Fuer ein "proper" Signal
+(QPSK/QAM16/64/256) gilt `E[y^2] = 2*alpha*beta*E|x|^2` und
+`E[|y|^2] = (|alpha|^2+|beta|^2)*E|x|^2`, also mit `alpha = 1`:
+
+    rho = sum(s^2)/sum(|s|^2) = 2*beta/(1+|beta|^2)
+    |beta| = (1 - sqrt(1-|rho|^2)) / |rho|,   arg(beta) = arg(rho)
+
+Daraus:
+
+* `iqGainImbalanceDb = 20 log10((1+|beta|)/(1-|beta|))`
+* `iqQuadratureErrorDeg = 2 * arg(beta) * 180/pi`
+
+Messwerte (Testsuite, QAM16 bei 40 dB, 1200 Symbole, injizierte Fehler):
+
+| injiziert | geschaetzt |
+|---|---|
+| kein Fehler | -0.13 dB / -0.2 Grad |
+| 1 dB Verstaerkungsfehler | 0.87 dB / -0.1 Grad |
+| 10 Grad Quadraturfehler | 0.10 dB / +9.7 Grad |
+| 1 dB und 10 Grad | 1.02 dB / +9.1 Grad |
+
+Die Genauigkeit liegt also bei ~0.2 dB und ~1 Grad. Das **Vorzeichen** des
+Quadraturfehlers haengt an der Phasenambiguitaet (Abschnitt 6) und kann
+kippen; die Betraege sind zuverlaessig.
+
+**Grenzen:** das Verfahren braucht ein proper Signal (bei BPSK nicht
+bestimmbar - `iqImbalanceValid = false`), mindestens 64 Symbole und gutes
+SNR; die Genauigkeit skaliert mit `1/sqrt(N)`. Das Vorzeichen von
+`iqQuadratureErrorDeg` folgt der verwendeten Phasenausrichtung
+(Ambiguitaet, Abschnitt 6). Die Werte werden **nicht kompensiert** - die
+Entscheidungen sind gegen kleine Fehler unempfindlich.
+
+`dcOffsetNorm` misst den Gleichanteil des **rohen** Pulsfensters (nicht des
+bandgefilterten Slices): ein Geraete-Offset erscheint dort als
+Gleichanteil, waehrend der Puls selbst im Slice auf 0 Hz liegt.
+
+---
+
+## 8. Grenzen (bewusst, dokumentiert)
+
+1. **Rand-Symbole.** Das Analysefenster endet am Puls-Support (25 % der
+   Huellkurve). Am Anfang und Ende fehlen die Flanken der
+   RRC-Impulsantwort des jeweiligen Nachbarsymbols; diese
+   Intersymbolinterferenz ist aus dem Slice nicht rekonstruierbar. Bei
+   QAM256 sind deshalb typischerweise das erste und die letzten beiden
+   Symbole fehlerhaft, bei QPSK/QAM16 selten. Loesung: die ersten und
+   letzten 2-3 Symbole verwerfen (wie in der Testsuite, `kGuardSym = 3`).
+   Ein weiteres Pulsfenster hilft nicht (nachgemessen: +0.2 dB EVM, aber
+   mehr Rauschen).
+2. **QAM256 braucht SNR.** Der Abstand benachbarter Punkte ist
+   `2*sqrt(3/(2*(M-1)))` = 0.153 fuer M = 256; bei 30 dB MER (3.2 % EVM)
+   plus der systematischen EVM-Untergrenze von ~3 % bleibt wenig Marge.
+   Empfehlung: QAM256 erst ab ~30 dB SNR demodulieren (die Klassifikation
+   selbst ist ab ~20 dB stabil).
+3. **Sehr kurze Pulse.** Symbolrate aus der zyklischen Linie braucht
+   Symbole: ab ~30 Symbolen ist sie besser als 1 %, bei ~120 Samples
+   (wenige Symbole) koennen es mehrere Prozent sein - die
+   Symbolpositionen driften dann ueber den Puls. Fuer solche Bursts
+   `ClassifierConfig::shortPulseProfile()` verwenden und die
+   Pulslaenge im Auge behalten (Test 20).
+4. **OFDM ohne Bits.** Subtraeger-Beladung und Pilotmuster sind aus einem
+   Puls allein nicht bestimmbar; geliefert werden N, G, Symbolperiode und
+   Subtraegerabstand.
+5. **CW/Chirp/Radar-Codes ohne Bits.** Diese Arten haben keine
+   bitdefinierte Modulation; `demodulate` liefert `valid == false`.
+   Parameter (Frequenz, Phase, Hub, Code-Phasen) gibt es vollstaendig.
+6. **Kein Entzerrer.** Es gibt keinen Kanalentzerrer (nur die
+   matched-filter-basierte Skalierung). Frequenzselektiver Schwund
+   innerhalb des Pulses verzerrt die Konstellation; die robuste
+   Nachregelung faengt langsame Amplituden-/Phasendrift ab, keine
+   Mehrwegeausbreitung.
+7. **Rolloff nur als Schranke.** `excessBandwidth = bw/Rs - 1` ist eine
+   obere Schranke (die detektierte Bandbreite enthaelt Masken-Waechter);
+   der tatsaechliche RRC-Rolloff wird nicht geschaetzt. Die
+   matched-Filter-Formung nutzt `ClassifierConfig::mfAlpha`.
+8. **`snrDb` ist der Detektions-SNR.** Er stammt aus dem Band-/Rauschboden-
+   Verhaeltnis und kann (z. B. bei OFDM mit vollem Band) sehr gross werden.
+   Der belastbare Qualitaetswert fuer PSK/QAM ist `merDb`/`snrSymbolDb`.
+
+---
+
+## 9. Typische Fehlerbilder und Abhilfe
+
+| Symptom | Ursache | Abhilfe |
+|---|---|---|
+| `pm.valid == false` bei PSK/QAM | Puls zu kurz (`n < minAnalyzeLen`), keine Ratenlinie, zu wenig Symbole | `shortPulseProfile()`, laengeren Puls analysieren |
+| `dm.symbolIndex` konstant/duenn | falsche Symbolrate (sehr kurzer Puls) oder Puls falsch klassifiziert | `PulseResult` pruefen, laengeren Puls verwenden |
+| EVM ~30-50 % bei QAM | Grossphase nicht gefunden (z. B. Puls zu kurz fuer das Potenzgesetz) | laengere Pulse, `maxIterations` erhoehen |
+| Bits systematisch invertiert/permutiert | Phasenambiguitaet | `DemodOptions::ambiguityIndex` (Abschnitt 6) |
+| `barker.valid == false` | Barker-Matched-Filter (eigene API) grenzwertig | Parameter/Demodulation nutzen - sie haengen nicht davon ab |
+| EVM 100 %+ | Demodulation auf falscher Modulationsart (Stufe 2 falsch) | Klassifikation pruefen (`confidence`, `MODULATIONEN.md`) |
+
+---
+
+## 10. Tests
+
+Die Szenarien 28 und 29 in `tests/test_main.cpp` pruefen:
+
+* Parameter (Ordnung, Symboltakt, Traeger, Symbolzahl) und Symbole/Bits
+  gegen die **gesendete** Folge - mit einer vom Test unabhaengig
+  implementierten Gray-Referenz, d. h. auch die Bit-Zuordnung selbst wird
+  geprueft.
+* Robustheit: Pegel 1e-3/1e3, konstante Phase, Resttraeger, Oversampling
+  4/16, negative Frequenzlage, 15 dB, Fading, NaN-Dropout.
+* FSK2-Bits, Barker-Chips, CW-, OFDM-, Chirp- und Frank-Parameter,
+  `analyzeAll`, Nullzeiger/`Unknown`/float-Pfad.
+
+Ausfuehren:
+
+    cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
+    ./build/iqclassify_tests
+
+Die Ausgabe enthaelt je Fall die gemessenen Werte (sps, Traeger, Traeger-
+fehler, Symbolzahl, Fehler, EVM, MER), so dass Abweichungen sofort
+erkennbar sind.
