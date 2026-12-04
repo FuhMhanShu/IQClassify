@@ -390,6 +390,61 @@ std::vector<cd> genOfdm(std::mt19937& rng, int nfft, int cp, int nsym,
     return acc;
 }
 
+std::vector<cd> genOfdmOrder(std::mt19937& rng, int nfft, int cp, int nsym,
+                             double load, int order,
+                             std::vector<cd>& outPoints,
+                             std::vector<int>* outBins) {
+    outPoints.clear();
+    if (outBins) outBins->clear();
+    int nact = std::max(16, static_cast<int>(nfft * load));
+    if (nact % 2) ++nact;
+    const int half = nact / 2;
+    const int side =
+        order >= 16
+            ? static_cast<int>(std::lround(std::sqrt(static_cast<double>(order))))
+            : 0;
+    const double scale =
+        side >= 4
+            ? std::sqrt(3.0 / (2.0 * (static_cast<double>(side * side) - 1.0)))
+            : 1.0;
+    std::vector<int> bins;
+    for (int k = -half; k <= half; ++k)
+        if (k != 0) bins.push_back(k);
+    if (outBins) *outBins = bins;
+    std::uniform_int_distribution<int> pick4(0, 3);
+    std::uniform_int_distribution<int> pickSide(0, side > 0 ? side - 1 : 0);
+    std::vector<cd> acc;
+    acc.reserve(static_cast<std::size_t>(nsym * (nfft + cp)));
+    for (int s = 0; s < nsym; ++s) {
+        std::vector<cd> x(static_cast<std::size_t>(nfft), cd(0.0, 0.0));
+        for (const int k : bins) {
+            cd point(1.0, 0.0);
+            if (order <= 4) {
+                const int idx = pick4(rng);
+                const double a =
+                    kPi / 4.0 + kPi / 2.0 * static_cast<double>(idx);
+                point = cd(std::cos(a), std::sin(a));
+            } else {
+                const int iI = pickSide(rng);
+                const int iQ = pickSide(rng);
+                point = cd(static_cast<double>(2 * iI - (side - 1)) * scale,
+                           static_cast<double>(2 * iQ - (side - 1)) * scale);
+            }
+            outPoints.push_back(point);
+            const int kk = ((k % nfft) + nfft) % nfft;
+            x[static_cast<std::size_t>(kk)] = point;
+        }
+        iqclassify::detail::fftInPlace(x, true);
+        const double p = meanPower(x);
+        const double sc = 1.0 / std::sqrt(p > 1e-30 ? p : 1e-30);
+        for (cd& v : x) v *= sc;
+        acc.insert(acc.end(), x.begin(), x.end());
+        acc.insert(acc.end(), x.begin(),
+                   x.begin() + static_cast<std::ptrdiff_t>(cp));
+    }
+    return acc;
+}
+
 std::vector<cd> addPhaseSlips(std::mt19937& rng, const std::vector<cd>& sig,
                               int count) {
     std::vector<cd> out = sig;

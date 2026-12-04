@@ -317,7 +317,8 @@ steht in [DEMODULATION.md](DEMODULATION.md).
     };
 
     struct DemodOptions {
-        int ambiguityIndex = 0;       // 0..candidates-1
+        int ambiguityIndex = 0;       // 0..candidates-1 (OFDM: 8)
+        int ofdmSubcarrierOrder = 0;  // OFDM: 4/16/64, 0 = automatisch
         bool decisionDirected = true; // robuste Nachregelung
         int maxIterations = 5;
         double outlierRad = 0.45;     // Ausreisser-Mindestschwelle
@@ -334,7 +335,11 @@ steht in [DEMODULATION.md](DEMODULATION.md).
         double ambiguityStepRad;
         std::vector<std::complex<double>> symbols;    // entzerrt (Leistung 1)
         std::vector<std::complex<double>> decisions;  // ideale Punkte
-        std::vector<int> symbolIndex;                 // Gray-Index je Symbol
+        std::vector<int> symbolIndex;
+        std::vector<int> subcarrierIndex;   // OFDM: Traeger je Symbol
+        std::size_t fftSize, cpLen;         // OFDM: N, G
+        std::size_t numSubcarriers;         // OFDM: belegte Traeger
+        std::size_t numOfdmSymbols;         // OFDM: ausgewertete Symbole                 // Gray-Index je Symbol
         std::vector<std::uint8_t> bits;               // MSB zuerst, Gray
         std::vector<double> symbolFreqs;              // FSK2
         std::vector<int> fskTone;                     // FSK2

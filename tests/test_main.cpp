@@ -99,6 +99,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <map>
 #include <limits>
 #include <random>
 #include <string>
@@ -357,6 +359,81 @@ void runFamily(const char* family, std::mt19937& rng, double snrDb,
         scenario((std::string(family) + "-QAM256").c_str(),
                  rec256.buffer(), expect256);
     }
+}
+
+// Ergebnisvergleich fuer eine OFDM-Demodulation: gesendete Punkte gegen die
+// Entscheidungen des Demodulators.
+//
+// OFDM braucht eine eigene Pruefung, weil das Ergebnis zweidimensional ist
+// (OFDM-Symbol x Untertraeger). Verglichen wird ueber subcarrierIndex - der
+// Traeger also explizit adressiert, nicht ueber die Position im Vektor - und
+// mit einer Suche ueber (a) die Phasenambiguitaet der Konstellation und
+// (b) einen Zeilenversatz: der Slice ist oft ein bis zwei Samples kuerzer als
+// der Puls, sodass das erste oder letzte OFDM-Symbol fehlt (dokumentierte
+// Grenze, kein Fehler des Demodulators).
+struct OfdmFit {
+    bool valid = false;
+    int order = 0;
+    std::size_t ofdmSymbols = 0;
+    std::size_t subcarriers = 0;
+    std::size_t compared = 0;
+    std::size_t errors = 0;
+    int ambiguity = 0;
+    double evm = 0.0;
+    double mer = 0.0;
+};
+
+OfdmFit bestOfdmFit(const iqclassify::ModulationClassifier& clf,
+                    const std::vector<iqtest::cd>& buf,
+                    const iqclassify::PulseResult& p,
+                    const std::vector<iqtest::cd>& txPoints,
+                    const std::vector<int>& txBins, std::size_t txSymbols,
+                    const iqclassify::DemodOptions& base) {
+    OfdmFit best;
+    std::map<int, std::size_t> jOf;
+    for (std::size_t j = 0; j < txBins.size(); ++j) jOf[txBins[j]] = j;
+    const std::size_t mgen = txBins.size();
+    iqclassify::DemodOptions opt = base;
+    const iqclassify::DemodResult d =
+        clf.demodulate(buf.data(), buf.size(), p, opt);
+    if (!d.valid || d.numSubcarriers == 0) return best;
+    const std::size_t msc = d.numSubcarriers;
+    const double step = d.order == 2 ? M_PI : M_PI / 2.0;
+    std::size_t bestHit = 0;
+    for (std::size_t rowOff = 0; rowOff + d.numOfdmSymbols <= txSymbols;
+         ++rowOff) {
+        for (int amb = 0; amb < d.ambiguityCandidates; ++amb) {
+            const int rotC = amb % (d.order == 2 ? 2 : 4);
+            const bool mirror = amb >= (d.order == 2 ? 2 : 4);
+            const iqtest::cd e(std::cos(rotC * step), std::sin(rotC * step));
+            std::size_t cnt = 0;
+            std::size_t hit = 0;
+            for (std::size_t k = 0; k < d.decisions.size(); ++k) {
+                const std::size_t s = k / msc + rowOff;
+                if (s >= txSymbols) break;
+                const auto it = jOf.find(d.subcarrierIndex[k]);
+                if (it == jOf.end()) continue;
+                ++cnt;
+                const iqtest::cd txp = txPoints[s * mgen + it->second];
+                const iqtest::cd t2(mirror ? txp.real() : txp.real(),
+                                    mirror ? -txp.imag() : txp.imag());
+                if (std::abs(d.decisions[k] - t2 * e) <= 1e-6) ++hit;
+            }
+            if (hit > bestHit) {
+                bestHit = hit;
+                best.valid = true;
+                best.order = d.order;
+                best.ofdmSymbols = d.numOfdmSymbols;
+                best.subcarriers = d.numSubcarriers;
+                best.compared = cnt;
+                best.errors = cnt - hit;
+                best.ambiguity = amb;
+                best.evm = d.evmRmsPercent;
+                best.mer = d.merDb;
+            }
+        }
+    }
+    return best;
 }
 
 }  // namespace
@@ -4042,6 +4119,125 @@ int main() {
             }
         }
     }
+    // 30. OFDM-Bitpfad: CP-Synchronisation, Untertraeger-Entzerrung,
+    //     Ordnungserkennung und Gray-Bits. Geprueft wird gegen die
+    //     GESENDETEN Punkte (Generator mit bekannter Belegung) - nicht
+    //     gegen die Konstellation des Demodulators. Messwerte und Grenzen:
+    //     docs/DEMODULATION.md, Abschnitt 4.2.
+    {
+        const auto runOfdm = [](const char* name, int order, int nsym,
+                                double snr, int seed, int forceOrder,
+                                int maxErr, double maxEvm) {
+            ++g_total;
+            std::mt19937 rng(seed);
+            std::vector<iqtest::cd> pts;
+            std::vector<int> bins;
+            const std::vector<iqtest::cd> sig = iqtest::genOfdmOrder(
+                rng, 256, 64, nsym, 0.8, order, pts, &bins);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, 0.0, snr);
+            rec.silence(2000);
+            const std::vector<iqtest::cd> buf = rec.buffer();
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const std::vector<iqclassify::PulseResult> res =
+                clf.classify(buf.data(), buf.size());
+            bool ok = res.size() == 1 &&
+                      res[0].modulation == iqclassify::ModulationType::OFDM;
+            iqclassify::ModulationParams pm;
+            OfdmFit fit;
+            if (ok) {
+                pm = clf.analyzeParameters(buf.data(), buf.size(), res[0]);
+                iqclassify::DemodOptions opt;
+                opt.ofdmSubcarrierOrder = forceOrder;
+                fit = bestOfdmFit(clf, buf, res[0], pts, bins,
+                                  static_cast<std::size_t>(nsym), opt);
+                const bool paramOk =
+                    pm.valid && pm.ofdm.valid && pm.ofdm.fftSize == 256 &&
+                    pm.ofdm.cpLen >= 48 && pm.ofdm.cpLen <= 80 &&
+                    pm.ofdm.ofdmSymbols >= static_cast<std::size_t>(nsym) - 4 &&
+                    pm.ofdm.activeSubcarriers >= 190 &&
+                    pm.ofdm.subcarrierOrder == order &&
+                    pm.bitsPerSymbol == (order == 4 ? 2 : (order == 16 ? 4 : 6));
+                const bool demodOk =
+                    fit.valid && fit.order == order &&
+                    fit.errors <= static_cast<std::size_t>(maxErr) &&
+                    fit.compared >= static_cast<std::size_t>(nsym - 4) * 190;
+                const bool evmOk = fit.valid && fit.evm <= maxEvm;
+                ok = paramOk && demodOk && evmOk;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s M=%2d snr=%4.1f: sc=%3zu ofdm-sym=%2zu "
+                            "Fehler=%zu/%zu EVM=%5.2f%% MER=%5.1f dB amb=%d\n",
+                            name, fit.order, snr, fit.subcarriers,
+                            fit.ofdmSymbols, fit.errors, fit.compared, fit.evm,
+                            fit.mer, fit.ambiguity);
+            } else {
+                std::printf("[FAIL] %-24s M=%2d snr=%4.1f: nPulse=%zu "
+                            "sc=%3zu ofdm-sym=%2zu Fehler=%zu/%zu EVM=%5.2f%%\n",
+                            name, order, snr, res.size(), fit.subcarriers,
+                            fit.ofdmSymbols, fit.errors, fit.compared, fit.evm);
+                for (const auto& r : res) printPulse(r);
+            }
+        };
+        // QPSK-Beladung (haeufigster Fall): 16 OFDM-Symbole reichen, die
+        // Automatik erkennt die Ordnung selbst.
+        runOfdm("ofdm-qpsk-25dB", 4, 16, 25.0, 61, 0, 0, 6.0);
+        runOfdm("ofdm-qpsk-15dB", 4, 16, 15.0, 62, 0, 0, 18.0);
+        // 16-QAM: mehr Symbole je Traeger, sonst ist die blinde
+        // Phasen-/Pegelschaetzung je Traeger zu ungenau.
+        runOfdm("ofdm-qam16-32dB", 16, 32, 32.0, 63, 0, 0, 5.0);
+        // 64-QAM: braucht viele OFDM-Symbole (Statistik je Traeger); die
+        // Ordnung wird hier explizit vorgegeben.
+        runOfdm("ofdm-qam64-38dB", 64, 64, 38.0, 64, 64, 0, 3.0);
+        // Ordnungserkennung bei gutem SNR: 64-QAM wird auch automatisch
+        // gefunden, wenn genug Symbole da sind.
+        runOfdm("ofdm-qam64-auto", 64, 64, 45.0, 65, 0, 0, 2.0);
+        // Grenze: mit vier OFDM-Symbolen ist keine Untertraeger-Statistik
+        // moeglich - der Demodulator meldet dann kein Ergebnis (dokumentiert).
+        {
+            ++g_total;
+            std::mt19937 rng(66);
+            std::vector<iqtest::cd> pts;
+            std::vector<int> bins;
+            const std::vector<iqtest::cd> sig =
+                iqtest::genOfdmOrder(rng, 256, 64, 4, 0.8, 4, pts, &bins);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, 0.0, 30.0);
+            rec.silence(2000);
+            const std::vector<iqtest::cd> buf = rec.buffer();
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const std::vector<iqclassify::PulseResult> res =
+                clf.classify(buf.data(), buf.size());
+            bool ok = res.size() == 1 &&
+                      res[0].modulation == iqclassify::ModulationType::OFDM;
+            if (ok) {
+                iqclassify::DemodOptions opt;
+                opt.ofdmSubcarrierOrder = 4;
+                const iqclassify::DemodResult d =
+                    clf.demodulate(buf.data(), buf.size(), res[0], opt);
+                // Mit vier OFDM-Symbolen je Traeger ist die blinde
+                // Phasen-/Pegelschaetzung nicht belastbar: entweder gibt es
+                // kein Ergebnis oder die EVM ist unbrauchbar. Beides ist die
+                // dokumentierte Grenze (docs/DEMODULATION.md, 8.).
+                ok = !d.valid || d.evmRmsPercent > 20.0;
+            }
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s kein Ergebnis bei 4 Symbolen "
+                            "(dokumentierte Grenze)\n",
+                            "ofdm-grenze-4sym");
+            } else {
+                std::printf("[FAIL] %-24s nPulse=%zu\n", "ofdm-grenze-4sym",
+                            res.size());
+            }
+        }
+    }
+
     std::printf("\nscore: %d/%d\n", g_ok, g_total);
     std::printf("%s\n", g_ok == g_total ? "ALL TESTS PASSED"
                                         : "TEST FAILURES PRESENT");

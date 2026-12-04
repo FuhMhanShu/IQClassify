@@ -92,6 +92,25 @@ std::vector<cd> applyEnv(const std::vector<cd>& sig, int mode, double depth,
 std::vector<cd> genOfdm(std::mt19937& rng, int nfft, int cp, int nsym,
                         double load = 1.0);
 
+// OFDM mit BEKANNTER Untertraegerbelegung - Gegenstueck zur Demodulation.
+//
+// order ist die Konstellationsordnung je Untertraeger (4, 16 oder 64) in
+// denselben Konventionen wie src/Demodulator.cpp:
+//   order 4:     Punkt e^(j*(pi/4 + index*pi/2))  (OFDM-QPSK auf der Diagonale)
+//   order 16/64: quadratisches Gitter, index = iI*side + iQ, side = sqrt(order),
+//                Punkt = scale*((2iI-side+1) + j*(2iQ-side+1)),
+//                scale = sqrt(3/(2*(side^2-1))) (mittlere Leistung 1).
+//
+// outPoints erhaelt die idealen Punkte in der Reihenfolge der Symbole im
+// Demodulationsergebnis (OFDM-Symbol fuer OFDM-Symbol, Untertraeger
+// aufsteigend), outBins optional die belegten Untertraeger
+// (vorzeichenbehaftet, aufsteigend). Damit kann ein Test die empfangenen
+// Entscheidungen gegen die gesendeten Punkte pruefen.
+std::vector<cd> genOfdmOrder(std::mt19937& rng, int nfft, int cp, int nsym,
+                             double load, int order,
+                             std::vector<cd>& outPoints,
+                             std::vector<int>* outBins = nullptr);
+
 // ---- Stoerungen auf einem Puls (fuer die Robustheitstests) -------------
 //
 // Alle Helfer arbeiten auf dem bereits geformten Puls und sind so gebaut,
