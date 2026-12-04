@@ -2594,22 +2594,37 @@ int main() {
             if (ok) {
                 const auto pm = clf.analyzeParameters(
                     rec.buffer().data(), rec.buffer().size(), res[0]);
-                const auto d = clf.demodulate(rec.buffer().data(),
-                                              rec.buffer().size(), res[0]);
                 sps = pm.sps;
                 len = pm.barker.length;
                 // Die codebezogene Analyse (analyzeBarker) ist ein eigener
                 // Matched-Filter-Test und kann in Grenzfaellen scheitern;
                 // Parameter und Demodulation haengen nicht davon ab.
-                ok = pm.valid && d.valid && pm.order == 2 &&
-                     std::abs(pm.sps - 16.0) <= 1.5 && d.bitsPerSymbol == 1 &&
+                ok = pm.valid && pm.order == 2 &&
+                     std::abs(pm.sps - 16.0) <= 1.5 &&
                      (!pm.barker.valid || pm.barker.length == 13);
-                if (ok) {
+                // Die Chips sind BPSK-Symbole; die Phasenmehrdeutigkeit
+                // invertiert die gesamte Chipfolge. Welcher Kandidat der
+                // Voreinstellung entspricht, haengt von der Rundung der
+                // Grobphase ab und darf nicht als Plattformdetail in den
+                // Test eingehen - deshalb werden alle Kandidaten geprueft
+                // (wie in bestDemodFit fuer die linearen Fälle).
+                chipErr = 1 << 30;
+                const auto dDef = clf.demodulate(rec.buffer().data(),
+                                                 rec.buffer().size(), res[0]);
+                ok = dDef.valid && dDef.bitsPerSymbol == 1;
+                const int ambMax =
+                    ok ? std::max(1, dDef.ambiguityCandidates) : 0;
+                for (int amb = 0; ok && amb < ambMax; ++amb) {
+                    iqclassify::DemodOptions o;
+                    o.ambiguityIndex = amb;
+                    const auto d = clf.demodulate(rec.buffer().data(),
+                                                  rec.buffer().size(), res[0],
+                                                  o);
+                    if (!d.valid || d.bitsPerSymbol != 1) continue;
                     const std::vector<int>& b = iqtest::barkerSeq(13);
                     std::vector<int> chips;
                     for (int r = 0; r < 4; ++r)
                         for (int v : b) chips.push_back(v > 0 ? 0 : 1);
-                    chipErr = 1 << 30;
                     for (int shift = -12; shift <= 12; ++shift) {
                         int e = 0;
                         int c = 0;
@@ -2629,8 +2644,8 @@ int main() {
                             chipCount = c;
                         }
                     }
-                    ok = chipErr <= 2 && chipCount >= 30;
                 }
+                if (ok) ok = chipErr <= 2 && chipCount >= 30;
             }
             if (ok) {
                 ++g_ok;

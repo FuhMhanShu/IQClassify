@@ -337,6 +337,17 @@ const auto dm = clf.demodulateF(iq.data(), iq.size(), p, opt);
 `carrierPhaseAtStart` bezieht sich auf die gewaehlte Ausrichtung, d. h.
 `bits`/`symbolIndex` und `carrierPhaseAtStart` sind konsistent.
 
+Die Grobphase ist eine *statistische* Schaetzung. Bei kurzen Pulsen, hohem
+Rauschen oder Grenzfaellen der Symbolrate liegen die Fit-Scores zweier
+Kandidaten dicht beieinander, und die Auswahl des Voreinstellungs-Kandidaten
+(`ambiguityIndex = 0`) kann dann zwischen Rechnern/Libm-Versionen kippen. Das
+ist kein Fehler, sondern die physikalische Ambiguitaet selbst: der Empfaenger
+soll **alle** `ambiguityCandidates` durchprobieren und den plausibelsten
+behalten (Praeambel, CRC, Codekorrelation). Genau so arbeitet der Testtreiber
+(`bestDemodFit` fuer die linearen Faelle, Kandidatenschleife fuer die
+Barker-Chips) - ein Test darf nie unterstellen, dass Kandidat 0 der richtige
+ist.
+
 Weitere Optionen:
 
 | Option | Default | Wirkung |
