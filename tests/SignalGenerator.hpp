@@ -111,6 +111,21 @@ std::vector<cd> genOfdmOrder(std::mt19937& rng, int nfft, int cp, int nsym,
                              std::vector<cd>& outPoints,
                              std::vector<int>* outBins = nullptr);
 
+// Einschwingphase (Settling) am Pulsanfang - der Praxisfall.
+//
+// Ein realer Puls beginnt nicht mit Nutzdaten: AGC und Filtergruppe schwingen
+// ein (Amplitude), und der Synthesizer laeuft noch (Resttraeger klingt ab).
+// settleSymbols Symbole lang wird deshalb
+//   * die Amplitude von (1 - depth) linear auf 1 hochgezogen und
+//   * ein Resttraeger fSettleNorm mit exponentiell abklingender Zeitkonstante
+//     tauSymbols Symbolen aufgepraegt (Phasen-Settling).
+// depth = 0.8 bedeutet also -14 dB Pegel im ersten Symbol, ansteigend.
+// Alle anderen Parameter bleiben unveraendert, damit die Symbole ab dem Ende
+// der Einschwingphase exakt die gesendeten sind.
+std::vector<cd> applyTransient(const std::vector<cd>& sig, int sps,
+                               int settleSymbols, double depth,
+                               double fSettleNorm, double tauSymbols);
+
 // ---- Stoerungen auf einem Puls (fuer die Robustheitstests) -------------
 //
 // Alle Helfer arbeiten auf dem bereits geformten Puls und sind so gebaut,

@@ -16,8 +16,11 @@
 //      frequenz, Resttraeger (Median der f_inst).
 //   3. Symboltakt batchweise schaetzen (detail::estimateSymbolsRobust:
 //      Ratenlinie im zyklischen Spektrum der Huellkurvenleistung +
-//      Augenoeffnung). Kein PLL, kein Clock-Synchronizer -> kein
-//      Einschwingvorgang, die Symbole am Pulsanfang sind sofort gueltig.
+//      Augenoeffnung). Kein PLL, kein Clock-Synchronizer -> die Schaetzung
+//      hat keinen eigenen Einschwingvorgang, die Symbole am Pulsanfang sind
+//      sofort gueltig. Die Einschwingphase des SIGNALS (AGC, Filtergruppe,
+//      Synthesizer) wird am Pulsanfang erkannt und verworfen
+//      (transientSymbols, siehe Abschnitt "Einschwingphase" unten).
 //   4. Symbole mit einem Empfangs-Root-Raised-Cosine abtasten.
 //   5. Resttraeger aus dem z^4-Spektrum grob schaetzen und entfernen.
 //   6. Phasenambiguitaet der Konstellation durch Ausprobieren der
@@ -978,7 +981,7 @@ bool ofdmParams(const std::vector<cd>& y, const ClassifierConfig& cfg,
 // sondern ein zweidimensionales Raster: je OFDM-Symbol (Zeit) und
 // Untertraeger (Frequenz) ein Konstellationspunkt. Die Empfangskette ist
 // hier batchweise gerechnet - dieselbe Philosophie wie bei den linearen
-// Arten (kein PLL, kein Einschwingvorgang):
+// Arten (kein PLL, kein Einschwingvorgang der Schaetzung):
 //
 //   1. Slice. Fuer OFDM wird der Puls UNGEFILTERT ausgeschnitten
 //      (rawPulseSlice). Die Bandmaske von extractPulse ist eine
@@ -1349,6 +1352,14 @@ OfdmGrid ofdmDecide(const std::vector<cd>& z, std::size_t S, std::size_t m,
     return g;
 }
 
+// Einschwingphase (Settling): Implementierung im Abschnitt "Einschwingphase
+// (Settling) am Pulsanfang" weiter unten - hier nur die Vorausdeklaration,
+// weil ofdmSync die Zeilen bereits am Anfang verwerfen muss.
+std::size_t settleSymbolCount(const std::vector<double>& pw);
+std::vector<double> ofdmRowPowers(const std::vector<cd>& y,
+                                  const std::vector<std::size_t>& starts,
+                                  std::size_t nfft);
+
 // Ergebnis der OFDM-Demodulation.
 struct OfdmSync {
     bool valid = false;
@@ -1358,6 +1369,8 @@ struct OfdmSync {
     std::size_t period = 0;
     std::size_t off = 0;
     std::size_t numSymbols = 0;
+    // Verworfene Einschwingzeilen am Anfang (ganze OFDM-Symbole).
+    std::size_t transientRows = 0;
     std::vector<int> bins;
     std::vector<int> binOf;
     std::vector<cd> symbols;
@@ -1389,9 +1402,33 @@ OfdmSync ofdmSync(const std::vector<cd>& y, const ClassifierConfig& cfg,
     const std::size_t P = N + G;
     if (y.size() < 2 * N) return r;
 
-    const std::vector<std::size_t> starts = ofdmSymbolOffsets(y, N, G, P);
-    const std::size_t S = starts.size();
+    std::vector<std::size_t> starts = ofdmSymbolOffsets(y, N, G, P);
+    std::size_t S = starts.size();
     if (S < 2) return r;
+
+    // ---- Einschwingphase am Pulsanfang
+    //
+    // Ein realer Puls schwingt ein (AGC, Filtergruppe, Synthesizer), bevor er
+    // Nutzdaten traegt. Bei OFDM schalten alle Untertraeger gemeinsam, die
+    // Einschwingphase ist deshalb eine ganze Zahl von OFDM-Symbolen ("Zeilen")
+    // - verworfen wird zeilenweise. Gemessen wird die Energie des Nutzteils
+    // im Zeitbereich (ofdmRowPowers), also VOR jeder Entzerrung: ofdmDecide
+    // regelt die Verstaerkung je Zeile nach und wuerde den Einbruch sonst
+    // herausrechnen. Wichtig ist das auch fuer die Ordnungssuche weiter unten -
+    // eine mitverrechnete Einschwingphase hebt die EVM so weit an, dass QPSK
+    // als 16-QAM "erklaert" wird (gemessen: eine Rampe ueber vier Zeilen bei
+    // 25 dB ergab Ordnung 16 statt 4 und damit lauter falsche Bits).
+    if (opts.detectTransient) {
+        const std::size_t k0 =
+            settleSymbolCount(ofdmRowPowers(y, starts, N));
+        if (k0 > 0 && k0 < S) {
+            starts.erase(starts.begin(),
+                         starts.begin() + static_cast<std::ptrdiff_t>(k0));
+            S = starts.size();
+            r.transientRows = k0;
+            if (S < 2) return r;
+        }
+    }
 
     // ---- Spektren der OFDM-Symbole (CP entfernt)
     std::vector<cd> Y(S * N);
@@ -1628,6 +1665,187 @@ void windowLevel(const std::complex<double>* iq, std::size_t n,
     *dcNorm = rms > 1e-30 ? std::abs(m) / rms : 0.0;
 }
 
+// ---------------------------------------------------------------------------
+// Einschwingphase (Settling) am Pulsanfang
+// ---------------------------------------------------------------------------
+// Ein realer Puls beginnt nicht mit Nutzdaten: AGC, Filtergruppe und
+// Synthesizer/PLL schwingen ein. In dieser Zeit ist die Huellkurve kleiner
+// (AGC-Regelung), die Frequenz laeuft noch (abklingender Resttraeger), und
+// die ersten Symbole sind nicht entscheidbar. Diese Annahme ist die
+// Voreinstellung des Demodulators: die Einschwingphase gehoert zum Puls,
+// aber nicht zum Nutzsignal. Die betroffenen Symbole werden deshalb nicht
+// geliefert, sondern in DemodResult::transientSymbols gezaehlt; die
+// gelieferten Symbole/Bits beginnen am ersten eingeschwungenen Symbol.
+// Es ist dieselbe Aussage in ModulationParams::transientSymbols, damit
+// Parameter und Demodulation nie widersprechen.
+//
+// Gemessen wird die mittlere Leistung je Symbolintervall des Slices, also die
+// Huellkurve - nicht etwa die entschiedenen Symbole. Das ist Absicht: eine
+// Entscheidung setzt einen korrekten Pegel schon voraus, und bei QAM haengt
+// die Symbolleistung vom gesendeten Punkt ab (16-QAM: innen 0.2, aussen 1.8).
+// Beides macht den Symbolbereich als Pegelmass unbrauchbar (gemessen: bei
+// 16-QAM mit einer Rampe ueber 14 Symbole lieferte die Verstaerkung gegen die
+// eigene Entscheidung am Anfang Werte von 0.6 bis 1.8, weil ein zu klein
+// empfangenes Symbol auf einen inneren Punkt entschieden wird).
+//
+// Die Huellkurve EINER linear geformten Konstellation schwankt je Symbol um
+// bis zu 50 % (die RRC-Form hat innerhalb eines Symbols Nulldurchgaenge, und
+// die Symbolgrenzen fallen nicht mit ihren Extrema zusammen). Deshalb wird
+// ueber drei Symbole geglaettet und die Entscheidung zusaetzlich gegen die
+// gemessene Schwankung abgesichert (siehe settleSymbolCount).
+//
+// Erster Schritt: mittlere Leistung je Symbolintervall (Gitter aus
+// Abtastphase und Symboltakt). Intervalle ausserhalb des Slices zaehlen nicht.
+std::vector<double> sliceRowPowers(const std::vector<cd>& y, double off,
+                                   double sps, std::size_t count) {
+    std::vector<double> pw(count, 0.0);
+    if (!(sps > 0.5)) return pw;
+    const double n = static_cast<double>(y.size());
+    for (std::size_t k = 0; k < count; ++k) {
+        const double p0 = off + static_cast<double>(k) * sps;
+        const double p1 = p0 + sps;
+        double acc = 0.0;
+        std::size_t cnt = 0;
+        for (double p = p0; p < p1; p += 1.0) {
+            const double ip = std::floor(p + 0.5);
+            if (ip < 0.0 || ip >= n) continue;
+            acc += std::norm(y[static_cast<std::size_t>(ip)]);
+            ++cnt;
+        }
+        pw[k] = cnt ? acc / static_cast<double>(cnt) : 0.0;
+    }
+    return pw;
+}
+
+// Mittlere Leistung je OFDM-Symbol im ZEITBEREICH (Nutzteil ohne CP).
+//
+// Fuer OFDM ist die Zeile das Analogon zum Symbol: alle Untertraeger eines
+// OFDM-Symbols schalten gemeinsam ein und aus. Wegen der vielen belegten
+// Untertraeger ist dieses Mass von selbst glatt (Schwankung im
+// Prozentbereich), anders als bei einer einzelnen linear geformten
+// Konstellation - die Glaettung in settleSymbolCount schadet hier nicht.
+std::vector<double> ofdmRowPowers(const std::vector<cd>& y,
+                                  const std::vector<std::size_t>& starts,
+                                  std::size_t nfft) {
+    std::vector<double> pw(starts.size(), 0.0);
+    if (nfft == 0) return pw;
+    for (std::size_t s = 0; s < starts.size(); ++s) {
+        const std::size_t p0 = starts[s];
+        if (p0 >= y.size()) break;
+        const std::size_t len = std::min(nfft, y.size() - p0);
+        double acc = 0.0;
+        for (std::size_t i = 0; i < len; ++i) acc += std::norm(y[p0 + i]);
+        pw[s] = len ? acc / static_cast<double>(len) : 0.0;
+    }
+    return pw;
+}
+
+// Entscheidet anhand der Leistungsfolge, wie viele Symbole am Pulsanfang zur
+// Einschwingphase gehoeren. Drei Bedingungen:
+//
+//  1. Glaettung ueber drei Symbole (gleitendes Mittel): nimmt die
+//     Datenabhaengigkeit der Huellkurve heraus, ohne die Flanke zu verwischen.
+//  2. Es muss ein Einbruch vorliegen, der GROESSER ist als die Schwankung des
+//     eingeschwungenen Teils: das Mittel der ersten m Symbole muss um mehr als
+//     max(25 % der Referenz, 3 sigma/sqrt(m)) unter der Referenz liegen
+//     (sigma = 1.4826*MAD der mittleren Haelfte, m = count/20, mindestens 2).
+//     Ein Puls, der auf vollem Pegel beginnt, wird damit NIE beschnitten.
+//     Ohne diesen Rauschbezug waere die Entscheidung bei einer einzelnen
+//     linearen Konstellation reines Wuerfeln (gemessen: ein fehlerfreier
+//     BPSK-Puls verlor mit einer festen Schwelle drei Symbole).
+//  3. Ab dem ersten Symbolpaar mit mindestens 90 % der Referenzleistung
+//     (-0.5 dB) gilt der Puls als eingeschwungen. Bewusst deutlich ueber
+//     "gerade eben entscheidbar" (das waeren ca. 50 %): ein Symbol knapp
+//     unter Vollpegel ist meist noch entscheidbar, aber bei hohen
+//     QAM-Ordnungen ruecken die Entscheidergrenzen sichtbar naeher, und die
+//     Einschwingphase soll gar nicht erst in die Bitfolge geraten.
+//
+// Referenz ist der Median der mittleren Haelfte (robust gegen Rand und gegen
+// die Einschwingphase selbst). Verworfen wird hoechstens ein Viertel des
+// Pulses: ein zu grosser Schnitt waere schlimmer als ein unsauberes erstes
+// Symbol, deshalb lieber gar nichts verwerfen.
+std::size_t settleSymbolCount(const std::vector<double>& pwIn) {
+    const std::size_t count = pwIn.size();
+    if (count < 6) return 0;
+    std::vector<double> pw(count, 0.0);
+    for (std::size_t k = 0; k < count; ++k) {
+        const std::size_t a = k > 0 ? k - 1 : 0;
+        const std::size_t b = k + 1 < count ? k + 1 : count - 1;
+        pw[k] = (pwIn[a] + pwIn[k] + pwIn[b]) / 3.0;
+    }
+    std::vector<double> mid;
+    const std::size_t lo = count / 4;
+    const std::size_t hi = count - count / 4;
+    for (std::size_t k = lo; k < hi; ++k) mid.push_back(pw[k]);
+    if (mid.size() < 3) return 0;
+    std::sort(mid.begin(), mid.end());
+    const double ref = mid[mid.size() / 2];
+    if (!(ref > 1e-30) || !std::isfinite(ref)) return 0;
+    // Bedingung 2: Einbruch gross genug?
+    const std::size_t m0 = count / 20;
+    const std::size_t m = std::max<std::size_t>(2, std::min<std::size_t>(8, m0));
+    double begin = 0.0;
+    for (std::size_t k = 0; k < m; ++k) begin += pw[k];
+    begin /= static_cast<double>(m);
+    std::vector<double> dev(mid.size());
+    for (std::size_t k = 0; k < mid.size(); ++k) dev[k] = std::fabs(mid[k] - ref);
+    std::sort(dev.begin(), dev.end());
+    const double sigma = 1.4826 * dev[dev.size() / 2];
+    const double margin =
+        std::max(0.25 * ref, 3.0 * sigma / std::sqrt(static_cast<double>(m)));
+    if (!(ref - begin > margin)) return 0;
+    // Bedingung 3: erstes Symbolpaar auf Einschwingpegel
+    const double thr = 0.9 * ref;
+    std::size_t k0 = 0;
+    for (std::size_t k = 0; k + 1 < count; ++k) {
+        if (pw[k] >= thr && pw[k + 1] >= thr) {
+            k0 = k;
+            break;
+        }
+    }
+    if (k0 > count / 4) return 0;
+    return k0;
+}
+
+// Verwirft die Einschwingphase aus einem Demodulationsergebnis und setzt die
+// Meldefelder. Die Qualitaetsmasse werden dabei auf den NUTZDATEN neu
+// berechnet (die Einschwingphase soll die EVM nicht verfaelschen).
+void trimTransient(DemodResult& r, std::size_t k) {
+    if (k == 0) return;
+    if (k >= r.symbols.size()) return;
+    r.transientSymbols = k;
+    r.transientSamples = static_cast<std::size_t>(
+        std::lround(static_cast<double>(k) * (r.sps > 0.0 ? r.sps : 0.0)));
+    r.symbols.erase(r.symbols.begin(),
+                    r.symbols.begin() + static_cast<std::ptrdiff_t>(k));
+    if (r.decisions.size() >= k)
+        r.decisions.erase(r.decisions.begin(),
+                          r.decisions.begin() + static_cast<std::ptrdiff_t>(k));
+    if (r.symbolIndex.size() >= k)
+        r.symbolIndex.erase(r.symbolIndex.begin(),
+                            r.symbolIndex.begin() + static_cast<std::ptrdiff_t>(k));
+    const std::size_t bs = static_cast<std::size_t>(
+        r.bitsPerSymbol > 0 ? r.bitsPerSymbol : 0);
+    if (bs > 0 && r.bits.size() >= k * bs)
+        r.bits.erase(r.bits.begin(),
+                     r.bits.begin() + static_cast<std::ptrdiff_t>(k * bs));
+    // EVM/MER auf den Nutzdaten neu rechnen (die Einschwingphase soll die
+    // Qualitaetsmasse nicht verfaelschen).
+    if (!r.symbols.empty() && r.decisions.size() == r.symbols.size()) {
+        double se = 0.0;
+        double sp = 0.0;
+        for (std::size_t i = 0; i < r.symbols.size(); ++i) {
+            se += std::norm(r.symbols[i] - r.decisions[i]);
+            sp += std::norm(r.decisions[i]);
+        }
+        const double evm = sp > 1e-30 ? std::sqrt(se / sp) : 0.0;
+        r.evmRmsPercent = 100.0 * evm;
+        r.merDb = evm > 1e-12 ? -20.0 * std::log10(evm) : 200.0;
+        r.snrEstDb = r.merDb;
+        r.confidence = clamp01(1.0 - evm);
+    }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -1673,6 +1891,10 @@ ModulationParams ModulationClassifier::analyzeParameters(
     r.snrSymbolDb = pulse.snrDb;
 
     const DemodOptions def;
+    // Einschwingphase (Settling) am Pulsanfang: Anzahl der Symbole, die vor
+    // dem ersten Nutz-Symbol liegen. Wird in den Zweigen gesetzt, die ein
+    // Amplitudenmass besitzen (Konstellationen und OFDM), und unten gemeldet.
+    std::size_t transSyms = 0;
 
     switch (pulse.modulation) {
         case ModulationType::Unmodulated: {
@@ -1728,6 +1950,7 @@ ModulationParams ModulationClassifier::analyzeParameters(
                     r.evmRmsPercent = 100.0 * s.evm;
                     r.merDb = s.merDb;
                     r.snrSymbolDb = s.merDb;
+                    transSyms = s.transientRows;
                 }
             }
             break;
@@ -1830,6 +2053,8 @@ ModulationParams ModulationClassifier::analyzeParameters(
                     r.iqQuadratureErrorDeg =
                         s.quadratureErrorRad * 180.0 / kPi;
                 }
+                transSyms = settleSymbolCount(
+                    sliceRowPowers(y, r.timingOffset, r.sps, r.numSymbols));
                 r.valid = true;
             }
             break;
@@ -1851,6 +2076,13 @@ ModulationParams ModulationClassifier::analyzeParameters(
         r.excessBandwidth = std::max(0.0, static_cast<double>(r.bandwidthNorm) /
                                               r.symbolRateNorm -
                                           1.0);
+    }
+    // Einschwingphase: derselbe Detektor wie in demodulate(), damit
+    // Parameter und Demodulation dieselbe Aussage machen.
+    if (r.valid && transSyms > 0 && r.sps > 0.0) {
+        r.transientSymbols = transSyms;
+        r.transientSamples = static_cast<std::size_t>(
+            std::lround(static_cast<double>(transSyms) * r.sps));
     }
     return r;
 }
@@ -1950,6 +2182,9 @@ DemodResult ModulationClassifier::demodulate(const std::complex<double>* iq,
         r.cpLen = s.cpLen;
         r.numSubcarriers = s.bins.size();
         r.numOfdmSymbols = s.numSymbols;
+        r.transientSymbols = s.transientRows;
+        r.transientSamples = static_cast<std::size_t>(
+            std::lround(static_cast<double>(s.transientRows) * r.sps));
         r.symbols = s.symbols;
         r.decisions = s.decisions;
         r.symbolIndex = s.index;
@@ -1964,6 +2199,8 @@ DemodResult ModulationClassifier::demodulate(const std::complex<double>* iq,
         r.merDb = s.merDb;
         r.snrEstDb = s.merDb;
         r.confidence = s.confidence;
+        // Die Einschwingphase hat ofdmSync bereits zeilenweise verworfen
+        // (siehe dort): die gelieferten Zeilen sind die eingeschwungenen.
         return r;
     }
 
@@ -1997,6 +2234,9 @@ DemodResult ModulationClassifier::demodulate(const std::complex<double>* iq,
         r.confidence = clamp01(1.0 -
                                (s.deviation > 1e-12 ? s.sigma / s.deviation
                                                     : 1.0));
+        // FSK2 hat eine konstante Huellkurve: eine Amplituden-Einschwingphase
+        // ist dort nicht messbar (die Information steckt in der Frequenz).
+        // Deshalb wird hier nichts verworfen - siehe docs/DEMODULATION.md.
         return r;
     }
 
@@ -2028,6 +2268,10 @@ DemodResult ModulationClassifier::demodulate(const std::complex<double>* iq,
     r.merDb = s.merDb;
     r.snrEstDb = s.merDb;
     r.confidence = s.confidence;
+    if (opts.detectTransient)
+        trimTransient(
+            r, settleSymbolCount(sliceRowPowers(y, r.timingOffset, r.sps,
+                                                r.symbols.size())));
     return r;
 }
 
@@ -2050,13 +2294,13 @@ std::string toString(const ModulationParams& p) {
     std::snprintf(
         buf, sizeof(buf),
         "%s valid=%d t=[%zu,+%zu) fc=%.6f ph0=%+.3f dF=%+.2e "
-        "sps=%.3f Rs=%.6f tau=%.2f M=%d bits/sym=%d sym=%zu "
+        "sps=%.3f Rs=%.6f tau=%.2f M=%d bits/sym=%d sym=%zu settle=%zu "
         "amp=%.4g (%.1f dB) bw=%.4f alpha=%.2f snr=%.1f dB "
         "evm=%.1f %% mer=%.1f dB dc=%.3f iq=%s%.2f dB/%.2f deg",
         toString(p.type), p.valid ? 1 : 0, p.startSample, p.numSamples,
         p.carrierFreqNorm, p.carrierPhaseAtStart, p.freqOffsetNorm, p.sps,
         p.symbolRateNorm, p.timingOffset, p.order, p.bitsPerSymbol,
-        p.numSymbols, p.amplitudeRms, p.powerDb,
+        p.numSymbols, p.transientSymbols, p.amplitudeRms, p.powerDb,
         static_cast<double>(p.bandwidthNorm), p.excessBandwidth, p.snrDb,
         p.evmRmsPercent, p.merDb, p.dcOffsetNorm,
         p.iqImbalanceValid ? "" : "n/a ", p.iqGainImbalanceDb,
@@ -2068,11 +2312,12 @@ std::string toString(const DemodResult& d) {
     char buf[768];
     std::snprintf(
         buf, sizeof(buf),
-        "%s valid=%d sps=%.3f Rs=%.6f tau=%.2f M=%d bits=%zu "
+        "%s valid=%d sps=%.3f Rs=%.6f tau=%.2f M=%d symsettle=%zu bits=%zu "
         "bits/sym=%d amb=%d/%d (%.3f rad) fc=%.6f ph0=%+.3f "
         "evm=%.1f %% mer=%.1f dB conf=%.2f",
         toString(d.type), d.valid ? 1 : 0, d.sps, d.symbolRateNorm,
-        d.timingOffset, d.order, d.bits.size(), d.bitsPerSymbol,
+        d.timingOffset, d.order, d.transientSymbols, d.bits.size(),
+        d.bitsPerSymbol,
         d.ambiguityIndex, d.ambiguityCandidates, d.ambiguityStepRad,
         d.carrierFreqNorm, d.carrierPhaseAtStart, d.evmRmsPercent, d.merDb,
         d.confidence);

@@ -445,6 +445,33 @@ std::vector<cd> genOfdmOrder(std::mt19937& rng, int nfft, int cp, int nsym,
     return acc;
 }
 
+std::vector<cd> applyTransient(const std::vector<cd>& sig, int sps,
+                               int settleSymbols, double depth,
+                               double fSettleNorm, double tauSymbols) {
+    std::vector<cd> out = sig;
+    if (out.empty() || sps <= 0) return out;
+    const double tSettle = static_cast<double>(settleSymbols) * sps;
+    const double tau = (tauSymbols > 0.0 ? tauSymbols : 1.0) *
+                       static_cast<double>(sps);
+    double phase = 0.0;
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const double t = static_cast<double>(i);
+        double amp = 1.0;
+        if (tSettle > 0.0 && t < tSettle) {
+            const double ramp = 1.0 - depth * (1.0 - t / tSettle);
+            amp = ramp;
+        }
+        if (fSettleNorm != 0.0) {
+            // abklingender Resttraeger: Frequenz f0*exp(-t/tau), integriert
+            phase += 2.0 * kPi * fSettleNorm * std::exp(-t / tau);
+            out[i] = out[i] * cd(std::cos(phase), std::sin(phase)) * amp;
+        } else {
+            out[i] = out[i] * amp;
+        }
+    }
+    return out;
+}
+
 std::vector<cd> addPhaseSlips(std::mt19937& rng, const std::vector<cd>& sig,
                               int count) {
     std::vector<cd> out = sig;

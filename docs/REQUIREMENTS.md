@@ -134,12 +134,21 @@ Auch Signale unterhalb von 6 dB SNR müssen erkannt werden, Ziel ~2 dB:
   `DemodOptions::ambiguityIndex`).
 - Robustheit: beliebige Amplitudenskalierung, Resttraeger, konstante Phase,
   Timingfehler, Ausreisser (Dropouts/Fading); keine Regelschleife, kein
-  Einschwingvorgang. Deterministisch.
+  eigener Einschwingvorgang. Deterministisch.
+- Einschwingphase: ein Puls laeuft am Anfang ein (AGC, Filtergruppe,
+  Synthesizer) und traegt erst dann Nutzdaten. Die betroffenen Symbole
+  werden erkannt und verworfen - gemeldet in
+  `ModulationParams::transientSymbols`/`DemodResult::transientSymbols`
+  (OFDM: ganze Zeilen), Bits beginnen am ersten eingeschwungenen Symbol.
+  Die Schwelle ist am Rauschen des eingeschwungenen Teils geeicht (saubere
+  Pulse werden nicht beschnitten), verworfen wird hoechstens ein Viertel des
+  Pulses; abschaltbar mit `DemodOptions::detectTransient`.
 - Grenzen (dokumentiert): Rand-Symbole durch die Pulsfensterung, OFDM ohne
   Bitausgabe, sehr kurze Pulse bei der Ratenschaetzung, QAM256 erst ab
   ~30 dB SNR. Details: docs/DEMODULATION.md.
-- Testsuite Szenarien 28/29/30 (Parameter, Symbole/Bits - auch OFDM - gegen die gesendete
-  Folge mit unabhaengiger Gray-Referenz, Robustheitsvarianten, IQ-Diagnose);
+- Testsuite Szenarien 28/29/30/31 (Parameter, Symbole/Bits - auch OFDM -
+  gegen die gesendete Folge mit unabhaengiger Gray-Referenz,
+  Robustheitsvarianten, IQ-Diagnose, Einschwingphase mit Gegenprobe);
   Testgeneratoren `iqtest::genPskSymbols`, `genQamSymbols`, `genFsk2Bits`
   liefern die gesendeten Indizes/Bits mit.
 

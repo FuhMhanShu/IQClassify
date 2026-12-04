@@ -57,13 +57,21 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
   OFDM-FFT-/CP-Laenge, Chirp-, Frank-, P-Code- und Barker-Parameter.
 - **Robuste Demodulatoren**: `demodulate` liefert fuer BPSK, QPSK,
   QAM16/64/256, FSK2, OFDM-Untertraeger und Barker-Codes entzerrte Symbole,
-  Konstellationsindizes und die Bits (Gray-codiert). Batchweise ohne
+  Konstellationsindizes und die Bits (Gray-codiert). Batchweise ohne eigenen
   Einschwingvorgang, robust gegen Amplitudenskalierung, Resttraeger,
   konstante Phase, Timingfehler und Ausreisser (Dropouts/Fading); die
   Phasenambiguitaet wird berichtet und ueber `DemodOptions::ambiguityIndex`
   aufgeloest; bei OFDM zusaetzlich die Orientierung der Frequenzachse
   (8 Kandidaten) und die Traegerordnung (`ofdmSubcarrierOrder`). Tutorial, Konventionen und Grenzen:
   [docs/DEMODULATION.md](docs/DEMODULATION.md).
+- **Einschwingphase wird erwartet und verworfen**: ein Puls laeuft am Anfang
+  ein (AGC, Filtergruppe, Synthesizer) und traegt erst danach Nutzdaten. Die
+  betroffenen Symbole werden nicht ausgegeben, sondern in
+  `transientSymbols`/`transientSamples` gemeldet (`ModulationParams` und
+  `DemodResult`), die Bits beginnen am ersten eingeschwungenen Symbol. Die
+  Erkennung ist am Rauschen des eingeschwungenen Teils geeicht - ein sauberer
+  Puls wird nie beschnitten (Messwerte: `docs/DEMODULATION.md`, Abschnitt
+  5.2; abschaltbar mit `DemodOptions::detectTransient`).
 - Analyse-API je Puls: `synchronizePsk` synchronisiert einen PSK-Puls
   phasenrichtig auf den Pulsanfang (Traegerfrequenz/-phase, Symboltakt,
   derotierte Symbole — Batch-Schaetzung, kein Einschwingvorgang),
@@ -72,7 +80,7 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
   Symbol-Schnittstelle fuer PSK und FSK2 bereit.
 - Klassenkapselung: eine Fassade (`ModulationClassifier`), alle
   Schwellwerte konfigurierbar (`ClassifierConfig`).
-- Deterministische Testsuite ohne externes Testframework: 449 Szenarien
+- Deterministische Testsuite ohne externes Testframework: 459 Szenarien
   (SNR-Raster, Oversampling, Frequenzlagen, Chirp-Varianten, Pulslaengen,
   Mehrpuls, Seed-Streuung, Radar-Codes, gestoerte Momentanfrequenz, stark
   gestoerte Pulse) plus Haertungsfaelle (Nullzeiger, leere und
@@ -142,7 +150,7 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 
 Einzeln:
 
-    ./build/iqclassify_tests      # Einzelfaelle (449 Szenarien)
+    ./build/iqclassify_tests      # Einzelfaelle (459 Szenarien)
     ./build/iqclassify_quality    # Szenarienmatrix (27 Familien, ~20 s)
 
 ## Bauen mit qmake
