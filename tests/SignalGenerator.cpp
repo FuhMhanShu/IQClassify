@@ -535,6 +535,11 @@ std::vector<cd> addFreqDips(std::mt19937& rng, const std::vector<cd>& sig,
 
 std::vector<cd> addPhaseNoise(std::mt19937& rng, const std::vector<cd>& sig,
                               double sigma) {
+    // std::normal_distribution verlangt sigma > 0 (libstdc++-Vorbedingung,
+    // mit _GLIBCXX_ASSERTIONS bzw. in Debug-Builds eine harte Assertion und
+    // damit ein Programmabbruch). sigma == 0 heisst "keine Stoerung" und wird
+    // deshalb als Identitaet behandelt.
+    if (!(sigma > 0.0)) return sig;
     std::normal_distribution<double> g(0.0, sigma);
     std::vector<cd> out(sig.size());
     double acc = 0.0;
@@ -710,6 +715,16 @@ std::vector<cd> noised(std::mt19937& rng, const std::vector<cd>& sig,
     const double npow = std::pow(10.0, -snrDb / 10.0);
     const double sigP = meanPower(sig);
     const double sigma = std::sqrt(npow * sigP / 2.0);
+    // Zwei entartete Faelle, in denen die SNR-Angabe bedeutungslos ist und
+    // sigma zu 0 wird:
+    //   - das Signal hat keine Leistung (leer, digital still, oder eine
+    //     Amplitude, deren Quadrat in double unterlaeuft - der Haertungstest
+    //     mit 1e-300 ist genau dieser Fall: (1e-300)^2 == 0),
+    //   - die SNR-Angabe ist unendlich.
+    // In beiden Faellen bleibt das Signal unveraendert; ein
+    // std::normal_distribution mit sigma == 0 waere eine verletzte
+    // Vorbedingung (libstdc++ bricht mit Assertion ab, siehe addPhaseNoise).
+    if (!(sigma > 0.0)) return sig;
     std::normal_distribution<double> gauss(0.0, sigma);
     std::vector<cd> out(sig.size());
     for (std::size_t i = 0; i < sig.size(); ++i) {
@@ -721,6 +736,13 @@ std::vector<cd> noised(std::mt19937& rng, const std::vector<cd>& sig,
 void Recorder::silence(std::size_t nsamp) {
     std::mt19937 rng(static_cast<unsigned>(1234 + silenceCount_));
     ++silenceCount_;
+    // sigma_ == 0 bedeutet "exakte Stille" (z. B. fuer Tests, die den
+    // Rauschboden selbst setzen); dann werden echte Nullen geschrieben statt
+    // eine Normalverteilung mit sigma 0 zu erzeugen (verletzte Vorbedingung).
+    if (!(sigma_ > 0.0)) {
+        buf_.insert(buf_.end(), nsamp, cd(0.0, 0.0));
+        return;
+    }
     std::normal_distribution<double> gauss(0.0, sigma_);
     for (std::size_t i = 0; i < nsamp; ++i) {
         buf_.push_back(cd(gauss(rng), gauss(rng)));
