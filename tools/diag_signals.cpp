@@ -129,14 +129,12 @@ void reportPrimitives(bool verbose) {
         const std::vector<double> taps = iqclassify::detail::rrcTaps(8, 0.25, 4);
         std::printf("prim-rrcTaps           %016llx\n",
                     static_cast<unsigned long long>(hashDoubles(taps)));
-        // Einzelne Taps mit voller Praezision: Tap 16 ist der Mittelwert
-        // (t = 0, reine Arithmetik), Tap 8 und 0 durchlaufen die
-        // sin/cos-Zweige. So ist im Log ablesbar, welcher Zweig abweicht.
-        if (taps.size() > 16) {
-            std::printf("prim-rrc-tap0          %.17g\n", taps[0]);
-            std::printf("prim-rrc-tap8          %.17g\n", taps[8]);
-            std::printf("prim-rrc-tap16         %.17g\n", taps[16]);
-        }
+        // Alle Taps mit voller Praezision: der diff der beiden Compilerlaeufe
+        // zeigt damit genau, welche Koeffizienten abweichen (und ob nur im
+        // letzten Bit). Tap 16 ist der Mittelwert (t = 0, reine Arithmetik),
+        // die uebrigen laufen durch die sin/cos-Zweige.
+        for (std::size_t i = 0; i < taps.size(); ++i)
+            std::printf("prim-rrc-tap%-3zu        %.17g\n", i, taps[i]);
     }
     {
         // Dieselben Argumente wie in rrcTaps(8, 0.25, 4), getrennt nach
