@@ -164,7 +164,9 @@ public:
     const ClassifierConfig& config() const { return cfg_; }
 
 private:
-    // Legacy-Pfad: erst Zeitsegmentierung, dann Banddetektion je Segment.
+    // Legacy-Pfad (cfg.channelize == false): Zeitsegmentierung, dann
+    // Banddetektion je Segment, Extraktion und Analyse - seriell und ohne
+    // Dezimierung. Referenzpfad fuer den Vergleich mit dem Standardpfad.
     std::vector<PulseResult> classifyLegacy(const ClassifierConfig& cfg,
                                             const std::complex<double>* iq,
                                             std::size_t n) const;
@@ -179,9 +181,12 @@ private:
                       const std::vector<double>& psdDb, const Band& band,
                       std::size_t detNft, std::size_t timeMul,
                       std::vector<PulseResult>& results) const;
-    // Kanalisierter Pfad: erst spektrale Kanalisierung (Kanaele um die
-    // Energiebereiche), dann classifyLegacy je Kanal; Ergebnisse werden in
-    // die urspruenglichen Zeit-/Frequenzkoordinaten zurueckgerechnet.
+    // Standardpfad: Zeitsegmentierung auf dem ganzen Puffer, Banddetektion je
+    // Segment, dann je (Segment, Band) Extraktion des Basisband-Slices,
+    // optionale Dezimierung auf die Band-Nyquistrate und die Stufen 1/2 -
+    // parallel ueber threads/parallelMinSamples. Alle Zeit- und
+    // Frequenzangaben werden in die Koordinaten des Originalsignals
+    // zurueckgerechnet.
     std::vector<PulseResult> classifyChannelized(const ClassifierConfig& cfg,
                                                  const std::complex<double>* iq,
                                                  std::size_t n) const;

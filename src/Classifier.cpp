@@ -7,9 +7,6 @@
 
 #include "iqclassify/Classifier.hpp"
 
-#include <atomic>
-#include <thread>
-
 #include "iqclassify/PulseSegmenter.hpp"
 #include "iqclassify/SymbolSync.hpp"
 
@@ -1719,6 +1716,47 @@ void fuseBursts(std::vector<PulseResult>& results,
 }
 
 // --------------------------------------------------------------------------
+// Gemeinsame Nachbearbeitung beider Pipelines
+// --------------------------------------------------------------------------
+namespace {
+
+// Dokumentierte Ausgabereihenfolge: feine Zeitlage, dann Frequenz, dann
+// Laenge. Sie ist Teil des Vertrags ("deterministische Reihenfolge,
+// unabhaengig von der Threadanzahl"), damit ein Anwender Pulse ueber Aufrufe
+// hinweg vergleichen kann.
+//
+// Als benannter Komparator, weil beide Pfade (kanalisiert und Legacy) genau
+// diese Ordnung herstellen muessen: zwei Kopien desselben Vergleichs waeren
+// zwei Stellen, die irgendwann auseinanderlaufen - und der Vertrag haengt
+// daran.
+bool pulseOrderLess(const PulseResult& a, const PulseResult& b) {
+    if (a.startSampleFine != b.startSampleFine)
+        return a.startSampleFine < b.startSampleFine;
+    if (a.centerFreqRefined != b.centerFreqRefined)
+        return a.centerFreqRefined < b.centerFreqRefined;
+    return a.numSamplesFine < b.numSamplesFine;
+}
+
+// Nachbearbeitung der Pulsliste, fuer beide Pfade identisch und in dieser
+// Reihenfolge zwingend:
+//   1. suppressNestedTransients - transiente Nebenemissionen eines starken
+//      Pulses entfernen (setzt die vollstaendige Pulsliste voraus),
+//   2. suppressCoTemporalTwins  - zeitgleiche Doppeldetektionen desselben
+//      Emitters entfernen (setzt die Liste nach Schritt 1 voraus),
+//   3. Sortierung in die dokumentierte Ausgabereihenfolge,
+//   4. fuseBursts               - Mehrpuls-Auswertung auf der sortierten
+//      Liste (die Gruppenbildung haengt an der Reihenfolge, siehe fuseBursts).
+void finalizeResults(std::vector<PulseResult>& results,
+                     const ClassifierConfig& cfg) {
+    suppressNestedTransients(results, cfg);
+    suppressCoTemporalTwins(results, cfg);
+    std::stable_sort(results.begin(), results.end(), pulseOrderLess);
+    if (cfg.burstFuse) fuseBursts(results, cfg);
+}
+
+}  // namespace
+
+// --------------------------------------------------------------------------
 // Klassifikator-Fassade
 // --------------------------------------------------------------------------
 std::vector<PulseResult> ModulationClassifier::classify(
@@ -1742,21 +1780,34 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
     // Haertung: leere Eingabe und Nullzeiger sind definiert leer.
     if (iq == nullptr || n == 0) return results;
     const BandExtractor bxs(cfg);
-    // Erster Pipelineschritt: spektrale Kanalisierung auf dem ganzen Puffer.
-    // Die Kanaele sind die detektierten Energiebereiche des Spektrums (nicht
-    // gleichverteilt, sondern um die Stellen mit Energie gelegt).
-    const BandExtractor::BandDetection det0 = bxs.bands(iq, 0, n, PulseSegmenter::noiseFloor(iq, n, cfg));
-    std::vector<Band> chans = det0.bands;
-    if (chans.empty())
-        chans.push_back(Band{0, static_cast<long>(det0.nft)});
-    // Zeitsegmente global ueber die Gesamtenergie des Puffers.
+    // Rauschboden des Puffers: Bezugsgroesse fuer das Energie-Gate der
+    // Banddetektion und fuer den Impuls-Begrenzer. Einmal berechnet und
+    // weitergereicht - der Wert ist deterministisch, und die
+    // Minimum-Statistik laeuft ueber alle Blockgruppen des Puffers; ein
+    // zweiter Aufruf waere reine Rechenzeit auf demselben Ergebnis.
+    const double nf = PulseSegmenter::noiseFloor(iq, n, cfg);
+    // Zeitsegmente global ueber die Gesamtenergie des Puffers. Die
+    // Banddetektion laeuft je Segment (nicht auf dem ganzen Puffer): nur so
+    // wird ein Puls, der ein Segment nicht ausfuellt, mit dem Rauschboden
+    // *seines* Ausschnitts verglichen - ein Band, das den ganzen Puffer
+    // umfasst, ist als Bezugsgroesse fuer kurze Pulse unbrauchbar.
+    //
+    // Eine Banddetektion auf dem ganzen Puffer stand hier frueher zusaetzlich
+    // und diente allein der Zuordnung Segment-Band -> Kanal. Seit der
+    // Parallelisierung der Kanalverarbeitung (63221fe) wurde diese Zuordnung
+    // nicht mehr gelesen; die Detektion war damit toter, aber teurer Code (ein
+    // kompletter FFT-Durchlauf ueber den Puffer).
     const PulseSegmenter seg(cfg);
     const std::vector<std::pair<std::size_t, std::size_t>> segs =
         seg.detect(iq, n);
-    // globaler Rauschboden als Gate-Referenz fuer die Detektion
-    const double nf = PulseSegmenter::noiseFloor(iq, n, cfg);
-    // Pro Segment: Detektion (mit korrektem Rauschboden des Originals) und
-    // Zuordnung jedes Segment-Bandes zum ueberlappenden Kanal.
+    // Pro Segment: Detektion mit dem Rauschboden des *Originals* (der
+    // Impuls-Begrenzer veraendert die Kopie, nicht die Referenz).
+    //
+    // Eine Zuordnung Segment-Band -> Kanal wird bewusst nicht gefuehrt: jedes
+    // (Segment, Band)-Paar traegt seine Mittenfrequenz und Bandbreite selbst im
+    // extrahierten Slice und braucht keinen Kanalindex. Die frueher
+    // mitgerechnete Owner-Tabelle war toter Zustand - samt der Division, die
+    // ein Kanalraster auf das Segmentraster abbildete.
     struct SegDet {
         std::size_t a = 0;
         std::size_t b = 0;
@@ -1766,15 +1817,16 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
         std::vector<std::complex<double>> seg;
         BandExtractor::BandDetection det;
         std::vector<Band> bands;
-        std::vector<std::size_t> owner;
     };
     // Ab dieser Pufferlaenge lohnt sich die Parallelverarbeitung der
-    // Segmente/Kanaele (darunter dominiert der Thread-Start).
+    // Segmente/Kanaele; darunter dominiert der Thread-Start. Die Schwelle ist
+    // konfigurierbar (ClassifierConfig::parallelMinSamples), weil sie von der
+    // Maschine abhaengt: auf einem Kern oder in einem Container mit
+    // CPU-Quota bremst Parallelitaet mehr, als sie einbringt.
     const unsigned thr =
-        n >= 32768 ? detail::effectiveThreads(cfg.threads) : 1u;
+        n >= cfg.parallelMinSamples ? detail::effectiveThreads(cfg.threads) : 1u;
     std::vector<SegDet> sd(segs.size());
-    // Pro Segment: Detektion (mit korrektem Rauschboden des Originals) und
-    // Zuordnung jedes Segment-Bandes zum ueberlappenden Kanal. Segmente sind
+    // Pro Segment: Kopie, Impuls-Begrenzer, Banddetektion. Segmente sind
     // unabhaengig -> parallelisierbar.
     detail::parallelFor(
         segs.size(), thr,
@@ -1793,30 +1845,12 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
             if (sd[i].bands.empty())
                 sd[i].bands.push_back(
                     Band{0, static_cast<long>(sd[i].det.nft)});
-            // Kanalraster (det0) ins Segmentraster (detS) abbilden.
-            const long sc = static_cast<long>(det0.nft) /
-                            static_cast<long>(sd[i].det.nft);
-            for (const Band& bS : sd[i].bands) {
-                std::size_t owner = 0;
-                long bestOv = -1;
-                for (std::size_t j = 0; j < chans.size(); ++j) {
-                    const Band cj{chans[j].lo / sc, chans[j].hi / sc};
-                    const long ov = std::min(bS.hi, cj.hi) -
-                                    std::max(bS.lo, cj.lo);
-                    if (ov > bestOv) {
-                        bestOv = ov;
-                        owner = j;
-                    }
-                }
-                sd[i].owner.push_back(owner);
-            }
         });
     // Folgestufen je Kanal: Baender des Kanals werden pro Zeitsegment
     // extrahiert (Bandpass), auf die Bandmitte gemischt und optional
     // resamplet (Dezimierung mit Anti-Alias-Filter); danach Crops,
     // Merkmale und Stufe 1/2 auf dem Kanal-Basisband. Jedes (Segment, Band)
-    // ist unabhaengig -> parallelisierbar; Ergebnisse landen pro Thread in
-    // eigenen Buckets und werden danach deterministisch sortiert.
+    // ist unabhaengig -> parallelisierbar.
     const std::size_t Dreq =
         cfg.channelDecimate < 1
             ? 1
@@ -1829,67 +1863,43 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
     for (std::size_t si = 0; si < sd.size(); ++si)
         for (std::size_t bi = 0; bi < sd[si].bands.size(); ++bi)
             items.push_back(Work{si, bi});
-    std::vector<std::vector<PulseResult>> buckets(thr);
-    {
-        std::atomic<std::size_t> next{0};
-        const auto worker = [&](std::size_t tid) {
-            for (;;) {
-                const std::size_t k = next.fetch_add(1);
-                if (k >= items.size()) return;
-                const Work& w = items[k];
-                const SegDet& s = sd[w.seg];
-                const Band& bS = s.bands[w.band];
-                double snrDb = 0.0;
-                double flatDb = 0.0;
-                estimateSnrFlat(s.det.psdDb, bS, cfg, s.bands, &snrDb,
-                                &flatDb);
-                BandExtractor::Slice slice =
-                    bxs.extract(s.seg.data(), 0, s.seg.size(), bS, s.det.nft);
-                // Resample-Faktor des Kanals (Nyquist der Bandbreite).
-                std::size_t D = 1;
-                if (Dreq > 1 && slice.bw > 0.0) {
-                    const double maxD = std::floor(1.0 / slice.bw);
-                    D = maxD >= 1.0 ? static_cast<std::size_t>(maxD) : 1;
-                    if (D > Dreq) D = Dreq;
-                }
-                std::vector<cd> y = slice.y;
-                if (D > 1) y = Channelizer::resample(y, D);
-                const ClassifierConfig c2 = scaleForDecimation(cfg, D);
-                processSlice(c2, y, s.a / D, slice.fc,
-                             slice.bw * static_cast<double>(D),
-                             static_cast<std::size_t>(bS.width()), snrDb,
-                             flatDb, s.det.psdDb, bS, s.det.nft, D,
-                             buckets[tid]);
-            }
-        };
-        std::vector<std::thread> pool;
-        pool.reserve(thr > 0 ? thr - 1 : 0);
-        for (unsigned t = 1; t < thr; ++t)
-            pool.emplace_back(worker, t);
-        worker(0);
-        for (auto& th : pool) th.join();
-    }
-    for (auto& b : buckets)
-        for (auto& r : b) results.push_back(std::move(r));
-    // Ein Frequenz-Einbruch erzeugt ein kurzes, leises Signal in einem
-    // anderen Band; die Banddetektion meldet es als zweiten Puls. Diese
-    // Nebenemission gehoert zum starken Puls und wird entfernt.
-    suppressNestedTransients(results, cfg);
-    // Zeitgleiche Doppeldetektionen desselben Emitters entfernen (siehe
-    // suppressCoTemporalTwins); muss nach der Sortierung nicht erneut
-    // sortiert werden, die Reihenfolge der verbleibenden Pulse bleibt.
-    suppressCoTemporalTwins(results, cfg);
-    // Deterministische Reihenfolge unabhaengig von der Threadanzahl:
-    // feine Zeitlage, dann Frequenz, dann Laenge.
-    std::stable_sort(results.begin(), results.end(),
-                     [](const PulseResult& a, const PulseResult& b) {
-                         if (a.startSampleFine != b.startSampleFine)
-                             return a.startSampleFine < b.startSampleFine;
-                         if (a.centerFreqRefined != b.centerFreqRefined)
-                             return a.centerFreqRefined < b.centerFreqRefined;
-                         return a.numSamplesFine < b.numSamplesFine;
-                     });
-    if (cfg.burstFuse) fuseBursts(results, cfg);
+    // Ein Ergebnisvektor je Arbeitsschritt (nicht je Thread): damit haengt die
+    // Reihenfolge der Pulse nicht mehr an der Threadanzahl und nicht am
+    // Zeitverhalten der Threads, sondern nur an der Reihenfolge der
+    // Arbeitsschritte. Die frueheren threadspezifischen Buckets waren nur
+    // durch die anschliessende Sortierung wieder geradezuziehen - und selbst
+    // dann blieb die Reihenfolge gleichwertiger Pulse (gleiche Zeitlage,
+    // gleiche Frequenz, gleiche Laenge) vom Thread-Zeitverhalten abhaengig.
+    std::vector<std::vector<PulseResult>> perItem(items.size());
+    detail::parallelFor(items.size(), thr, [&](std::size_t k) {
+        const Work& w = items[k];
+        const SegDet& s = sd[w.seg];
+        const Band& bS = s.bands[w.band];
+        double snrDb = 0.0;
+        double flatDb = 0.0;
+        estimateSnrFlat(s.det.psdDb, bS, cfg, s.bands, &snrDb, &flatDb);
+        BandExtractor::Slice slice =
+            bxs.extract(s.seg.data(), 0, s.seg.size(), bS, s.det.nft);
+        // Resample-Faktor des Kanals (Nyquist der Bandbreite).
+        std::size_t D = 1;
+        if (Dreq > 1 && slice.bw > 0.0) {
+            const double maxD = std::floor(1.0 / slice.bw);
+            D = maxD >= 1.0 ? static_cast<std::size_t>(maxD) : 1;
+            if (D > Dreq) D = Dreq;
+        }
+        std::vector<cd> y = slice.y;
+        if (D > 1) y = Channelizer::resample(y, D);
+        const ClassifierConfig c2 = scaleForDecimation(cfg, D);
+        processSlice(c2, y, s.a / D, slice.fc,
+                     slice.bw * static_cast<double>(D),
+                     static_cast<std::size_t>(bS.width()), snrDb, flatDb,
+                     s.det.psdDb, bS, s.det.nft, D, perItem[k]);
+    });
+    for (auto& v : perItem)
+        for (auto& r : v) results.push_back(std::move(r));
+    // Nachbearbeitung und dokumentierte Ausgabereihenfolge: identisch zum
+    // Legacy-Pfad, siehe finalizeResults.
+    finalizeResults(results, cfg);
     return results;
 }
 
@@ -2217,24 +2227,12 @@ std::vector<PulseResult> ModulationClassifier::classifyLegacy(
                          det.psdDb, band, det.nft, 1, results);
         }
     }
-    // Wie im kanalisierten Pfad: transiente Nebenemissionen eines
-    // Frequenz-Einbruchs entfernen (siehe suppressNestedTransients).
-    suppressNestedTransients(results, cfg);
-    suppressCoTemporalTwins(results, cfg);
-    // Gleiche Ausgabereihenfolge wie im kanalisierten Pfad (feine Zeitlage,
-    // dann Frequenz, dann Laenge). Ohne diese Sortierung liefern die beiden
+    // Nachbearbeitung und Ausgabereihenfolge: bewusst dieselbe Funktion wie im
+    // kanalisierten Pfad. Ohne die gemeinsame Stelle lieferten die beiden
     // Pfade bei mehreren Baendern im selben Segment dieselben Pulse in
     // unterschiedlicher Reihenfolge - der dokumentierte Vertrag
     // ("deterministische Reihenfolge") gilt fuer beide Pfade.
-    std::stable_sort(results.begin(), results.end(),
-                     [](const PulseResult& a, const PulseResult& b) {
-                         if (a.startSampleFine != b.startSampleFine)
-                             return a.startSampleFine < b.startSampleFine;
-                         if (a.centerFreqRefined != b.centerFreqRefined)
-                             return a.centerFreqRefined < b.centerFreqRefined;
-                         return a.numSamplesFine < b.numSamplesFine;
-                     });
-    if (cfg.burstFuse) fuseBursts(results, cfg);
+    finalizeResults(results, cfg);
     return results;
 }
 
