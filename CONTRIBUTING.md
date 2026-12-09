@@ -119,6 +119,9 @@ nachvollziehbar.
   Grenzen.
 - `-Wall -Wextra` ohne Warnungen; die Bibliothek zusaetzlich mit der strengen
   Liste aus `CMakeLists.txt` (und in der CI mit `-Werror`).
+- Keine Floating-Point-Kontraktion und kein Fast-Math: die Builddateien setzen
+  `-ffp-contract=off`. Wer das aendert, muss die Qualitaetsmatrix neu
+  kalibrieren (siehe docs/METHODOLOGY.md, "Numerische Reproduzierbarkeit").
 - Keine `using namespace` in Headern, kein `std::endl` in heissen Schleifen,
   keine nackten `new`/`delete`.
 - Zahlen, die eine Entscheidung tragen, gehoeren in `ClassifierConfig` und

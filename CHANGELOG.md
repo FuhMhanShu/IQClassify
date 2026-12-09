@@ -37,6 +37,12 @@ oeffentliche API (Details: `include/iqclassify/Version.hpp`).
 
 ### Behoben
 
+- **Testgenerator brach in Debug-/Sanitizer-Builds ab**: `noised()` leitete
+  `sigma` aus der Signalleistung ab; beim Härtungstest mit Amplitude 1e-300
+  unterschreitet `(1e-300)^2` den `double`-Bereich, `sigma` wurde 0 und
+  `std::normal_distribution(0, 0)` verletzt die libstdc++-Vorbedingung
+  (Assertion, Prozessabbruch). Jetzt liefern `noised`, `addPhaseNoise` und
+  `Recorder::silence` bei `sigma <= 0` das Signal unverändert bzw. echte Nullen.
 - **`tests/IQClassifyQuality.pro` war nicht linkbar**: `SymbolSync.cpp` und
   `Demodulator.cpp` fehlten in der Quellenliste, obwohl `Classifier.cpp`
   Symbole daraus referenziert. Der CMake-Build blieb gruen; nur der
@@ -77,6 +83,10 @@ oeffentliche API (Details: `include/iqclassify/Version.hpp`).
 
 ### Geaendert
 
+- **Numerik explizit festgelegt**: `-ffp-contract=off` in `CMakeLists.txt` und
+  den `.pro`-Dateien (GCC schaltet die Kontraktion in `-std=c++17` selbst ab,
+  Clang nicht). Kontrahierte Auswertung verschiebt knappe
+  Schwellenentscheidungen und machte Ergebnisse compilerabhängig.
 - `channelize = false` (Legacy-Pfad) ist jetzt ausdruecklich der serielle
   Referenzpfad ohne Dezimierung; die Banddetektion laeuft in beiden Pfaden je
   Segment (vorher: im Standardpfad zusaetzlich ueber den ganzen Puffer, ohne

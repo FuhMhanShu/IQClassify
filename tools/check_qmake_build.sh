@@ -91,8 +91,10 @@ BINARY="$WORK/$TARGET"
 echo "Baue $PRO_NAME ($(printf '%s\n' $SOURCES | wc -l) Quellen) mit g++ ..."
 # -O1: die Suiten laufen damit in Sekunden, waehrend die Uebersetzung schnell
 # bleibt; -g aus, damit die Objektdateien klein sind.
+# -ffp-contract=off: dieselbe Numerik-Regel wie in CMakeLists.txt und den
+# .pro-Dateien, damit die Pruefung nicht an der Auswertung scheitert.
 # shellcheck disable=SC2086
-g++ -std=c++17 -O1 -w $INC_FLAGS $SRC_PATHS -o "$BINARY"
+g++ -std=c++17 -O1 -ffp-contract=off -w $INC_FLAGS $SRC_PATHS -o "$BINARY"
 
 echo "Linken erfolgreich: die Quellenliste in $PRO_NAME ist vollstaendig."
 echo "Fuehre $TARGET aus ..."

@@ -51,4 +51,11 @@ SOURCES += \
     ../src/Demodulator.cpp \
     ../src/SymbolSync.cpp
 
+# Numerik: keine Floating-Point-Kontraktion (a*b+c als FMA). GCC schaltet
+# sie in -std=c++17 von sich aus ab, Clang nicht; ohne diese Zeile haengen
+# knappe Schwellenentscheidungen vom Compiler ab. Siehe CMakeLists.txt.
+gcc|clang {
+    QMAKE_CXXFLAGS += -ffp-contract=off
+}
+
 INCLUDEPATH += . ../include ../third_party/pocketfft

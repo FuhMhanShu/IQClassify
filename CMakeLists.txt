@@ -62,6 +62,24 @@ target_include_directories(IQClassify SYSTEM PRIVATE
 # aelter) uebersetzen und an den Headern scheitern.
 target_compile_features(IQClassify PUBLIC cxx_std_17)
 
+# Numerik: Floating-Point-Kontraktion ausdruecklich AUS.
+#
+# Die Klassifikation entscheidet an Schwellen, die gegen simulierte Pulse
+# kalibriert sind. Eine kontrahierte Auswertung (a*b+c als FMA) liefert ein
+# anderes Ergebnis als eine getrennte, und zwar an genau den Stellen, an denen
+# eine Entscheidung knapp ist. GCC schaltet die Kontraktion in -std=c++17 von
+# sich aus ab, Clang nicht (-ffp-contract=on ist dort Default) - ohne diese
+# Zeile haengen einzelne Entscheidungen also vom Compiler ab. Das Ziel ist
+# reproduzierbare, compilerunabhaengige Auswertung nach IEEE-754.
+#
+# Bewusst per add_compile_options (Verzeichnis-Scope) und nicht am Ziel: die
+# Signale der Testsuite entstehen ebenfalls durch Arithmetik, und der
+# Vergleich zwischen Soll und Ist soll auf derselben Numerik beruhen. An
+# Konsumenten wird die Regel nicht vererbt - deren Rechnung ist ihre Sache.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(-ffp-contract=off)
+endif()
+
 option(IQCLASSIFY_WARNINGS_AS_ERRORS
        "Warnungen der Bibliothek als Fehler behandeln (CI)" OFF)
 

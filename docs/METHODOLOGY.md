@@ -966,6 +966,22 @@ Zeitlage, Frequenz und Länge) vom Zeitverhalten der Threads abhängig — die
 Hauptsuite prüft den Vertrag jetzt explizit (Abschnitt 19, „parallel-forced“
 und „parallel-default“). Messung: docs/PERFORMANCE.md.
 
+## Numerische Reproduzierbarkeit
+
+Die Entscheidungen fallen an Schwellen, die gegen simulierte Pulse kalibriert
+sind. Damit dieselbe Eingabe bei jedem Compiler dasselbe Ergebnis liefert, wird
+streng nach IEEE-754 ausgewertet und **ohne Floating-Point-Kontraktion**
+(`-ffp-contract=off`, gesetzt in `CMakeLists.txt` und den `.pro`-Dateien):
+GCC schaltet die Kontraktion in `-std=c++17` von sich aus ab, Clang nicht.
+Kontrahiert (`a*b+c` als FMA) verschieben sich genau die knappen
+Entscheidungen — bei Modulationsarten mit kleinen Abständen (Radar-Codes,
+Empfänger-Korrekturen, Clipping) sichtbar.
+
+Daraus folgt für die Aussagekraft: die Mindestquoten der Qualitätsmatrix sind
+für diese Auswertung gemessen. Andere Numerik (Fast-Math, Kontraktion,
+unterschiedliche libm) ist nicht validiert; wer sie einschaltet, muss die
+Matrix neu messen. Der CI-Job `clang` prüft genau diesen Punkt.
+
 ## Performance-Optimierung
 
 - Energie-Gate der Detektion (stille Fenster ohne FFT), schnelle zyklische
