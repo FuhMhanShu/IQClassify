@@ -4,11 +4,91 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <map>
+#include <string>
 
 #include "iqclassify/Dsp.hpp"
 
 namespace iqtest {
+
+namespace {
+
+unsigned g_realization = 0;
+
+// splitmix64-Finalizer: eine Bijektion auf 64 Bit. Damit laesst sich eine
+// Realisierungsnummer in eine Ziehung mischen, ohne die Gleichverteilung zu
+// zerstoeren (jede 64-Bit-Zahl wird genau einmal getroffen).
+std::uint64_t mix64(std::uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+// 53 Bit aus zwei mt19937-Ausgaben: (27 Bit << 26) | 26 Bit. Das ist exakt
+// darstellbar in double (2^53 Schritte) und benutzt nur standardisierte
+// Ausgaben des Generators.
+double uniform53(std::mt19937& rng) {
+    // std::mt19937::result_type ist uint_fast32_t (auf 64-Bit-Plattformen
+    // bereits std::uint64_t), die Verschiebung liefert direkt den 64-Bit-Wert.
+    // Deshalb ohne zusaetzlichen Cast - sonst meldet -Wuseless-cast.
+    const std::uint64_t hi = rng() >> 5u;
+    const std::uint64_t lo = rng() >> 6u;
+    std::uint64_t v = (hi << 26u) | lo;
+    if (g_realization != 0u) {
+        v = mix64(v + 0xD1B54A32D192ED03ULL * g_realization) &
+            0x1FFFFFFFFFFFFFULL;
+    }
+    return static_cast<double>(v) * (1.0 / 9007199254740992.0);
+}
+
+const double kTwoPi = 6.283185307179586476925286766559;
+
+}  // namespace
+
+void setRealization(unsigned realization) { g_realization = realization; }
+
+unsigned realization() { return g_realization; }
+
+unsigned applyRealizationFromArgs(int argc, char** argv) {
+    const std::string prefix = "--realization=";
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg(argv[i]);
+        if (arg == "--realization" && i + 1 < argc) {
+            g_realization = static_cast<unsigned>(std::atoi(argv[i + 1]));
+        } else if (arg.compare(0, prefix.size(), prefix) == 0) {
+            g_realization = static_cast<unsigned>(
+                std::atoi(arg.c_str() + prefix.size()));
+        }
+    }
+    return g_realization;
+}
+
+double uniform01(std::mt19937& rng) { return uniform53(rng); }
+
+double uniformRange(std::mt19937& rng, double a, double b) {
+    return a + (b - a) * uniform53(rng);
+}
+
+int uniformInt(std::mt19937& rng, int lo, int hi) {
+    if (hi <= lo) return lo;
+    const std::uint64_t span = static_cast<std::uint64_t>(hi - lo) + 1;
+    std::uint64_t v = g_realization == 0u
+                          ? rng()
+                          : mix64(rng() + 0xD1B54A32D192ED03ULL * g_realization);
+    // Modulo-Bias ist hier ohne Bedeutung (kleine Spannen, Testdaten);
+    // wichtig ist, dass das Ergebnis nicht von der Bibliotheksversion abhaengt.
+    return lo + static_cast<int>(v % span);
+}
+
+double normalSample(std::mt19937& rng) {
+    // Box-Muller. u1 in (0,1], damit log(u1) definiert ist; cos/sqrt/log sind
+    // libm-Funktionen und damit auf derselben Plattform identisch.
+    const double u1 = 1.0 - uniform53(rng);
+    const double u2 = uniform53(rng);
+    return std::sqrt(-2.0 * std::log(u1)) * std::cos(kTwoPi * u2);
+}
 
 namespace {
 
@@ -67,11 +147,10 @@ std::vector<std::size_t> spreadStarts(std::mt19937& rng, std::size_t n,
     // und zu einer doppelt so langen Ausloeschung verschmelzen - genau der
     // Fall, den das Szenario ausschliessen will.)
     const std::size_t room = slot > 2 * width ? slot - 2 * width : 1;
-    std::uniform_real_distribution<double> u(0.0, 1.0);
     for (std::size_t k = 0; k < count; ++k) {
         const std::size_t base = k * slot;
         const std::size_t jit = room > 1
-            ? static_cast<std::size_t>(u(rng) * static_cast<double>(room))
+            ? static_cast<std::size_t>(uniform01(rng) * static_cast<double>(room))
             : 0;
         std::size_t p = base + jit;
         if (p > span) p = span;
@@ -88,13 +167,12 @@ namespace {
 // gesendeten Konstellationsindex.
 std::vector<cd> pskCore(std::mt19937& rng, int m, std::size_t nsym, int sps,
                         double alpha, std::vector<int>* idxOut) {
-    std::uniform_int_distribution<int> pick(0, m - 1);
     const std::size_t guard = static_cast<std::size_t>(8 * sps);
     std::vector<cd> up(nsym * static_cast<std::size_t>(sps) + guard,
                        cd(0.0, 0.0));
     if (idxOut) idxOut->clear();
     for (std::size_t i = 0; i < nsym; ++i) {
-        const int k = pick(rng);
+        const int k = uniformInt(rng, 0, m - 1);
         if (idxOut) idxOut->push_back(k);
         const double a = 2.0 * kPi * k / m;
         up[i * static_cast<std::size_t>(sps) +
@@ -118,12 +196,11 @@ std::vector<cd> qamCore(std::mt19937& rng, int m, std::size_t nsym, int sps,
     const int L = static_cast<int>(std::lround(std::sqrt(static_cast<double>(m))));
     std::vector<int> lv(static_cast<std::size_t>(L));
     for (int i = 0; i < L; ++i) lv[static_cast<std::size_t>(i)] = 2 * i - (L - 1);
-    std::uniform_int_distribution<int> pick(0, L - 1);
     std::vector<cd> syms(nsym);
     if (idxOut) idxOut->clear();
     for (std::size_t i = 0; i < nsym; ++i) {
-        const int iI = pick(rng);
-        const int iQ = pick(rng);
+        const int iI = uniformInt(rng, 0, L - 1);
+        const int iQ = uniformInt(rng, 0, L - 1);
         if (idxOut) idxOut->push_back(iI * L + iQ);
         const double re = lv[static_cast<std::size_t>(iI)];
         const double im = lv[static_cast<std::size_t>(iQ)];
@@ -179,14 +256,13 @@ namespace {
 
 std::vector<cd> fskCore(std::mt19937& rng, std::size_t nsym, int sps,
                         double sep, std::vector<int>* bitsOut) {
-    std::uniform_real_distribution<double> u01(0.0, 1.0);
-    double ph = u01(rng) * 2.0 * kPi;
+    double ph = uniform01(rng) * 2.0 * kPi;
     const double d = sep / 2.0;
     if (bitsOut) bitsOut->clear();
     std::vector<cd> out;
     out.reserve(nsym * static_cast<std::size_t>(sps));
     for (std::size_t i = 0; i < nsym; ++i) {
-        const bool up = u01(rng) < 0.5;
+        const bool up = uniform01(rng) < 0.5;
         if (bitsOut) bitsOut->push_back(up ? 1 : 0);
         const double f = up ? d : -d;
         for (int k = 0; k < sps; ++k) {
@@ -210,12 +286,11 @@ std::vector<cd> genFsk2Bits(std::mt19937& rng, std::size_t nsym, int sps,
 }
 
 std::vector<cd> genFrank(std::mt19937& rng, int m, int sps, double alpha) {
-    std::uniform_real_distribution<double> u01(0.0, 1.0);
     const std::size_t nsym = static_cast<std::size_t>(m) * m;
     const std::size_t guard = static_cast<std::size_t>(8 * sps);
     std::vector<cd> up(nsym * static_cast<std::size_t>(sps) + guard,
                        cd(0.0, 0.0));
-    const double ph0 = u01(rng) * 2.0 * kPi;
+    const double ph0 = uniform01(rng) * 2.0 * kPi;
     for (int i = 0; i < m; ++i) {
         for (int j = 0; j < m; ++j) {
             const double a = ph0 + 2.0 * kPi * i * j / m;
@@ -256,12 +331,11 @@ const std::vector<int>& barkerSeq(int len) {
 static std::vector<cd> genCodeChips(std::mt19937& rng,
                                     const std::vector<double>& chipPhases,
                                     int sps, double alpha) {
-    std::uniform_real_distribution<double> u01(0.0, 1.0);
     const std::size_t nsym = chipPhases.size();
     const std::size_t guard = static_cast<std::size_t>(8 * sps);
     std::vector<cd> up(nsym * static_cast<std::size_t>(sps) + guard,
                        cd(0.0, 0.0));
-    const double ph0 = u01(rng) * 2.0 * kPi;
+    const double ph0 = uniform01(rng) * 2.0 * kPi;
     for (std::size_t i = 0; i < nsym; ++i) {
         const double a = ph0 + chipPhases[i];
         up[i * static_cast<std::size_t>(sps) +
@@ -328,21 +402,19 @@ std::vector<cd> genChirp(std::size_t nsamp, double bw, bool up) {
 }
 
 std::vector<cd> genCw(std::mt19937& rng, std::size_t nsamp) {
-    std::uniform_real_distribution<double> u01(0.0, 1.0);
-    const double ph = u01(rng) * 2.0 * kPi;
+    const double ph = uniform01(rng) * 2.0 * kPi;
     std::vector<cd> out(nsamp, cd(std::cos(ph), std::sin(ph)));
     return out;
 }
 
 std::vector<cd> applyEnv(const std::vector<cd>& sig, int mode, double depth,
                          std::mt19937& rng) {
-    std::uniform_real_distribution<double> u01(0.0, 1.0);
     const std::size_t n = sig.size();
     std::vector<cd> out(n);
     for (std::size_t i = 0; i < n; ++i) {
         double e;
         if (mode == 0) {
-            e = 1.0 - depth * u01(rng);
+            e = 1.0 - depth * uniform01(rng);
         } else if (mode == 1) {
             e = (1.0 - depth) +
                 depth * 0.5 * (1.0 + std::sin(2.0 * kPi * i /
@@ -364,7 +436,6 @@ std::vector<cd> genOfdm(std::mt19937& rng, int nfft, int cp, int nsym,
     int nact = std::max(16, static_cast<int>(nfft * load));
     if (nact % 2) ++nact;
     const int half = nact / 2;
-    std::uniform_int_distribution<int> pick(0, 3);
     std::vector<cd> acc;
     acc.reserve(static_cast<std::size_t>(nsym * (nfft + cp)));
     for (int s = 0; s < nsym; ++s) {
@@ -372,7 +443,7 @@ std::vector<cd> genOfdm(std::mt19937& rng, int nfft, int cp, int nsym,
         for (int k = -half; k <= half; ++k) {
             if (k == 0) continue;
             const double a = kPi / 4.0 +
-                             kPi / 2.0 * pick(rng);
+                             kPi / 2.0 * uniformInt(rng, 0, 3);
             const int kk = ((k % nfft) + nfft) % nfft;
             x[static_cast<std::size_t>(kk)] =
                 cd(std::cos(a), std::sin(a));
@@ -411,8 +482,6 @@ std::vector<cd> genOfdmOrder(std::mt19937& rng, int nfft, int cp, int nsym,
     for (int k = -half; k <= half; ++k)
         if (k != 0) bins.push_back(k);
     if (outBins) *outBins = bins;
-    std::uniform_int_distribution<int> pick4(0, 3);
-    std::uniform_int_distribution<int> pickSide(0, side > 0 ? side - 1 : 0);
     std::vector<cd> acc;
     acc.reserve(static_cast<std::size_t>(nsym * (nfft + cp)));
     for (int s = 0; s < nsym; ++s) {
@@ -420,13 +489,13 @@ std::vector<cd> genOfdmOrder(std::mt19937& rng, int nfft, int cp, int nsym,
         for (const int k : bins) {
             cd point(1.0, 0.0);
             if (order <= 4) {
-                const int idx = pick4(rng);
+                const int idx = uniformInt(rng, 0, 3);
                 const double a =
                     kPi / 4.0 + kPi / 2.0 * static_cast<double>(idx);
                 point = cd(std::cos(a), std::sin(a));
             } else {
-                const int iI = pickSide(rng);
-                const int iQ = pickSide(rng);
+                const int iI = uniformInt(rng, 0, side > 0 ? side - 1 : 0);
+                const int iQ = uniformInt(rng, 0, side > 0 ? side - 1 : 0);
                 point = cd(static_cast<double>(2 * iI - (side - 1)) * scale,
                            static_cast<double>(2 * iQ - (side - 1)) * scale);
             }
@@ -476,12 +545,10 @@ std::vector<cd> addPhaseSlips(std::mt19937& rng, const std::vector<cd>& sig,
                               int count) {
     std::vector<cd> out = sig;
     if (out.size() < 4 || count <= 0) return out;
-    std::uniform_real_distribution<double> amp(1.1, 1.9);
-    std::uniform_int_distribution<int> sign(0, 1);
     const std::vector<std::size_t> pos = spreadStarts(
         rng, out.size(), static_cast<std::size_t>(count), 1);
     for (const std::size_t p : pos) {
-        const double a = amp(rng) * kPi * (sign(rng) ? 1.0 : -1.0);
+        const double a = uniformRange(rng, 1.1, 1.9) * kPi * (uniformInt(rng, 0, 1) ? 1.0 : -1.0);
         for (std::size_t i = p; i < out.size(); ++i)
             out[i] *= cd(std::cos(a), std::sin(a));
     }
@@ -540,11 +607,10 @@ std::vector<cd> addPhaseNoise(std::mt19937& rng, const std::vector<cd>& sig,
     // damit ein Programmabbruch). sigma == 0 heisst "keine Stoerung" und wird
     // deshalb als Identitaet behandelt.
     if (!(sigma > 0.0)) return sig;
-    std::normal_distribution<double> g(0.0, sigma);
     std::vector<cd> out(sig.size());
     double acc = 0.0;
     for (std::size_t i = 0; i < sig.size(); ++i) {
-        acc += g(rng);
+        acc += (sigma) * normalSample(rng);
         out[i] = sig[i] * cd(std::cos(acc), std::sin(acc));
     }
     return out;
@@ -606,12 +672,11 @@ std::vector<cd> addImpulses(std::mt19937& rng, const std::vector<cd>& sig,
     const std::vector<std::size_t> pos = spreadStarts(
         rng, out.size(), static_cast<std::size_t>(count),
         static_cast<std::size_t>(width));
-    std::uniform_int_distribution<int> sign(0, 1);
     for (const std::size_t p : pos) {
         // Impulsrichtung zufaellig, Betrag konstant (Stoerimpuls, kein
         // Rauschmuster); als komplexer Zeiger, damit kein bevorzugter
         // I/Q-Kanal entsteht.
-        const double ang = (sign(rng) ? 1.0 : -1.0) * kPi / 4.0;
+        const double ang = (uniformInt(rng, 0, 1) ? 1.0 : -1.0) * kPi / 4.0;
         const cd sp(amp * std::cos(ang), amp * std::sin(ang));
         for (int i = 0; i < width; ++i)
             out[p + static_cast<std::size_t>(i)] += sp;
@@ -628,8 +693,7 @@ std::vector<cd> addToneInterferer(const std::vector<cd>& sig, double fc,
     p /= static_cast<double>(out.size());
     p = p > 1e-30 ? p : 1e-30;
     const double amp = std::sqrt(p * std::pow(10.0, relDb / 10.0));
-    std::uniform_real_distribution<double> u01(0.0, 1.0);
-    const double ph0 = 2.0 * kPi * u01(rng);
+    const double ph0 = 2.0 * kPi * uniform01(rng);
     for (std::size_t i = 0; i < out.size(); ++i) {
         const double ph = ph0 + 2.0 * kPi * fc * static_cast<double>(i);
         out[i] += cd(amp * std::cos(ph), amp * std::sin(ph));
@@ -725,16 +789,16 @@ std::vector<cd> noised(std::mt19937& rng, const std::vector<cd>& sig,
     // std::normal_distribution mit sigma == 0 waere eine verletzte
     // Vorbedingung (libstdc++ bricht mit Assertion ab, siehe addPhaseNoise).
     if (!(sigma > 0.0)) return sig;
-    std::normal_distribution<double> gauss(0.0, sigma);
     std::vector<cd> out(sig.size());
     for (std::size_t i = 0; i < sig.size(); ++i) {
-        out[i] = sig[i] + cd(gauss(rng), gauss(rng));
+        out[i] = sig[i] + cd((sigma) * normalSample(rng), (sigma) * normalSample(rng));
     }
     return out;
 }
 
 void Recorder::silence(std::size_t nsamp) {
-    std::mt19937 rng(static_cast<unsigned>(1234 + silenceCount_));
+    std::mt19937 rng(static_cast<unsigned>(1234 + silenceCount_) +
+                     1000003u * seedBase_);
     ++silenceCount_;
     // sigma_ == 0 bedeutet "exakte Stille" (z. B. fuer Tests, die den
     // Rauschboden selbst setzen); dann werden echte Nullen geschrieben statt
@@ -743,9 +807,8 @@ void Recorder::silence(std::size_t nsamp) {
         buf_.insert(buf_.end(), nsamp, cd(0.0, 0.0));
         return;
     }
-    std::normal_distribution<double> gauss(0.0, sigma_);
     for (std::size_t i = 0; i < nsamp; ++i) {
-        buf_.push_back(cd(gauss(rng), gauss(rng)));
+        buf_.push_back(cd((sigma_) * normalSample(rng), (sigma_) * normalSample(rng)));
     }
 }
 
@@ -757,7 +820,8 @@ void Recorder::add(const std::vector<cd>& sig, double fc, double snrDb,
     }
     while (buf_.size() < pos + sig.size())
         buf_.push_back(cd(0.0, 0.0));
-    std::mt19937 rng(static_cast<unsigned>(999 + pulseCount_));
+    std::mt19937 rng(static_cast<unsigned>(999 + pulseCount_) +
+                     1000003u * seedBase_);
     ++pulseCount_;
     std::vector<cd> y = noised(rng, mix(sig, fc), snrDb);
     for (std::size_t i = 0; i < y.size(); ++i) {

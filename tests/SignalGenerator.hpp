@@ -17,6 +17,58 @@ namespace iqtest {
 using cd = std::complex<double>;
 
 // PSK mit M Phasenlagen (M = 2 -> BPSK, M = 4 -> QPSK).
+// ---- Deterministische Zufallsgroessen ------------------------------------
+//
+// Die Standardverteilungen (`std::normal_distribution`,
+// `std::uniform_real_distribution`, `std::uniform_int_distribution`) sind in
+// der C++-Norm *nicht* festgelegt: Algorithmus, Bitverbrauch und der
+// Zwillings-Cache einer Normalverteilung sind Implementierungsdetail. Zwei
+// libstdc++-Versionen erzeugen damit fuer denselben Seed verschiedene
+// "20-dB-Rauschsignale" - und die Klassifikation entscheidet an Schwellen.
+// Genau das war messbar: derselbe Testfall ergab mit einem neueren libstdc++
+// andere Pulszahlen als mit dem aelteren.
+//
+// Die Helfer unten leiten alle Zufallsgroessen aus den *standardisierten*
+// Ausgaben von std::mt19937 ab (53 Bit Genauigkeit aus zwei Ziehungen) und
+// rechnen nur mit elementaren Operationen. Damit sind die Testsignale ueber
+// Bibliotheks- und Compilerversionen reproduzierbar; Voraussetzung ist
+// lediglich eine IEEE-754-konforme Auswertung ohne FP-Kontraktion (die
+// Builddateien setzen -ffp-contract=off).
+//
+// Verbrauchte Ziehungen je Aufruf: uniform01/uniformRange 2, uniformInt 1,
+// normalSample 2. Wer die Reihenfolge aendert, aendert alle Testdaten.
+double uniform01(std::mt19937& rng);                       // [0,1)
+double uniformRange(std::mt19937& rng, double a, double b); // [a,b)
+int uniformInt(std::mt19937& rng, int lo, int hi);          // [lo,hi] inkl.
+double normalSample(std::mt19937& rng);                     // N(0,1)
+
+// ---- Rauschrealisierungen -------------------------------------------------
+//
+// Ein Testfall mit Rauschen ist eine *Stichprobe*: bei 6 dB SNR entscheidet
+// der Klassifikator an Schwellen, und dieselbe Szene kann mit einem anderen
+// Rauschzug anders ausgehen. Wer die Schwellen auf genau einen Zug
+// kalibriert, kalibriert auf Zufall - die Suite "passt" dann fuer einen
+// bestimmten Zufallsstrom und kippt bei jedem anderen (beobachtet: ~20 von
+// 477 Faellen, sobald der Strom sich aendert).
+//
+// Deshalb ist der Zufallsstrom umschaltbar: `setRealization(r)` mischt eine
+// Realisierungsnummer bijektiv in jede Ziehung (splitmix64, also weiterhin
+// exakt gleichverteilt). Realisierung 0 ist der Referenzstrom und bleibt
+// bitgleich zu einem Lauf ohne Umschaltung; r > 0 liefert eine unabhaengige,
+// aber genauso reproduzierbare Stichprobe derselben Szene.
+//
+// Ein einzelner Lauf bleibt damit deterministisch (gut fuer Fehlersuche),
+// und die Suite kann ueber mehrere Realisierungen ausgewertet werden
+// (tools/suite_realizations.sh), damit Grenzfaelle nicht auf einem
+// gluecklichen Zufallsstrom beruhen.
+void setRealization(unsigned realization);
+unsigned realization();
+
+// Wertet `--realization N` bzw. `--realization=N` aus der Kommandozeile aus
+// und setzt die Realisierung. Rueckgabe: die gesetzte Realisierung (0, wenn
+// das Argument fehlt). Unbekannte Argumente bleiben unberuehrt.
+unsigned applyRealizationFromArgs(int argc, char** argv);
+
 std::vector<cd> genPsk(std::mt19937& rng, int m, std::size_t nsym, int sps,
                        double alpha = 0.25);
 
@@ -257,6 +309,12 @@ public:
     explicit Recorder(double silenceSigma = 0.008)
         : sigma_(silenceSigma) {}
 
+    // Verschiebt die Saat der Rauschzuege. Jeder Recorder zieht sein Rauschen
+    // aus einer festen Saat (silence: 1234, Puls: 999) - innerhalb eines Laufs
+    // bekaemen sonst alle Szenen denselben Rauschzug. Fuer Quotentests
+    // (Monte-Carlo ueber mehrere Zuege) wird die Saat je Zug verschoben.
+    void setSeedBase(unsigned base) { seedBase_ = base; }
+
     void silence(std::size_t nsamp);
 
     // Fuegt einen Puls bei fc und SNR snrDb hinzu; at gibt die absolute
@@ -271,6 +329,7 @@ private:
     double sigma_;
     int silenceCount_ = 0;
     int pulseCount_ = 0;
+    unsigned seedBase_ = 0;
 };
 
 }  // namespace iqtest
