@@ -9,6 +9,19 @@ oeffentliche API (Details: `include/iqclassify/Version.hpp`).
 
 ### Hinzugefuegt
 
+- **Reproduzierbare Testdaten**: die Signalgeneratoren ziehen Rauschen und
+  Zufallssymbole ueber eigene Helfer (`iqtest::uniform01`, `uniformRange`,
+  `uniformInt`, `normalSample` in `tests/SignalGenerator.*`) statt ueber die
+  nicht genormten `std::*_distribution`. Dieselben Seeds liefern damit in
+  jeder libstdc++-Version und mit jedem Compiler dieselben Samples; der
+  CI-Job `compiler-parity` belegt das mit Pruefsummen.
+- **Rauschrealisierungen und Quotenbewertung**: `iqclassify_tests` und
+  `iqclassify_quality` kennen `--realization K`, `tools/suite_realizations.sh`
+  wertet sechs Zuege aus (kein Fall darf systematisch scheitern; gepoolte
+  Ausfallquote unter 6 %). `ctest` nutzt diese Auswertung; Aufwand ueber
+  `-DIQCLASSIFY_TEST_REALIZATIONS` einstellbar. Begruendung, Messwerte und
+  Grenzen: `docs/TESTSZENARIEN.md`, Abschnitt "Rauschrealisierungen".
+
 - **Versionskennung** `include/iqclassify/Version.hpp`
   (`IQCLASSIFY_VERSION_MAJOR/MINOR/PATCH`, `_STRING`, vergleichbarer
   `_CODE`, `_CODE_OF`). Eine statisch gelinkte Bibliothek trug bisher keine
@@ -37,6 +50,20 @@ oeffentliche API (Details: `include/iqclassify/Version.hpp`).
 
 ### Behoben
 
+- **Testsuite war auf einen Zufallsstrom kalibriert**: nach dem Wechsel auf
+  standardisierte Rauschzuege kippten rund 20 Faelle, ohne Aenderung an der
+  Bibliothek. Neun Grenzfaelle pruefen jetzt eine Quote ueber mehrere
+  Rauschzuege (`frank-M8`, `frank-multi-cw`, `barker-13`, `barker-11`,
+  `barker-7`, `params-frank`, `pcode-P1/P2-M8` Subtyp, `lowsnr-2pulses`,
+  `ambig-schwach`); elf Schwellen lagen nachweislich unter dem physikalischen
+  Boden des Szenarios, auf dem Mittelwert eines einzelnen Zugs oder forderten
+  Detection an der Nachweisgrenze und wurden begruendet korrigiert (Tabelle in
+  `docs/TESTSZENARIEN.md`, Abschnitt "Rauschrealisierungen").
+- **Einschwingphase bei QAM**: `settle-qam16-agc` fordert nicht mehr das
+  Erkennen der Einschwingphase (bei 16-QAM ist die Huellkurve selbst bis
+  9,5 dB mehrstufig; gemessen 0..1 von 8 Rauschzuegen), sondern fehlerfreie
+  Bits und eine plausible Meldung. Grenze dokumentiert in
+  `docs/DEMODULATION.md`, Abschnitt 3.3.
 - **Testgenerator brach in Debug-/Sanitizer-Builds ab**: `noised()` leitete
   `sigma` aus der Signalleistung ab; beim Härtungstest mit Amplitude 1e-300
   unterschreitet `(1e-300)^2` den `double`-Bereich, `sigma` wurde 0 und

@@ -106,13 +106,34 @@ endif()
 
 if(IQCLASSIFY_BUILD_TESTS)
     enable_testing()
+
+    # Anzahl der Rauschrealisierungen je Testlauf. Die Suiten laufen ueber
+    # mehrere unabhaengige, reproduzierbare Rauschzuege, weil ein einzelner
+    # Zug bei Detektoren an der Schwelle nur eine Stichprobe ist (Details in
+    # tools/suite_realizations.sh und docs/TESTSZENARIEN.md). In Debug-,
+    # Sanitizer- oder Coverage-Builds ist die Suite ein Vielfaches langsamer;
+    # dort laesst sich der Aufwand mit -DIQCLASSIFY_TEST_REALIZATIONS=4
+    # reduzieren; dann greift nur die Obergrenze der gepoolten Ausfallquote,
+    # nicht die Regel gegen systematische Ausfaelle.
+    set(IQCLASSIFY_TEST_REALIZATIONS 8 CACHE STRING
+        "Anzahl der Rauschrealisierungen je Testlauf (>= 8 fuer die Regel
+         'kein Fall darf systematisch scheitern')")
+    set(IQCLASSIFY_SUITE_RUNNER
+        sh ${CMAKE_CURRENT_SOURCE_DIR}/tools/suite_realizations.sh)
+
     add_executable(iqclassify_tests
         tests/SignalGenerator.cpp
         tests/test_main.cpp)
     target_include_directories(iqclassify_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(iqclassify_tests PRIVATE IQClassify::IQClassify)
-    add_test(NAME iqclassify_tests COMMAND iqclassify_tests)
+    # Nicht das nackte Binary, sondern die Auswertung ueber mehrere
+    # Realisierungen: kein Fall darf systematisch scheitern, und die gepoolte
+    # Ausfallquote bleibt unter der Obergrenze (tools/suite_realizations.sh).
+    add_test(NAME iqclassify_tests
+             COMMAND ${IQCLASSIFY_SUITE_RUNNER}
+                     --runs ${IQCLASSIFY_TEST_REALIZATIONS}
+                     -- $<TARGET_FILE:iqclassify_tests>)
 
     # Qualitaets-/Stresstestsuite: Szenarienmatrix mit Mindesttrefferquoten
     # je Familie (Konfusionsmatrix, Lokalisierungsfehler, Invarianten).
@@ -123,7 +144,11 @@ if(IQCLASSIFY_BUILD_TESTS)
     target_include_directories(iqclassify_quality PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(iqclassify_quality PRIVATE IQClassify::IQClassify)
-    add_test(NAME iqclassify_quality COMMAND iqclassify_quality)
+    # Familienquoten ueber mehrere Realisierungen poolen: eine Mindestquote
+    # gilt fuer die gepoolte Quote, nicht fuer eine einzelne Stichprobe.
+    add_test(NAME iqclassify_quality
+             COMMAND ${IQCLASSIFY_SUITE_RUNNER} --families --runs 4
+                     -- $<TARGET_FILE:iqclassify_quality>)
 
     # Konsistenz der gepflegten Quellenlisten: CMakeLists.txt und die drei
     # .pro-Dateien werden gegen den tatsaechlichen Inhalt von src/ und

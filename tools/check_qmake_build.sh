@@ -97,13 +97,25 @@ echo "Baue $PRO_NAME ($(printf '%s\n' $SOURCES | wc -l) Quellen) mit g++ ..."
 g++ -std=c++17 -O1 -ffp-contract=off -w $INC_FLAGS $SRC_PATHS -o "$BINARY"
 
 echo "Linken erfolgreich: die Quellenliste in $PRO_NAME ist vollstaendig."
-echo "Fuehre $TARGET aus ..."
+
+# Ausfuehren ueber die Auswertung mehrerer Rauschrealisierungen, damit hier
+# dieselbe Bewertungsregel gilt wie in CTest (kein Ein-Zug-Urteil; Details in
+# tools/suite_realizations.sh). Die Qualitaetsmatrix wird als Familienquote
+# gepoolt, die Hauptsuite ueber einzelne Testfaelle.
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+RUNNER="$SCRIPT_DIR/suite_realizations.sh"
+MODE=""
+case "$TARGET" in
+    *Quality*|*quality*) MODE="--families" ;;
+esac
+
+echo "Fuehre $TARGET aus ($RUNNER $MODE) ..."
 # Die Suiten geben ihre Quote selbst aus; der Exitcode ist das Ergebnis.
-(cd "$PRO_DIR" && "$BINARY") > "$WORK/run.log" 2>&1 || {
+(cd "$PRO_DIR" && sh "$RUNNER" $MODE -- "$BINARY") > "$WORK/run.log" 2>&1 || {
     rc=$?
     tail -40 "$WORK/run.log" >&2
     echo "FEHLER: $TARGET endete mit Exitcode $rc" >&2
     exit "$rc"
 }
-tail -3 "$WORK/run.log"
+tail -6 "$WORK/run.log"
 echo "OK: $TARGET laeuft mit der Quellenliste aus $PRO_NAME."

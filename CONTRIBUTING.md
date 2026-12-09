@@ -35,8 +35,11 @@ cmake -B build-strict -DCMAKE_BUILD_TYPE=Release \
       -DIQCLASSIFY_WARNINGS_AS_ERRORS=ON
 cmake --build build-strict --parallel
 
-# 2. Beide Suiten
+# 2. Beide Suiten (ctest wertet sie ueber mehrere Rauschrealisierungen aus)
 ctest --test-dir build-strict --output-on-failure
+
+#    ... oder direkt, um das Kippen einzelner Faelle zu sehen:
+#    sh tools/suite_realizations.sh --keep -- ./build-strict/iqclassify_tests
 
 # 3. Quellenlisten und Version
 cmake -DROOT=$PWD -P cmake/check_project_files.cmake
@@ -75,7 +78,10 @@ fertig, wenn:
 3. beide Suiten gruen sind - und die Qualitaetsmatrix **nicht** nur die
    Mindestquote haelt, sondern die Konfusionsmatrix sich nicht verschlechtert,
 4. `docs/TESTSZENARIEN.md` die betroffene Familie beschreibt, falls das
-   Verhalten dort sichtbar wird.
+   Verhalten dort sichtbar wird,
+5. der Messwert nicht aus **einer** Rauschrealisierung stammt: eine Schwelle
+   auf einen einzelnen Zug zu setzen, ist eine Kalibrierung auf Zufall
+   (`sh tools/suite_realizations.sh --keep -- ./build/iqclassify_tests`).
 
 Reine Zahlenverschiebungen ohne Messung werden nicht angenommen: die
 Schwellen sind der Kern der Klassifikationsqualitaet.
@@ -92,6 +98,16 @@ Schwellen sind der Kern der Klassifikationsqualitaet.
   Vergleichshelfern aus `test_main.cpp` benutzen, nicht mit Toleranz messen -
   Wrapper duerfen keine Abweichung erzeugen.
 - Neue Faelle immer **deterministisch** (feste Seeds, keine Uhrzeit).
+- Rauschen **nicht** mit `std::normal_distribution`,
+  `std::uniform_real_distribution` oder `std::uniform_int_distribution`
+  ziehen: deren Verhalten ist nicht genormt, die Testdaten haengen dann an
+  der libstdc++-Version (genau das liess den clang-Job mit 14 Faellen
+  scheitern, siehe `docs/TESTSZENARIEN.md`). Stattdessen
+  `iqtest::uniform01`/`uniformRange`/`uniformInt`/`normalSample` benutzen.
+- Wenn ein Fall an einer Entscheidungsschwelle liegt, ist **eine** Ziehung
+  keine Aussage: entweder eine Quote ueber mehrere Rauschzuege pruefen
+  (`Recorder::setSeedBase` + `rateOverTrials` in `test_main.cpp`) oder den
+  Fall in `test_quality.cpp` als Familie mit Mindestquote fuehren.
 - Erwartungswerte empirisch belegen und im Kommentar nennen ("gemessen:
   0.64 statt 0.56"), damit der naechste Leser nicht raten muss.
 

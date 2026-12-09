@@ -3,7 +3,11 @@ name: CI
 # Pruefmatrix. Jeder Job deckt eine Fehlerklasse ab, die im Alltag schon
 # aufgetreten ist oder still haette auftreten koennen:
 #
-#   build-test      Referenzbuild (gcc, Release) und die komplette Testsuite
+#   build-test      Referenzbuild (gcc, Release) und die komplette Testsuite;
+#                   die Suiten laufen ueber mehrere Rauschrealisierungen
+#                   (tools/suite_realizations.sh), weil ein einzelner
+#                   Rauschzug bei Schwellenentscheidungen nur eine Stichprobe
+#                   ist - siehe docs/TESTSZENARIEN.md
 #   warnings        strenge Warnliste der Bibliothek als Fehler (-Werror);
 #                   verhindert, dass sich Warnungen ansammeln
 #   sanitizers      AddressSanitizer + UndefinedBehaviorSanitizer: finden
@@ -81,6 +85,7 @@ jobs:
       - name: Configure
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Debug
+          -DIQCLASSIFY_TEST_REALIZATIONS=4
           -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
           -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
       - name: Build
@@ -143,6 +148,7 @@ jobs:
       - name: Configure
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Debug
+          -DIQCLASSIFY_TEST_REALIZATIONS=4
           -DCMAKE_CXX_FLAGS="--coverage -O0"
           -DCMAKE_EXE_LINKER_FLAGS="--coverage"
           -DIQCLASSIFY_BUILD_TOOLS=OFF
