@@ -110,6 +110,17 @@
 #include "iqclassify/Dsp.hpp"
 #include "iqclassify/iqclassify.hpp"
 
+// Die Versionsmakros muessen zueinander passen (SemVer-Konsistenz). Der
+// Abgleich gegen CMakeLists.txt laeuft im CTest iqclassify_project_files; hier
+// steht die Pruefung, die nur der Compiler machen kann.
+static_assert(IQCLASSIFY_VERSION_CODE ==
+                  IQCLASSIFY_VERSION_CODE_OF(IQCLASSIFY_VERSION_MAJOR,
+                                             IQCLASSIFY_VERSION_MINOR,
+                                             IQCLASSIFY_VERSION_PATCH),
+              "IQCLASSIFY_VERSION_CODE passt nicht zu MAJOR/MINOR/PATCH");
+static_assert(IQCLASSIFY_VERSION_MAJOR >= 1,
+              "IQClassify 1.x wird erwartet");
+
 namespace {
 
 int g_total = 0;
@@ -159,6 +170,161 @@ double modGridDist(double a, double b, int M) {
     if (d > g / 2) d -= g;
     if (d < -g / 2) d += g;
     return std::abs(d);
+}
+
+// ---------------------------------------------------------------------------
+// Bitgleiche Vergleiche: Grundlage der API-Paritaetstests
+// ---------------------------------------------------------------------------
+//
+// Die float-Varianten der Analyse-API sind reine Umwandlungs-Wrapper: sie
+// wandeln float -> double und rufen dann *dieselbe* Rechnung auf. Ein
+// Unterschied zwischen der double- und der float-Variante ist deshalb kein
+// Rundungsunterschied, sondern ein Fehler in der Umwandlung (oder im Slicing).
+// Die Vergleiche unten pruefen alle Felder, die die jeweilige Funktion fuellt,
+// bewusst mit == statt mit einer Toleranz.
+
+bool sameChirp(const iqclassify::ChirpParams& a,
+               const iqclassify::ChirpParams& b) {
+    return a.valid == b.valid && a.startSample == b.startSample &&
+           a.numSamples == b.numSamples && a.fStartNorm == b.fStartNorm &&
+           a.fEndNorm == b.fEndNorm && a.centerFreqNorm == b.centerFreqNorm &&
+           a.bandwidthNorm == b.bandwidthNorm && a.slopeNorm == b.slopeNorm &&
+           a.snrDb == b.snrDb && a.r2 == b.r2 && a.up == b.up;
+}
+
+bool sameFrank(const iqclassify::FrankParams& a,
+               const iqclassify::FrankParams& b) {
+    return a.valid == b.valid && a.startSample == b.startSample &&
+           a.numSamples == b.numSamples && a.order == b.order &&
+           a.codeLength == b.codeLength && a.chipRateNorm == b.chipRateNorm &&
+           a.centerFreqNorm == b.centerFreqNorm &&
+           a.bandwidthNorm == b.bandwidthNorm && a.snrDb == b.snrDb &&
+           a.r2 == b.r2 && a.codePhases == b.codePhases;
+}
+
+bool samePcode(const iqclassify::PcodeParams& a,
+               const iqclassify::PcodeParams& b) {
+    return a.valid == b.valid && a.subtype == b.subtype &&
+           a.startSample == b.startSample && a.numSamples == b.numSamples &&
+           a.order == b.order && a.codeLength == b.codeLength &&
+           a.chipRateNorm == b.chipRateNorm &&
+           a.centerFreqNorm == b.centerFreqNorm &&
+           a.bandwidthNorm == b.bandwidthNorm && a.snrDb == b.snrDb &&
+           a.r2 == b.r2 && a.lawErr == b.lawErr &&
+           a.codePhases == b.codePhases;
+}
+
+bool sameBarker(const iqclassify::BarkerParams& a,
+                const iqclassify::BarkerParams& b) {
+    return a.valid == b.valid && a.length == b.length && a.code == b.code &&
+           a.repeats == b.repeats && a.sps == b.sps &&
+           a.carrierFreqNorm == b.carrierFreqNorm &&
+           a.carrierPhaseAtStart == b.carrierPhaseAtStart &&
+           a.snrDb == b.snrDb;
+}
+
+bool samePskSync(const iqclassify::PskSync& a,
+                 const iqclassify::PskSync& b) {
+    return a.valid == b.valid && a.sps == b.sps &&
+           a.timingOffset == b.timingOffset &&
+           a.carrierFreqNorm == b.carrierFreqNorm &&
+           a.carrierPhaseAtStart == b.carrierPhaseAtStart &&
+           a.snrDb == b.snrDb && a.symbols == b.symbols;
+}
+
+bool sameSymbolStream(const iqclassify::SymbolStream& a,
+                      const iqclassify::SymbolStream& b) {
+    return a.valid == b.valid && a.type == b.type && a.sps == b.sps &&
+           a.timingOffset == b.timingOffset &&
+           a.carrierFreqNorm == b.carrierFreqNorm &&
+           a.carrierPhaseAtStart == b.carrierPhaseAtStart &&
+           a.symbols == b.symbols && a.symbolFreqs == b.symbolFreqs &&
+           a.fskTone == b.fskTone;
+}
+
+// Vergleicht die gemeinsamen Parameterfelder plus alle typabhaengigen Bloecke.
+bool sameParams(const iqclassify::ModulationParams& a,
+                const iqclassify::ModulationParams& b) {
+    if (!(a.valid == b.valid && a.type == b.type &&
+          a.startSample == b.startSample && a.numSamples == b.numSamples &&
+          a.transientSymbols == b.transientSymbols &&
+          a.transientSamples == b.transientSamples &&
+          a.carrierFreqNorm == b.carrierFreqNorm &&
+          a.carrierPhaseAtStart == b.carrierPhaseAtStart &&
+          a.freqOffsetNorm == b.freqOffsetNorm && a.sps == b.sps &&
+          a.symbolRateNorm == b.symbolRateNorm &&
+          a.timingOffset == b.timingOffset &&
+          a.numSymbols == b.numSymbols && a.order == b.order &&
+          a.bitsPerSymbol == b.bitsPerSymbol &&
+          a.amplitudeRms == b.amplitudeRms && a.powerDb == b.powerDb &&
+          a.bandwidthNorm == b.bandwidthNorm &&
+          a.excessBandwidth == b.excessBandwidth && a.snrDb == b.snrDb &&
+          a.evmRmsPercent == b.evmRmsPercent && a.merDb == b.merDb &&
+          a.snrSymbolDb == b.snrSymbolDb &&
+          a.dcOffsetNorm == b.dcOffsetNorm &&
+          a.iqImbalanceValid == b.iqImbalanceValid &&
+          a.iqGainImbalanceDb == b.iqGainImbalanceDb &&
+          a.iqQuadratureErrorDeg == b.iqQuadratureErrorDeg))
+        return false;
+    return sameChirp(a.chirp, b.chirp) && sameFrank(a.frank, b.frank) &&
+           samePcode(a.pcode, b.pcode) && sameBarker(a.barker, b.barker) &&
+           a.fsk.valid == b.fsk.valid && a.fsk.sps == b.fsk.sps &&
+           a.fsk.toneSpacingNorm == b.fsk.toneSpacingNorm &&
+           a.fsk.deviationNorm == b.fsk.deviationNorm &&
+           a.fsk.separationDb == b.fsk.separationDb &&
+           a.ofdm.valid == b.ofdm.valid && a.ofdm.fftSize == b.ofdm.fftSize &&
+           a.ofdm.cpLen == b.ofdm.cpLen &&
+           a.ofdm.subcarrierOrder == b.ofdm.subcarrierOrder;
+}
+
+bool sameDemod(const iqclassify::DemodResult& a,
+               const iqclassify::DemodResult& b) {
+    return a.valid == b.valid && a.type == b.type &&
+           a.startSample == b.startSample && a.numSamples == b.numSamples &&
+           a.sps == b.sps && a.symbolRateNorm == b.symbolRateNorm &&
+           a.timingOffset == b.timingOffset &&
+           a.transientSymbols == b.transientSymbols &&
+           a.transientSamples == b.transientSamples &&
+           a.carrierFreqNorm == b.carrierFreqNorm &&
+           a.carrierPhaseAtStart == b.carrierPhaseAtStart &&
+           a.order == b.order && a.bitsPerSymbol == b.bitsPerSymbol &&
+           a.ambiguityCandidates == b.ambiguityCandidates &&
+           a.ambiguityIndex == b.ambiguityIndex &&
+           a.symbols == b.symbols && a.decisions == b.decisions &&
+           a.symbolIndex == b.symbolIndex && a.bits == b.bits &&
+           a.symbolFreqs == b.symbolFreqs && a.fskTone == b.fskTone &&
+           a.fftSize == b.fftSize && a.cpLen == b.cpLen &&
+           a.numSubcarriers == b.numSubcarriers &&
+           a.subcarrierIndex == b.subcarrierIndex &&
+           a.evmRmsPercent == b.evmRmsPercent && a.merDb == b.merDb;
+}
+
+bool samePulses(const std::vector<iqclassify::PulseResult>& a,
+                const std::vector<iqclassify::PulseResult>& b) {
+    if (a.size() != b.size()) return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const iqclassify::PulseResult& x = a[i];
+        const iqclassify::PulseResult& y = b[i];
+        if (!(x.startSample == y.startSample && x.numSamples == y.numSamples &&
+              x.centerFreqNorm == y.centerFreqNorm &&
+              x.bandwidthNorm == y.bandwidthNorm && x.snrDb == y.snrDb &&
+              x.startSampleFine == y.startSampleFine &&
+              x.numSamplesFine == y.numSamplesFine &&
+              x.centerFreqRefined == y.centerFreqRefined &&
+              x.coarse == y.coarse && x.modulation == y.modulation &&
+              x.confidence == y.confidence &&
+              x.confidenceRaw == y.confidenceRaw &&
+              x.correctionDrift == y.correctionDrift &&
+              x.correctionEcho == y.correctionEcho &&
+              x.correctionImageReject == y.correctionImageReject &&
+              x.burstIndex == y.burstIndex &&
+              x.burstCount == y.burstCount &&
+              x.burstModulation == y.burstModulation &&
+              x.burstConfidence == y.burstConfidence &&
+              x.ambiguous == y.ambiguous))
+            return false;
+    }
+    return true;
 }
 
 bool scenario(const char* name, const std::vector<iqtest::cd>& buf,
@@ -4468,6 +4634,345 @@ int main() {
                             "settle-ofdm-agc", res.size(), k0,
                             pm.ofdm.ofdmSymbols, errs, cmp);
                 for (const auto& r : res) printPulse(r);
+            }
+        }
+    }
+
+    // 19. API-Paritaet (float/double), Schalter und Versionskennung
+    //
+    // Zwei Aussagen, die vorher nirgends geprueft wurden:
+    //
+    // (a) Die float-Varianten der Analyse-API sind reine Umwandlungs-Wrapper
+    //     (float -> double vor der Rechnung). Sie muessen deshalb *bitgleich*
+    //     dasselbe liefern wie die double-Varianten. Von den neun Varianten
+    //     waren sieben in dieser Suite nie aufgerufen (analyzeAllF,
+    //     synchronizePskF, analyzeChirpF, analyzeFrankF, analyzePcodeF,
+    //     analyzeBarkerF, extractSymbolsF) - ein Umwandlungsfehler dort waere
+    //     unbemerkt geblieben.
+    //
+    // (b) Die Konfigurationsschalter qamImageReject und qamClipModel sowie
+    //     parallelMinSamples liefen in keinem Test. Fuer die QAM-Schalter
+    //     gibt es unten je ein Szenario, in dem der Schalter nachweislich
+    //     wirkt (bzw. wirken muesste); bei der Parallelitaet wird geprueft,
+    //     dass die Ergebnisse threadzahl-unabhaengig identisch sind.
+    {
+        // Float-Puffer und den daraus zurueckgerechneten double-Puffer
+        // erzeugen: nur so sehen beide Pfade exakt dieselben Eingabewerte,
+        // und Bitgleichheit ist die richtige Erwartung (keine Toleranz).
+        auto toFloat = [](const std::vector<iqtest::cd>& d) {
+            std::vector<std::complex<float>> f(d.size());
+            for (std::size_t i = 0; i < d.size(); ++i)
+                f[i] = std::complex<float>(static_cast<float>(d[i].real()),
+                                           static_cast<float>(d[i].imag()));
+            return f;
+        };
+        auto toDouble = [](const std::vector<std::complex<float>>& f) {
+            std::vector<iqtest::cd> d(f.size());
+            for (std::size_t i = 0; i < f.size(); ++i)
+                d[i] = iqtest::cd(static_cast<double>(f[i].real()),
+                                  static_cast<double>(f[i].imag()));
+            return d;
+        };
+
+        // Vergleicht alle Analyse-Aufrufe der double- und der float-Variante
+        // fuer denselben Puffer. withBulk schaltet zusaetzlich analyzeAll(F)
+        // ein (teuer, weil es analyzeParameters je Puls wiederholt - einmal
+        // reicht fuer die Abdeckung).
+        auto parity = [&](const char* label, const std::vector<iqtest::cd>& sig,
+                          double fc, bool withBulk) {
+            ++g_total;
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, fc, 20.0);
+            rec.silence(2000);
+            const std::vector<std::complex<float>> bufF = toFloat(rec.buffer());
+            const std::vector<iqtest::cd> bufD = toDouble(bufF);
+            iqclassify::ClassifierConfig cfg;
+            iqclassify::ModulationClassifier clf(cfg);
+            const std::vector<iqclassify::PulseResult> resD =
+                clf.classify(bufD.data(), bufD.size());
+            const std::vector<iqclassify::PulseResult> resF =
+                clf.classifyF(bufF.data(), bufF.size());
+
+            std::string bad;
+            auto note = [&bad](const char* what, bool same) {
+                if (same) return;
+                if (!bad.empty()) bad += ", ";
+                bad += what;
+            };
+            note("classify", samePulses(resD, resF));
+            if (resD.empty()) {
+                std::printf("[FAIL] %-24s kein Puls (Paritaet nicht pruefbar)\n",
+                            label);
+                return;
+            }
+            if (withBulk) {
+                const auto pD =
+                    clf.analyzeAll(bufD.data(), bufD.size(), resD);
+                const auto pF =
+                    clf.analyzeAllF(bufF.data(), bufF.size(), resF);
+                bool same = pD.size() == pF.size();
+                for (std::size_t i = 0; same && i < pD.size(); ++i)
+                    same = sameParams(pD[i], pF[i]);
+                note("analyzeAll", same);
+            }
+            for (std::size_t i = 0; i < resD.size(); ++i) {
+                const iqclassify::PulseResult& pr = resD[i];
+                note("analyzeParameters",
+                     sameParams(
+                         clf.analyzeParameters(bufD.data(), bufD.size(), pr),
+                         clf.analyzeParametersF(bufF.data(), bufF.size(), pr)));
+                note("synchronizePsk",
+                     samePskSync(
+                         clf.synchronizePsk(bufD.data(), bufD.size(), pr),
+                         clf.synchronizePskF(bufF.data(), bufF.size(), pr)));
+                note("analyzeChirp",
+                     sameChirp(clf.analyzeChirp(bufD.data(), bufD.size(), pr),
+                               clf.analyzeChirpF(bufF.data(), bufF.size(),
+                                                 pr)));
+                note("analyzeFrank",
+                     sameFrank(clf.analyzeFrank(bufD.data(), bufD.size(), pr),
+                               clf.analyzeFrankF(bufF.data(), bufF.size(),
+                                                 pr)));
+                note("analyzePcode",
+                     samePcode(clf.analyzePcode(bufD.data(), bufD.size(), pr),
+                               clf.analyzePcodeF(bufF.data(), bufF.size(),
+                                                 pr)));
+                note("analyzeBarker",
+                     sameBarker(
+                         clf.analyzeBarker(bufD.data(), bufD.size(), pr),
+                         clf.analyzeBarkerF(bufF.data(), bufF.size(), pr)));
+                note("extractSymbols",
+                     sameSymbolStream(
+                         clf.extractSymbols(bufD.data(), bufD.size(), pr),
+                         clf.extractSymbolsF(bufF.data(), bufF.size(), pr)));
+                note("demodulate",
+                     sameDemod(
+                         clf.demodulate(bufD.data(), bufD.size(), pr),
+                         clf.demodulateF(bufF.data(), bufF.size(), pr)));
+            }
+            if (bad.empty()) {
+                ++g_ok;
+                std::printf("[OK ] %-24s %zu Pulse, alle %s bitgleich\n",
+                            label, resD.size(), "float/double");
+            } else {
+                std::printf("[FAIL] %-24s float-Variante weicht ab: %s\n",
+                            label, bad.c_str());
+                for (const auto& r : resD) printPulse(r);
+            }
+        };
+
+        {
+            std::mt19937 rng(4242);
+            parity("parity-bpsk", iqtest::genPsk(rng, 2, 400, 8), 0.05, true);
+            parity("parity-qpsk", iqtest::genPsk(rng, 4, 400, 8), -0.05, false);
+            parity("parity-qam16", iqtest::genQam(rng, 16, 1000, 8), 0.10,
+                   false);
+            parity("parity-qam64", iqtest::genQam(rng, 64, 1000, 8), -0.10,
+                   false);
+            parity("parity-fsk2", iqtest::genFsk2(rng, 400, 8), 0.0, false);
+            parity("parity-ofdm", iqtest::genOfdm(rng, 64, 16, 60, 0.6), 0.0,
+                   false);
+            parity("parity-cw", iqtest::genCw(rng, 3000), 0.12, false);
+            parity("parity-chirp", iqtest::genChirp(3000, 0.2), 0.0, false);
+            parity("parity-frank", iqtest::genFrank(rng, 8, 8), 0.0, false);
+            parity("parity-pcode", iqtest::genPcode(rng, 1, 8, 8), 0.0, false);
+            parity("parity-barker", iqtest::genBarker(rng, 13, 8, 2), 0.0,
+                   false);
+        }
+
+        {   // IQ-Bildkorrektur vor der QAM-Ordnungsschwelle
+            // (ClassifierConfig::qamImageReject, Default an).
+            //
+            // Messwert (20 dB, QAM16, 2.5 dB Amplitudenfehler und 0.10 rad
+            // Quadraturfehler): ohne Korrektur sinkt die Konfidenz auf 0.56,
+            // mit Korrektur bleibt sie bei 0.64, und das Ergebnis meldet
+            // correctionImageReject == true. Geprueft wird beides: dass der
+            // Schalter wirkt (Flag gesetzt) und dass die Ordnung stimmt.
+            std::mt19937 rng(91);
+            const std::vector<iqtest::cd> sig =
+                iqtest::applyIqImbalance(iqtest::genQam(rng, 16, 1000, 8), 2.5,
+                                         0.10);
+            iqtest::Recorder rec;
+            rec.silence(2000);
+            rec.add(sig, 0.05, 20.0);
+            rec.silence(2000);
+            iqclassify::ClassifierConfig on;
+            on.qamImageReject = true;
+            iqclassify::ClassifierConfig off;
+            off.qamImageReject = false;
+            const iqclassify::ModulationClassifier clfOn(on);
+            const iqclassify::ModulationClassifier clfOff(off);
+            const auto resOn =
+                clfOn.classify(rec.buffer().data(), rec.buffer().size());
+            const auto resOff =
+                clfOff.classify(rec.buffer().data(), rec.buffer().size());
+            // Der zweite Teil der Pruefung ist der dokumentierte Vertrag:
+            // eine angewandte Empfaenger-Korrektur setzt `ambiguous`, weil die
+            // Entscheidung dann nicht auf direkt gemessener, unveraenderter
+            // Evidenz beruht. Wer das Flag auswertet, muss sich darauf
+            // verlassen koennen.
+            const bool okOn = resOn.size() == 1 &&
+                              resOn[0].modulation ==
+                                  iqclassify::ModulationType::QAM16 &&
+                              resOn[0].correctionImageReject &&
+                              resOn[0].ambiguous;
+            ++g_total;
+            if (okOn) {
+                ++g_ok;
+                std::printf("[OK ] %-24s QAM16, Bildkorrektur aktiv, "
+                            "ambiguous (Konfidenz %.2f)\n",
+                            "img-reject-on", resOn[0].confidence);
+            } else {
+                std::printf("[FAIL] %-24s n=%zu %s imgFlag=%d ambiguous=%d\n",
+                            "img-reject-on", resOn.size(),
+                            resOn.empty()
+                                ? "-"
+                                : iqclassify::toString(resOn[0].modulation),
+                            resOn.empty() ? 0
+                                          : (int)resOn[0].correctionImageReject,
+                            resOn.empty() ? 0 : (int)resOn[0].ambiguous);
+            }
+            ++g_total;
+            const bool okOff = resOff.size() == 1 &&
+                               resOff[0].modulation ==
+                                   iqclassify::ModulationType::QAM16;
+            if (okOff) {
+                ++g_ok;
+                std::printf("[OK ] %-24s QAM16 ohne Korrektur "
+                            "(Konfidenz %.2f <= %.2f)\n",
+                            "img-reject-off", resOff[0].confidence,
+                            resOn[0].confidence);
+            } else {
+                std::printf("[FAIL] %-24s n=%zu\n", "img-reject-off",
+                            resOff.size());
+            }
+        }
+
+        {   // Begrenzungsmodell der QAM-Ordnung
+            // (ClassifierConfig::qamClipModel, Default aus): die ideale
+            // Konstellation wird auf den gemessenen Begrenzungsradius
+            // gekappt. Beide Einstellungen muessen die richtige Ordnung
+            // liefern - das Modell ist eine Zusatzannahme, keine Voraussetzung.
+            std::mt19937 rng(97);
+            struct ClipCase {
+                const char* name;
+                int m;
+                double crest;
+                iqclassify::ModulationType expect;
+            };
+            const ClipCase cases[] = {
+                {"clip-qam16-1.5", 16, 1.5,
+                 iqclassify::ModulationType::QAM16},
+                {"clip-qam64-1.3", 64, 1.3,
+                 iqclassify::ModulationType::QAM64},
+            };
+            for (const ClipCase& c : cases) {
+                const std::vector<iqtest::cd> sig = iqtest::clipPulse(
+                    iqtest::genQam(rng, c.m, 1000, 8), c.crest);
+                iqtest::Recorder rec;
+                rec.silence(2000);
+                rec.add(sig, 0.05, 20.0);
+                rec.silence(2000);
+                iqclassify::ClassifierConfig on;
+                on.qamClipModel = true;
+                iqclassify::ClassifierConfig off;
+                off.qamClipModel = false;
+                const auto resOn = iqclassify::ModulationClassifier(on).classify(
+                    rec.buffer().data(), rec.buffer().size());
+                const auto resOff =
+                    iqclassify::ModulationClassifier(off).classify(
+                        rec.buffer().data(), rec.buffer().size());
+                ++g_total;
+                const bool ok = resOn.size() == 1 &&
+                                resOff.size() == 1 &&
+                                resOn[0].modulation == c.expect &&
+                                resOff[0].modulation == c.expect;
+                if (ok) {
+                    ++g_ok;
+                    std::printf("[OK ] %-24s %s (Modell an und aus)\n", c.name,
+                                iqclassify::toString(c.expect));
+                } else {
+                    std::printf("[FAIL] %-24s erwartet %s, an=%s aus=%s\n",
+                                c.name, iqclassify::toString(c.expect),
+                                resOn.empty() ? "-"
+                                              : iqclassify::toString(
+                                                    resOn[0].modulation),
+                                resOff.empty() ? "-"
+                                               : iqclassify::toString(
+                                                     resOff[0].modulation));
+                }
+            }
+        }
+
+        {   // Parallelitaetsschwelle (ClassifierConfig::parallelMinSamples):
+            // oberhalb der Schwelle wird parallel gerechnet, darunter seriell.
+            // Beide Wege muessen *dieselben* Pulse in derselben Reihenfolge
+            // liefern - die Ausgabereihenfolge ist ein dokumentierter Vertrag
+            // und darf nicht von der Threadanzahl abhaengen (die Ergebnisse
+            // liegen deshalb je Arbeitsschritt, nicht je Thread).
+            std::mt19937 rng(5);
+            iqtest::Recorder rec;
+            rec.silence(20000);
+            rec.add(iqtest::genPsk(rng, 4, 400, 8), 0.10, 20.0);
+            rec.silence(20000);
+            rec.add(iqtest::genFsk2(rng, 400, 8), -0.10, 20.0);
+            rec.silence(20000);
+            rec.add(iqtest::genCw(rng, 3000), 0.20, 20.0);
+            rec.silence(20000);
+            iqclassify::ClassifierConfig ser;
+            ser.threads = 1;
+            iqclassify::ClassifierConfig par;
+            par.threads = 8;
+            par.parallelMinSamples = 0;   // Parallelitaet erzwingen
+            iqclassify::ClassifierConfig def;   // threads auto, Schwelle 32768
+            const auto ref =
+                iqclassify::ModulationClassifier(ser).classify(
+                    rec.buffer().data(), rec.buffer().size());
+            const auto forced =
+                iqclassify::ModulationClassifier(par).classify(
+                    rec.buffer().data(), rec.buffer().size());
+            const auto automatic =
+                iqclassify::ModulationClassifier(def).classify(
+                    rec.buffer().data(), rec.buffer().size());
+            ++g_total;
+            const bool sameForced = samePulses(ref, forced);
+            if (sameForced) {
+                ++g_ok;
+                std::printf("[OK ] %-24s n=%zu, seriell == parallel (8)\n",
+                            "parallel-forced", rec.buffer().size());
+            } else {
+                std::printf("[FAIL] %-24s seriell %zu Pulse, parallel %zu\n",
+                            "parallel-forced", ref.size(), forced.size());
+            }
+            ++g_total;
+            if (samePulses(ref, automatic)) {
+                ++g_ok;
+                std::printf("[OK ] %-24s seriell == automatisch\n",
+                            "parallel-default");
+            } else {
+                std::printf("[FAIL] %-24s seriell %zu Pulse, automatisch %zu\n",
+                            "parallel-default", ref.size(), automatic.size());
+            }
+        }
+
+        {   // Versionskennung: die Makros muessen zueinander und zur
+            // Zeichenkette passen (der Compiler prueft CODE ==
+            // CODE_OF(MAJOR, MINOR, PATCH) per static_assert; hier kommt die
+            // Zeichenkette dazu, die kein static_assert ausserhalb von C++20
+            // vergleichen kann).
+            ++g_total;
+            char expect[32];
+            std::snprintf(expect, sizeof expect, "%d.%d.%d",
+                          IQCLASSIFY_VERSION_MAJOR, IQCLASSIFY_VERSION_MINOR,
+                          IQCLASSIFY_VERSION_PATCH);
+            if (std::string(expect) == IQCLASSIFY_VERSION_STRING) {
+                ++g_ok;
+                std::printf("[OK ] %-24s %s (code %d)\n", "version-macros",
+                            IQCLASSIFY_VERSION_STRING, IQCLASSIFY_VERSION_CODE);
+            } else {
+                std::printf("[FAIL] %-24s String %s != %s\n", "version-macros",
+                            IQCLASSIFY_VERSION_STRING, expect);
             }
         }
     }
