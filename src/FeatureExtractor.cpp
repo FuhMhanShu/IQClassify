@@ -234,19 +234,23 @@ Features extractFeatures(const std::vector<std::complex<double>>& y,
             *sl = 0.0;
             *inFrac = 0.0;
             if (b <= a + 2) return;
-            const std::size_t nb = b - a;
-            std::vector<double> xs(nb, 0.0), ys(nb, 0.0), ws(nb, 0.0);
-            for (std::size_t k = 0; k < nb; ++k) {
+            // Eigene Namen (halfLen/halfX/...): die gleichnamigen Variablen
+            // des umgebenden Ganzpuls-Fits bleiben fuer sich - sonst sieht ein
+            // Leser nicht, welche Stichprobe gerade gefittet wird.
+            const std::size_t halfLen = b - a;
+            std::vector<double> halfX(halfLen, 0.0), halfY(halfLen, 0.0),
+                halfW(halfLen, 0.0);
+            for (std::size_t k = 0; k < halfLen; ++k) {
                 const std::size_t i = a + k;
-                xs[k] = static_cast<double>(i);
-                ys[k] = fi[i];
-                ws[k] = f.env[i] * f.env[i];
+                halfX[k] = static_cast<double>(i);
+                halfY[k] = fi[i];
+                halfW[k] = f.env[i] * f.env[i];
             }
-            const detail::RobustLine rl =
-                detail::robustLineFit(xs.data(), ys.data(), ws.data(), nb);
-            *r2 = rl.r2;
-            *sl = rl.slope;
-            *inFrac = rl.inlierFrac;
+            const detail::RobustLine halfFit = detail::robustLineFit(
+                halfX.data(), halfY.data(), halfW.data(), halfLen);
+            *r2 = halfFit.r2;
+            *sl = halfFit.slope;
+            *inFrac = halfFit.inlierFrac;
         };
         // Saegezahn-Erkennung: groesster Abfall von f_inst an einer inneren
         // Stelle (Faltung am Chip-Rand, z. B. P3-Code); beide Seiten muessen
@@ -498,8 +502,8 @@ std::vector<std::pair<std::size_t, std::size_t>> timeCrops(
             const std::size_t gapHi =
                 std::min(nb, (crops[i].first + cfg.segMargin) / w);
             double gmin = 1e300;
-            for (std::size_t g = gapLo; g < gapHi; ++g)
-                gmin = std::min(gmin, energy[g]);
+            for (std::size_t gi = gapLo; gi < gapHi; ++gi)
+                gmin = std::min(gmin, energy[gi]);
             // Aussetzer-Bruecke: ein kurzer Einbruch bis auf den Rauschboden
             // (Interferenz-Blanking, Dropout, Notch) ist kein Pulsende.
             // Die Laenge wird auf den rohen Hysterese-Grenzen gemessen, also

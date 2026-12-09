@@ -449,17 +449,21 @@ int detectFrankOrder(const Features& f, const ClassifierConfig& cfg,
                     r -= p / 2.0;
                     u[k] = u[k - 1] + r;
                 }
-                double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+                // Eigene Namen (dir*): die Summen des Ganzpuls-Chirp-Fits
+                // heissen sx/sy/... und dienen einer anderen Geraden.
+                double dirSumX = 0.0, dirSumY = 0.0, dirSumXX = 0.0,
+                       dirSumXY = 0.0;
                 const double R = static_cast<double>(lm.size());
                 for (std::size_t k = 0; k < lm.size(); ++k) {
-                    sx += lp[k];
-                    sy += u[k];
-                    sxx += lp[k] * lp[k];
-                    sxy += lp[k] * u[k];
+                    dirSumX += lp[k];
+                    dirSumY += u[k];
+                    dirSumXX += lp[k] * lp[k];
+                    dirSumXY += lp[k] * u[k];
                 }
-                const double den = R * sxx - sx * sx;
-                if (std::abs(den) > 1e-30)
-                    *dirOut = (R * sxy - sx * sy) / den;
+                const double dirDet = R * dirSumXX - dirSumX * dirSumX;
+                if (std::abs(dirDet) > 1e-30)
+                    *dirOut =
+                        (R * dirSumXY - dirSumX * dirSumY) / dirDet;
             }
         }
     }
@@ -2271,10 +2275,8 @@ std::vector<std::complex<double>> ModulationClassifier::extractPulse(
     if (!(bw > 0.0)) bw = 1.0 / static_cast<double>(nft);
     // Bandmaske um die feine Mittenfrequenz (zyklische Bin-Koordinaten,
     // BandExtractor::extract fuegt den Waechter selbst hinzu).
-    const long lo = static_cast<long>(std::lround(
-        (fc - 0.5 * bw) * static_cast<double>(nft)));
-    long hi = static_cast<long>(std::lround(
-        (fc + 0.5 * bw) * static_cast<double>(nft)));
+    const long lo = std::lround((fc - 0.5 * bw) * static_cast<double>(nft));
+    long hi = std::lround((fc + 0.5 * bw) * static_cast<double>(nft));
     if (hi - lo < 1) hi = lo + 1;
     const BandExtractor bxs(cfg_);
     const BandExtractor::Slice slice =
@@ -2520,7 +2522,8 @@ FrankParams ModulationClassifier::analyzeFrank(
         cfgA = scaleForUpsample(cfg_, U);
         y = Channelizer::upsample(y, U);
     }
-    const double bwFeat = pulse.bandwidthNorm / static_cast<double>(U);
+    const double bwFeat =
+        static_cast<double>(pulse.bandwidthNorm) / static_cast<double>(U);
     const Features f =
         extractFeatures(y, pulse.centerFreqRefined, bwFeat,
                         pulse.bandBins * U, pulse.snrDb, pulse.spectralFlatnessDb,
@@ -2610,7 +2613,8 @@ PcodeParams ModulationClassifier::analyzePcode(
         cfgA = scaleForUpsample(cfg_, U);
         y = Channelizer::upsample(y, U);
     }
-    const double bwFeat = pulse.bandwidthNorm / static_cast<double>(U);
+    const double bwFeat =
+        static_cast<double>(pulse.bandwidthNorm) / static_cast<double>(U);
     const Features f =
         extractFeatures(y, pulse.centerFreqRefined, bwFeat,
                         pulse.bandBins * U, pulse.snrDb, pulse.spectralFlatnessDb,
@@ -2703,7 +2707,8 @@ BarkerParams ModulationClassifier::analyzeBarker(
         cfgA = scaleForUpsample(cfg_, U);
         y = Channelizer::upsample(y, U);
     }
-    const double bwFeat = pulse.bandwidthNorm / static_cast<double>(U);
+    const double bwFeat =
+        static_cast<double>(pulse.bandwidthNorm) / static_cast<double>(U);
     const Features f =
         extractFeatures(y, pulse.centerFreqRefined, bwFeat,
                         pulse.bandBins * U, pulse.snrDb, pulse.spectralFlatnessDb,

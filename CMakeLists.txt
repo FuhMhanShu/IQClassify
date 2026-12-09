@@ -39,11 +39,14 @@ add_library(IQClassify STATIC
 # spaeteren find_package-Bezug brechen.
 add_library(IQClassify::IQClassify ALIAS IQClassify)
 
+# third_party ist SYSTEM-Include: Warnungen aus fremdem Code (pocketfft)
+# sollen nicht als Warnungen dieses Projekts erscheinen. Das ist die
+# Voraussetzung dafuer, dass eine strenge Warnliste unten praktikabel bleibt.
 target_include_directories(IQClassify
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
-    PRIVATE
+    SYSTEM PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pocketfft)
 
 # Die C++17-Anforderung wird an Konsumenten *vererbt*. CMAKE_CXX_STANDARD
@@ -52,8 +55,28 @@ target_include_directories(IQClassify
 # aelter) uebersetzen und an den Headern scheitern.
 target_compile_features(IQClassify PUBLIC cxx_std_17)
 
+option(IQCLASSIFY_WARNINGS_AS_ERRORS
+       "Warnungen der Bibliothek als Fehler behandeln (CI)" OFF)
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(IQClassify PRIVATE -Wall -Wextra)
+    # Strenge Warnliste fuer die *Bibliothek*. Sie steht bewusst nur am Ziel
+    # IQClassify und nicht global: die Test- und Werkzeugziele verwenden
+    # printf-Idiome (float wird in variadischen Argumenten zu double
+    # erweitert) und C-Casts, die hier als Fehler nichts bringen wuerden.
+    #
+    # -Wuseless-cast und -Wnull-dereference fehlen absichtlich: beide melden
+    # im dritten Header (pocketfft) Faelle, die erst nach dem Inlining in
+    # unseren Uebersetzungseinheiten sichtbar werden - auch als
+    # SYSTEM-Include. In src/ gibt es nach dem Aufraeumen keinen Fall mehr,
+    # ein Gate wuerde also nur fremden Code bewerten.
+    target_compile_options(IQClassify PRIVATE
+        -Wall -Wextra -Wshadow -Wcast-qual -Wdouble-promotion -Wformat=2
+        -Wduplicated-cond -Wduplicated-branches -Wlogical-op
+        -Wnon-virtual-dtor -Woverloaded-virtual
+        -Wzero-as-null-pointer-constant)
+    if(IQCLASSIFY_WARNINGS_AS_ERRORS)
+        target_compile_options(IQClassify PRIVATE -Werror)
+    endif()
 endif()
 
 if(IQCLASSIFY_BUILD_TESTS)

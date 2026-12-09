@@ -35,10 +35,11 @@ void fftInPlace(std::vector<cd>& a, bool invert) {
     stride.assign(1, static_cast<ptrdiff_t>(sizeof(cd)));
     axes.assign(1, 0);
     const double fct = invert ? 1.0 / static_cast<double>(n) : 1.0;
+    // cd ist std::complex<double>; pocketfft erwartet Zeiger auf genau diesen
+    // Typ. Ein reinterpret_cast waere hier nur Rauschen (und auf Systemen mit
+    // anderem Layout von std::complex gefaehrlich).
     pocketfft::c2c<double>(shape, stride, stride, axes, !invert,
-                          reinterpret_cast<const std::complex<double>*>(a.data()),
-                          reinterpret_cast<std::complex<double>*>(a.data()), fct,
-                          1);
+                           a.data(), a.data(), fct, 1);
 }
 
 std::vector<cd> fftPadded(const cd* x, std::size_t len, std::size_t n,

@@ -203,10 +203,11 @@ std::pair<double, double> rsFromCyclic(const std::vector<double>& env2,
     const auto magW = [&](long k) -> double {
         return magsW[static_cast<std::size_t>(k - kLoW)];
     };
-    std::vector<double> mags(magsW.begin() +
-                                 static_cast<std::ptrdiff_t>(kLo - kLoW),
-                             magsW.begin() +
-                                 static_cast<std::ptrdiff_t>(kHi - kLoW));
+    // Iteratordifferenz direkt aus den Lag-Indizes; die Umrechnung nach
+    // ptrdiff_t nimmt der Iterator selbst vor (der frueher explizit
+    // hingeschriebene Cast war ein No-op).
+    std::vector<double> mags(magsW.begin() + (kLo - kLoW),
+                             magsW.begin() + (kHi - kLoW));
     std::sort(mags.begin(), mags.end());
     const double med = !mags.empty() ? mags[mags.size() / 2] : 0.0;
     // Linien-Auswahl: Bei kurzen Pulsen (wenige Symbole) liegt unter der

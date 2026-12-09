@@ -415,8 +415,10 @@ OfdmFit bestOfdmFit(const iqclassify::ModulationClassifier& clf,
                 if (it == jOf.end()) continue;
                 ++cnt;
                 const iqtest::cd txp = txPoints[s * mgen + it->second];
-                const iqtest::cd t2(mirror ? txp.real() : txp.real(),
-                                    mirror ? -txp.imag() : txp.imag());
+                // Spiegeln betrifft nur den Imaginaerteil; der Realteil ist
+                // in beiden Faellen derselbe (der fruehere Bedingungsterm war
+                // identisch in beiden Zweigen).
+                const iqtest::cd t2(txp.real(), mirror ? -txp.imag() : txp.imag());
                 if (std::abs(d.decisions[k] - t2 * e) <= 1e-6) ++hit;
             }
             if (hit > bestHit) {
