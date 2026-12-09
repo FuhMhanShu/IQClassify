@@ -192,10 +192,13 @@ awk -v runs="$runs" -v needed="$needed" -v maxrate="$max_fail_rate" '
         }
     }
     END {
+        # Regel 1 wird erst ab 8 Realisierungen bewertet (siehe Kopf); darunter
+        # waere "in allen Zuegen gescheitert" nicht von Zufall zu unterscheiden.
+        rule1_on = (runs >= 8)
         instable = 0; systematic = 0
         for (i = 1; i <= n; ++i) {
             f = names[i]
-            if (fail[f] > 0 && pass[f] == 0) {
+            if (fail[f] > 0 && pass[f] == 0 && rule1_on) {
                 systematic++
                 printf "  SYSTEMATISCH: %-30s in %d/%d Realisierungen gescheitert\n", f, fail[f], runs
             } else if (fail[f] > 0) {
@@ -224,7 +227,7 @@ awk -v runs="$runs" -v needed="$needed" -v maxrate="$max_fail_rate" '
 
         rate = (n * runs > 0) ? 100.0 * totalFails / (n * runs) : 0
         printf "\nAusfallquote gepoolt: %.2f %% (Obergrenze %.1f %%), instabile Faelle: %d\n", rate, maxrate, instable
-        rule1 = (runs >= 8)
+        rule1 = rule1_on
         if (!rule1)
             printf "Hinweis: Regel 1 (systematische Ausfaelle) wird erst ab 8 Realisierungen geprueft;\n         bei %d Zuegen koennte ein Grenzfall zufaellig in allen scheitern.\n", runs
         bad = (rule1 && systematic > 0) || (rate > maxrate)

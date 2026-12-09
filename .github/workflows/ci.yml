@@ -85,7 +85,7 @@ jobs:
       - name: Configure
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Debug
-          -DIQCLASSIFY_TEST_REALIZATIONS=4
+          -DIQCLASSIFY_TEST_REALIZATIONS=2
           -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
           -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
       - name: Build
@@ -148,7 +148,7 @@ jobs:
       - name: Configure
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Debug
-          -DIQCLASSIFY_TEST_REALIZATIONS=4
+          -DIQCLASSIFY_TEST_REALIZATIONS=2
           -DCMAKE_CXX_FLAGS="--coverage -O0"
           -DCMAKE_EXE_LINKER_FLAGS="--coverage"
           -DIQCLASSIFY_BUILD_TOOLS=OFF

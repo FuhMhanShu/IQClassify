@@ -1131,7 +1131,11 @@ int main(int argc, char** argv) {
         {
             std::mt19937 rng(404);
             std::vector<iqtest::cd> buf(8192);
-            for (auto& v : buf) v = iqtest::cd((1.0) * iqtest::normalSample(rng), (1.0) * iqtest::normalSample(rng));
+            for (auto& v : buf) {
+                const double nI = iqtest::normalSample(rng);
+                const double nQ = iqtest::normalSample(rng);
+                v = iqtest::cd(nI, nQ);
+            }
             scenarioEmpty("pure-noise", buf);
         }
         // alles Null / konstanter DC-Puffer
@@ -1182,7 +1186,11 @@ int main(int argc, char** argv) {
                 if (i % 37 == 0)
                     buf[i] = iqtest::cd(qnan, qnan);
                 else
-                    buf[i] = iqtest::cd((1.0) * iqtest::normalSample(rng), (1.0) * iqtest::normalSample(rng));
+                    {
+                        const double nI = iqtest::normalSample(rng);
+                        const double nQ = iqtest::normalSample(rng);
+                        buf[i] = iqtest::cd(nI, nQ);
+                    }
             }
             scenarioEmpty("nan-sprinkled-noise", buf);
         }
@@ -2102,7 +2110,11 @@ int main(int argc, char** argv) {
             for (std::size_t n : {1u, 2u, 3u, 15u, 16u, 17u, 63u, 64u, 65u, 70u}) {
                 std::mt19937 rng(6);
                 std::vector<iqtest::cd> b(n);
-                for (auto& v : b) v = iqtest::cd((0.008) * iqtest::normalSample(rng), (0.008) * iqtest::normalSample(rng));
+                for (auto& v : b) {
+                    const double nI = 0.008 * iqtest::normalSample(rng);
+                    const double nQ = 0.008 * iqtest::normalSample(rng);
+                    v = iqtest::cd(nI, nQ);
+                }
                 iqclassify::ClassifierConfig cfg;
                 iqclassify::ModulationClassifier clf(cfg);
                 if (!clf.classify(b.data(), b.size()).empty()) ok = false;
@@ -2853,7 +2865,11 @@ int main(int argc, char** argv) {
             iqtest::Recorder rec;
             rec.silence(4000);
             std::vector<iqtest::cd> noise(8000);
-            for (auto& v : noise) v = iqtest::cd((1.0) * iqtest::normalSample(rng), (1.0) * iqtest::normalSample(rng));
+            for (auto& v : noise) {
+                const double nI = iqtest::normalSample(rng);
+                const double nQ = iqtest::normalSample(rng);
+                v = iqtest::cd(nI, nQ);
+            }
             rec.add(noise, 0.0, 1000.0);
             rec.silence(2000);
             iqclassify::ClassifierConfig cfg;

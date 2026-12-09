@@ -791,7 +791,13 @@ std::vector<cd> noised(std::mt19937& rng, const std::vector<cd>& sig,
     if (!(sigma > 0.0)) return sig;
     std::vector<cd> out(sig.size());
     for (std::size_t i = 0; i < sig.size(); ++i) {
-        out[i] = sig[i] + cd((sigma) * normalSample(rng), (sigma) * normalSample(rng));
+        // I- und Q-Anteil nacheinander ziehen: die Auswertungsreihenfolge
+        // von Funktionsargumenten ist in C++ nicht festgelegt, zwei Aufrufe
+        // im selben Ausdruck bekaemen sonst je nach Compiler verschiedene
+        // Ziehungen (genau das zeigte der CI-Job compiler-parity).
+        const double nI = (sigma) * normalSample(rng);
+        const double nQ = (sigma) * normalSample(rng);
+        out[i] = sig[i] + cd(nI, nQ);
     }
     return out;
 }
@@ -808,7 +814,9 @@ void Recorder::silence(std::size_t nsamp) {
         return;
     }
     for (std::size_t i = 0; i < nsamp; ++i) {
-        buf_.push_back(cd((sigma_) * normalSample(rng), (sigma_) * normalSample(rng)));
+        const double nI = (sigma_) * normalSample(rng);
+        const double nQ = (sigma_) * normalSample(rng);
+        buf_.push_back(cd(nI, nQ));
     }
 }
 
