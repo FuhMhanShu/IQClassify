@@ -135,9 +135,15 @@ jobs:
       # Pruefsumme bei abweichender Entscheidung heisst: die Eingabe ist
       # gleich, die Bibliothek wertet anders aus. Umgekehrt deutet eine
       # abweichende Pruefsumme auf den Generator.
+      #
+      # Zeile 1 nennt den Compiler und ist der einzige erwartete Unterschied;
+      # verglichen wird ab Zeile 2. Alles andere - Pruefsummen der Bausteine
+      # (prim-*), der Eingaben (sig=) und die Entscheidungen mit %.17g - muss
+      # bitgleich sein.
       - name: Vergleich
         run: |
-          diff -u gcc.txt clang.txt && echo "compiler-unabhaengig (bitgleich)"
+          diff -u <(tail -n +2 gcc.txt) <(tail -n +2 clang.txt) \
+            && echo "compiler-unabhaengig (bitgleich)"
 
   coverage:
     name: Coverage-Gate (src/ mindestens 90 %)

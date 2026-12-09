@@ -59,6 +59,12 @@ oeffentliche API (Details: `include/iqclassify/Version.hpp`).
   Boden des Szenarios, auf dem Mittelwert eines einzelnen Zugs oder forderten
   Detection an der Nachweisgrenze und wurden begruendet korrigiert (Tabelle in
   `docs/TESTSZENARIEN.md`, Abschnitt "Rauschrealisierungen").
+- **`-ffp-contract=off` erreichte die Bibliothek nicht**: der Aufruf stand in
+  `CMakeLists.txt` hinter `add_library`, und `add_compile_options` gilt nur fuer
+  Ziele, die danach angelegt werden. Bibliothek und Tests wurden damit
+  unterschiedlich ausgewertet, und zwischen gcc 15 und clang 21 wichen vier von
+  33 RRC-Koeffizienten im letzten Bit ab (vom CI-Job `compiler-parity`
+  gefunden). Die Regel steht jetzt vor allen Zielen.
 - **Zwei Ziehungen in einem Ausdruck**: `std::complex(nI, nQ)` mit zwei
   Aufrufen des Zufallsgenerators haengt von der (nicht festgelegten)
   Auswertungsreihenfolge der Argumente ab - gcc und clang vertauschten damit
