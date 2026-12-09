@@ -132,11 +132,28 @@ public:
     // Robuste Demodulation eines erkannten Pulses: entzerrte Symbole,
     // ideale Entscheidungspunkte, Konstellationsindizes und die Bits
     // (MSB zuerst, Gray-codiert; Konventionen in ModulationParams.hpp).
-    // Unterstuetzt BPSK, QPSK, QAM16/64/256, FSK2 und BarkerCode; fuer CW,
-    // Chirp, OFDM, Frank- und P-Codes ist valid == false (keine bitweis
-    // definierte Modulation). Die Demodulation ist batchweise und robust
-    // gegen Amplitude, Traegerrest, Phase und Timing (siehe
-    // docs/DEMODULATION.md).
+    //
+    // Unterstuetzte Arten und ihr Ergebnis:
+    //   BPSK, QPSK, QAM16/64/256, BarkerCode: Symbole + Bits (order 2/4/16/
+    //       64/256, bitsPerSymbol 1/2/4/6/8; BarkerCode wird als BPSK
+    //       demoduliert).
+    //   FSK2: Tonentscheidung je Symbol (`fskTone`, `symbolFreqs`) und Bits
+    //       (order 2, bitsPerSymbol 1).
+    //   OFDM: eindimensionale Bitfolge ueber das Zeit-Frequenz-Raster
+    //       (symbolweise, je Symbol alle belegten Untertraeger aufsteigend;
+    //       Traeger in `subcarrierIndex`, Aufloesung der 8-fachen
+    //       Frequenzachsen-/Phasenambiguitaet ueber
+    //       `DemodOptions::ambiguityIndex`).
+    //
+    // Fuer Unmodulated (CW), Chirp, FrankCode und PCode ist `valid == false`:
+    // diese Arten haben keine bitweis definierte Modulation. Ihre Parameter
+    // liefert `analyzeParameters` (bzw. `analyzeChirp`/`analyzeFrank`/
+    // `analyzePcode`); `demodulate` bricht dort bewusst ohne Ergebnis ab.
+    //
+    // Die Demodulation ist batchweise und robust gegen Amplitude,
+    // Traegerrest, Phase und Timing; eine Einschwingphase am Pulsanfang wird
+    // erkannt und in `transientSymbols`/`transientSamples` gemeldet, nicht
+    // als Nutzdaten ausgegeben (siehe docs/DEMODULATION.md).
     DemodResult demodulate(const std::complex<double>* iq, std::size_t n,
                            const PulseResult& pulse,
                            const DemodOptions& opts = DemodOptions{}) const;
