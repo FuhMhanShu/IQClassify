@@ -57,6 +57,16 @@ if(IQCLASSIFY_BUILD_TESTS)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(iqclassify_quality PRIVATE IQClassify)
     add_test(NAME iqclassify_quality COMMAND iqclassify_quality)
+
+    # Konsistenz der gepflegten Quellenlisten: CMakeLists.txt und die drei
+    # .pro-Dateien werden gegen den tatsaechlichen Inhalt von src/ und
+    # include/iqclassify/ geprueft. Genau dieser Abgleich fehlte, als
+    # tests/IQClassifyQuality.pro die Quellen SymbolSync.cpp und
+    # Demodulator.cpp nicht mehr listete: CMake und CI blieben gruen, nur der
+    # qmake-Build brach beim Linken ab. Siehe cmake/check_project_files.cmake.
+    add_test(NAME iqclassify_project_files
+             COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_CURRENT_SOURCE_DIR}
+                     -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_project_files.cmake)
 endif()
 
 # Generator fuer die README-Bilder (docs/images/*.png), aus dem Repo-Root:

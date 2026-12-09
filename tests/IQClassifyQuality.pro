@@ -8,7 +8,14 @@
 # je Familie eine Mindestquote. Siehe docs/TESTSZENARIEN.md.
 #
 # Kompiliert die Bibliotheksquellen direkt hinein (kein Link-Schritt gegen
-# eine zuvor gebaute Bibliothek noetig).
+# eine zuvor gebaute Bibliothek noetig). Deshalb muessen hier *alle*
+# Bibliotheksquellen stehen - auch solche, die diese Suite nicht direkt
+# aufruft: Classifier.cpp referenziert Symbole aus SymbolSync.cpp
+# (sanitizeSlice, estimateSymbolsRobust, rsLineFull, ...) und Demodulator.cpp,
+# ein fehlender Eintrag faellt erst beim Linken auf. Der CMake-Test
+# `iqclassify_project_files` prueft diese Liste gegen src/ und
+# include/iqclassify/ und meldet fehlende oder veraltete Eintraege
+# (cmake/check_project_files.cmake).
 
 TARGET      = iqclassify_quality
 TEMPLATE    = app
@@ -26,6 +33,8 @@ HEADERS += \
     ../include/iqclassify/BandExtractor.hpp \
     ../include/iqclassify/Channelizer.hpp \
     ../include/iqclassify/FeatureExtractor.hpp \
+    ../include/iqclassify/ModulationParams.hpp \
+    ../include/iqclassify/SymbolSync.hpp \
     ../include/iqclassify/Classifier.hpp \
     ../third_party/pocketfft/pocketfft_hdronly.h
 
@@ -37,6 +46,8 @@ SOURCES += \
     ../src/BandExtractor.cpp \
     ../src/Channelizer.cpp \
     ../src/FeatureExtractor.cpp \
-    ../src/Classifier.cpp
+    ../src/Classifier.cpp \
+    ../src/Demodulator.cpp \
+    ../src/SymbolSync.cpp
 
 INCLUDEPATH += . ../include ../third_party/pocketfft
