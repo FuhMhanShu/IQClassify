@@ -39,15 +39,22 @@ add_library(IQClassify STATIC
 # spaeteren find_package-Bezug brechen.
 add_library(IQClassify::IQClassify ALIAS IQClassify)
 
-# third_party ist SYSTEM-Include: Warnungen aus fremdem Code (pocketfft)
-# sollen nicht als Warnungen dieses Projekts erscheinen. Das ist die
-# Voraussetzung dafuer, dass eine strenge Warnliste unten praktikabel bleibt.
 target_include_directories(IQClassify
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:include>
-    SYSTEM PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pocketfft)
+        $<INSTALL_INTERFACE:include>)
+
+# third_party ist SYSTEM-Include: Warnungen aus fremdem Code (pocketfft)
+# sollen nicht als Warnungen dieses Projekts erscheinen. Das ist die
+# Voraussetzung dafuer, dass die strenge Warnliste unten praktikabel bleibt.
+#
+# Bewusst ein eigener Aufruf: das Schluesselwort SYSTEM muss *vor* dem
+# Sichtbarkeitsbereich stehen (target_include_directories(<ziel> [SYSTEM]
+# <INTERFACE|PUBLIC|PRIVATE> ...)). In einem gemeinsamen Aufruf wuerde es sonst
+# als Include-Verzeichnis interpretiert und landete als ".../SYSTEM" in der
+# oeffentlichen Schnittstelle der Bibliothek.
+target_include_directories(IQClassify SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pocketfft)
 
 # Die C++17-Anforderung wird an Konsumenten *vererbt*. CMAKE_CXX_STANDARD
 # oben gilt nur fuer Ziele in diesem Verzeichnis; ein Konsument, der sein Ziel
