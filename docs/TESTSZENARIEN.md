@@ -17,8 +17,21 @@ Szenarien so gewaehlt sind, **welche** Grenzen dabei sichtbar werden und
     cmake --build build
     ctest --test-dir build --output-on-failure     # beide Suiten
 
-    ./build/iqclassify_tests       # Einzelfaelle, Exitcode 0/1
-    ./build/iqclassify_quality     # Matrix, Exitcode 0/1, Laufzeit ~10 s
+    ./build/iqclassify_tests       # Einzelfaelle (477), Exitcode 0/1
+    ./build/iqclassify_quality     # Matrix (27 Familien, 858 Faelle), ~10 s
+
+Dazu zwei Pruefungen, die keine Klassifikation testen, sondern die
+Projektpflege (beide laufen als eigener CTest mit):
+
+| CTest | Datei | Aufgabe |
+|---|---|---|
+| `iqclassify_project_files` | `cmake/check_project_files.cmake` | Quellenlisten in `CMakeLists.txt` und allen `.pro`-Dateien gegen `src/` und `include/iqclassify/`; Versionsnummer in `CMakeLists.txt` gegen `Version.hpp` |
+| (CI-Job `qmake`) | `tools/check_qmake_build.sh` | linkt beide Suiten mit genau der Quellenliste ihrer `.pro`-Datei |
+
+Grund fuer den ersten Test: `tests/IQClassifyQuality.pro` listete zwei
+Bibliotheksquellen nicht mehr. Der CMake-Build blieb gruen, der qmake-Build
+war nicht linkbar - ein Fehler, den nur die Nutzung eines anderen Buildsystems
+zeigte.
 
 Beide Suiten sind deterministisch (feste Seeds, keine Uhrzeitabhaengigkeit)
 und laufen in der CI (`ctest`). Die Qualitaetsmatrix ist bewusst als
@@ -637,6 +650,80 @@ drei Symbole weggeschnitten (`transientSymbols = 3` bei 0 Fehlern). Erst der
 Rauschbezug der Schwelle (`max(25 %, 3 sigma/sqrt(m))`) macht die Erkennung
 zu einer Entscheidung und nicht zu einem Muenzwurf. Die Messwerte und die
 Herleitung stehen in `docs/DEMODULATION.md`, Abschnitt 5.2.
+
+## Hauptsuite 19 - API-Paritaet, Konfigurationsschalter und Versionskennung
+
+Dieser Abschnitt prueft **Schnittstellenverträge**, nicht Klassifikationsguete.
+Er entstand aus einer Luecke: die Suite hatte 459 Faelle, aber mehrere
+oeffentliche Funktionen und Schalter wurden darin nie aufgerufen - ein Fehler
+dort waere unbemerkt geblieben.
+
+### (a) float/double-Paritaet (11 Faelle)
+
+Die `...F`-Varianten der Analyse-API sind reine Umwandlungs-Wrapper: sie
+wandeln `float` nach `double` und rufen dann dieselbe Rechnung auf. Sie
+muessen deshalb **bitgleich** dasselbe liefern. Damit das eine echte Aussage
+ist, wird der float-Puffer erzeugt, in `double` zurueckgerechnet und *dieser*
+Puffer der double-Variante uebergeben - beide Pfade sehen also exakt dieselben
+Eingabewerte, und ein Unterschied kann nur aus der Umwandlung kommen.
+
+Verglichen werden alle Felder ohne Toleranz (`samePulses`, `sameParams`,
+`sameChirp`, `sameFrank`, `samePcode`, `sameBarker`, `samePskSync`,
+`sameSymbolStream`, `sameDemod`). Abgedeckt:
+
+| Fall | Signal | zusaetzlich geprueft |
+|---|---|---|
+| `parity-bpsk` | BPSK sps 8, 20 dB | `analyzeAll`/`analyzeAllF` |
+| `parity-qpsk` | QPSK sps 8 | `synchronizePsk(F)` |
+| `parity-qam16` / `parity-qam64` | QAM 16/64, 1000 Symbole | `demodulate(F)` |
+| `parity-fsk2` | FSK2, 400 Symbole | `extractSymbols(F)` |
+| `parity-ofdm` | OFDM 64/16, 60 Symbole | `demodulate(F)` (Raster) |
+| `parity-cw` | CW, 3000 Samples | `analyzeParameters(F)` |
+| `parity-chirp` | Chirp, Hub 0.2 | `analyzeChirp(F)` |
+| `parity-frank` | Frank-8 | `analyzeFrank(F)` |
+| `parity-pcode` | P1-8 | `analyzePcode(F)` |
+| `parity-barker` | Barker-13, 2 Perioden | `analyzeBarker(F)` |
+
+Vorher nie aufgerufen waren `analyzeAllF`, `synchronizePskF`,
+`analyzeChirpF`, `analyzeFrankF`, `analyzePcodeF`, `analyzeBarkerF` und
+`extractSymbolsF`.
+
+### (b) QAM-Korrekturschalter (4 Faelle)
+
+| Fall | Signal | Erwartung |
+|---|---|---|
+| `img-reject-on` | QAM16, 2.5 dB Amplituden- und 0.10 rad Quadraturfehler | QAM16, `correctionImageReject == true`, `ambiguous == true` |
+| `img-reject-off` | derselbe Puffer, `qamImageReject = false` | QAM16, Konfidenz nicht besser (gemessen 0.56 gegen 0.64) |
+| `clip-qam16-1.5` | QAM16 bei Crest-Faktor 1.5 | QAM16 mit `qamClipModel` an **und** aus |
+| `clip-qam64-1.3` | QAM64 bei Crest-Faktor 1.3 | QAM64 mit `qamClipModel` an **und** aus |
+
+Der `img-reject`-Fall prueft bewusst den **Vertrag** mit: eine angewandte
+Empfaenger-Korrektur setzt `ambiguous`, weil die Entscheidung dann nicht auf
+direkt gemessener, unveraenderter Evidenz beruht. Wer das Flag auswertet, muss
+sich darauf verlassen koennen.
+
+Ehrlicher Messbefund zu `qamClipModel`: in diesen Szenarien aendert der
+Schalter das Ergebnis nicht (bei 20 dB). Der Test haelt damit fest, dass der
+Zweig laeuft und nicht schadet - mehr kann er ohne ein Szenario, in dem das
+Modell den Ausschlag gibt, nicht belegen.
+
+### (c) Threadzahl-Unabhaengigkeit (2 Faelle)
+
+Ein 89k-Sample-Puffer mit QPSK, FSK2 und CW wird dreimal klassifiziert:
+`threads = 1`, `threads = 8` mit `parallelMinSamples = 0` (Parallelitaet
+erzwungen) und `threads = auto` (Schwelle 32768, also ebenfalls parallel). Die
+Pulslisten muessen feldgleich sein. Geprueft wird damit nicht nur die Quote,
+sondern die **Reihenfolge**: jeder Arbeitsschritt schreibt in seinen eigenen
+Ergebnisvektor, die Ausgabe entsteht durch Verketten in Arbeitsreihenfolge.
+
+### (d) Versionskennung (1 Fall + zwei `static_assert`)
+
+`IQCLASSIFY_VERSION_CODE == CODE_OF(MAJOR, MINOR, PATCH)` und
+`MAJOR >= 1` prueft der Compiler; die Zeichenkette
+(`IQCLASSIFY_VERSION_STRING == "MAJOR.MINOR.PATCH"`) der Laufzeittest. Der
+Abgleich mit `set(IQCLASSIFY_VERSION ...)` in `CMakeLists.txt` liegt im
+CTest `iqclassify_project_files` (`cmake/check_project_files.cmake`), weil nur
+er beide Dateien sieht.
 
 ## Merkmalsbezug der OFDM-Gruppe (Kern der Kurzpuls-Korrektur)
 

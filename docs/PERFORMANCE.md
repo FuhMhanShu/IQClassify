@@ -6,10 +6,14 @@ SNR, Pulse vom Typ QPSK/CW/FSK2/Chirp/QAM16; bis 2 Mio Samples):
     cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
     ./build/iqclassify_benchmark
 
-## Gemessene Laufzeiten nach der Optimierung (Release, Linux x86-64, Median)
+## Gemessene Laufzeiten (Release, Linux x86-64, Median)
 
-Puffer mit `max(3, n/8000)` sequenziellen Pulsen; Vergleich direkt auf derselben
-Maschine gegen den Stand vor der Optimierung (Commit 6d56fea):
+Absolute Zahlen sind maschinenabhaengig (Kernzahl, Cache, Compiler). Belastbar
+ist der *Vergleich auf derselben Maschine*; die Spalte `Speedup` bezieht sich
+deshalb jeweils auf eine Messung im selben Container.
+
+Puffer mit `max(3, n/8000)` sequenziellen Pulsen; Vergleich gegen den Stand vor
+der Optimierung (Commit 6d56fea):
 
 | Samples | Pulse | classify vorher | classify nachher | legacy nachher | Speedup | MS/s nachher |
 |--------:|------:|----------------:|-----------------:|---------------:|--------:|------------:|
@@ -40,6 +44,34 @@ Spärliche Puffer profitieren stärker vom Energie-Gate der Detektion:
   thread-lokal gecacht; Detektionspuffer wird wiederverwendet.
 - **SNR-Schätzung ohne `std::set`** (`estimateSnrFlat`): Byte-Markierung O(nft)
   statt O(Bänder × Breite × log) pro Aufruf.
+
+## Stand nach dem Aufraeumen (v1.1.0): toten Detektionsdurchlauf entfernt
+
+Die kanalweise Verarbeitung rechnete zusaetzlich eine Banddetektion ueber den
+*ganzen* Puffer und eine Zuordnung Segment-Band -> Kanal. Seit der
+Parallelisierung der Kanalverarbeitung (Commit 63221fe) wurde diese Zuordnung
+nicht mehr gelesen - die Detektion lief aber weiter: ein kompletter
+FFT-Durchlauf ueber den Puffer, dessen Ergebnis niemand benutzte. Sie ist
+entfernt (die Banddetektion laeuft je Segment, wo der Rauschboden des
+Ausschnitts die richtige Bezugsgroesse ist).
+
+Vorher/Nachher auf derselben Maschine (Container, x86-64, Median,
+`./build/iqclassify_benchmark`, Spalte "auto"):
+
+| Samples | Pulse | vorher | nachher | Zeitgewinn |
+|--------:|------:|-------:|--------:|-----------:|
+|  10 000 |     3 | 12,15 ms | 11,23 ms | -8 % |
+|  50 000 |     3 |  7,83 ms |  5,60 ms | -28 % |
+| 100 000 |    12 | 14,24 ms | 11,90 ms | -16 % |
+| 250 000 |    31 | 35,38 ms | 32,03 ms | -9 % |
+| 500 000 |    62 | 75,94 ms | 56,85 ms | -25 % |
+| 1 000 000 | 125 | 159,87 ms | 112,79 ms | -29 % |
+| 2 000 000 | 250 | 383,73 ms | 318,90 ms | -17 % |
+
+Durchsatz bei 2 Mio Samples: 5,2 -> 6,3 MSamples/s. Die Klassifikationsergebnisse
+sind unveraendert (459/459 Faelle vorher, 477/477 nachher inklusive der neuen
+Faelle; Qualitaetsmatrix 807/858 in beiden Staenden) - es wurde nichts
+weggelassen, was zum Ergebnis beigetragen haette.
 
 ## Kosten des Impuls-Begrenzers
 
@@ -92,9 +124,11 @@ gemessen, nicht geschaetzt.
 - **Skalierung ~linear (O(n))**: ab ~100k Samples konstant ~5 MSamples/s.
   Detektion arbeitet mit gleitenden Fenstern fester Länge (≤ 4096), Extraktion
   und Merkmale laufen pro Puls-Segment, nicht über den ganzen Puffer.
-- **Kanalisierung kostet ~10-15 %** gegenüber dem Legacy-Pfad (zusätzliche
-  Detektion auf dem Gesamtpuffer + Kanal-Routing; durch das Gate bei
-  spärlichen Puffern nahezu kostenlos).
+- **Kanalweise Verarbeitung**: der serielle Referenzpfad (`channelize = false`)
+  und der Standardpfad unterscheiden sich nur in Parallelitaet und
+  Dezimierung; die Banddetektion laeuft in beiden je Segment. Einen Aufpreis
+  fuer eine Detektion auf dem Gesamtpuffer gibt es seit v1.1.0 nicht mehr
+  (siehe oben).
 - **Speicher**: O(n), Eingabepuffer wird nicht kopiert.
 - Die Analyse-API arbeitet nur auf dem extrahierten Puls-Slice (O(Pulslänge)).
 - Resampling (`channelDecimate > 1`) reduziert die Rate pro Kanal und damit
@@ -103,12 +137,21 @@ gemessen, nicht geschaetzt.
 ## Parallelverarbeitung der Kanäle (threads)
 
 Die Kanalverarbeitung ist parallelisiert (`ClassifierConfig::threads`,
-Default 0 = automatisch min(hardware_concurrency, 8), 1 = seriell, wirkt ab
-~32k Samples Pufferlänge): Segment-Detektion und Extraktion/Klassifikation
-laufen pro (Segment, Kanalband) auf eigenen Threads, `Channelizer::channelize`
-pro Kanal. pocketfft-Plancache und `fftInPlace` sind thread-sicher.
-Die Ergebnisse sind **identisch unabhängig von der Threadanzahl**
-(pro Thread eigene Buckets, danach deterministisch sortiert; Test Abschnitt 19).
+Default 0 = automatisch min(hardware_concurrency, 8), 1 = seriell) und greift
+ab `ClassifierConfig::parallelMinSamples` Pufferlänge (Default 32768 Samples).
+Segment-Detektion und Extraktion/Klassifikation laufen pro (Segment, Band) auf
+eigenen Threads, `Channelizer::channelize` pro Kanal. pocketfft-Plancache und
+`fftInPlace` sind thread-sicher.
+
+Die Ergebnisse sind **identisch unabhängig von der Threadanzahl**, und zwar in
+der dokumentierten Reihenfolge: jeder Arbeitsschritt schreibt in seinen eigenen
+Ergebnisvektor, die Ausgabe entsteht durch Verketten in Arbeitsreihenfolge
+(früher: Buckets je Thread, wodurch die Reihenfolge gleichwertiger Pulse vom
+Zeitverhalten der Threads abhing). `detail::parallelFor` ist ausnahmesicher -
+eine Ausnahme in einem Arbeiter beendet die Schleife, alle Threads werden
+gejoined und die Ausnahme wird im Aufrufer erneut geworfen (statt
+`std::terminate`). Geprüft in der Hauptsuite, Abschnitt 19
+(`parallel-forced`, `parallel-default`).
 
 Messung (5 Kerne, Median, 2M Samples / 250 Pulse):
 

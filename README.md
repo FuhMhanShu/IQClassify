@@ -22,12 +22,16 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 
 ## Merkmale
 
-- Spektrale Kanalisierung als erster Pipelineschritt: die Kanaele sind nicht
-  gleichverteilt, sondern legen sich um die detektierten Energiebereiche im
-  Spektrum (adaptiv, je Bereich ein Kanal um dessen Energieschwerpunkt).
-  `Channelizer` extrahiert/mischt/resamplet jeden Kanal einzeln
-  (`channelize`/`extract`/`resample`); `classify` arbeitet intern pro Kanal
-  (`channelize` in `ClassifierConfig`, Resampling via `channelDecimate`).
+- Kanalweise Bandverarbeitung: `classify` segmentiert zeitlich, detektiert je
+  Segment die belegten Baender und behandelt jedes (Segment, Band) als eigenen
+  Kanal - Bandpass per FFT-Maske, Mischen auf die Bandmitte, optional
+  Dezimierung auf die Nyquistrate des Bandes (`channelDecimate`) und parallele
+  Verarbeitung (`threads` ab `parallelMinSamples` Puffern, siehe
+  [docs/PERFORMANCE.md](docs/PERFORMANCE.md)). Der `Channelizer`
+  (`channelize`/`extract`/`resample`) stellt dieselbe Operation oeffentlich
+  bereit, wenn ein Anwender die Kanaele selbst sehen will.
+  `classify(...)` mit `channelize = false` ist der serielle Referenzpfad ohne
+  Dezimierung; beide Pfade liefern dieselben Ergebnisse (Qualitaetsmatrix).
 - Keine Abhaengigkeiten ausser PocketFFT (header-only, vendored unter
   `third_party/pocketfft/`).
 - Interne Rechnung in Doppelpraezision; Eingabe als `float` oder `double`.
@@ -80,10 +84,11 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
   Symbol-Schnittstelle fuer PSK und FSK2 bereit.
 - Klassenkapselung: eine Fassade (`ModulationClassifier`), alle
   Schwellwerte konfigurierbar (`ClassifierConfig`).
-- Deterministische Testsuite ohne externes Testframework: 459 Szenarien
+- Deterministische Testsuite ohne externes Testframework: 477 Szenarien
   (SNR-Raster, Oversampling, Frequenzlagen, Chirp-Varianten, Pulslaengen,
   Mehrpuls, Seed-Streuung, Radar-Codes, gestoerte Momentanfrequenz, stark
-  gestoerte Pulse) plus Haertungsfaelle (Nullzeiger, leere und
+  gestoerte Pulse, float/double-Paritaet der Analyse-API, QAM-Korrekturschalter,
+  Threadzahl-Unabhaengigkeit) plus Haertungsfaelle (Nullzeiger, leere und
   NaN-beladene Eingaben, Dropouts im Puls).
 - Zusaetzlich eine **Qualitaetsmatrix** (`iqclassify_quality`) als
   Stresstestsuite: 27 Szenariofamilien mit 858 Faellen ueber Raster und
@@ -150,8 +155,18 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 
 Einzeln:
 
-    ./build/iqclassify_tests      # Einzelfaelle (459 Szenarien)
+    ./build/iqclassify_tests      # Einzelfaelle (477 Szenarien)
     ./build/iqclassify_quality    # Szenarienmatrix (27 Familien, ~20 s)
+
+Installieren und in einem eigenen Projekt verwenden:
+
+    cmake --install build --prefix /opt/iqclassify
+    #   find_package(IQClassify 1.1 REQUIRED)
+    #   target_link_libraries(app PRIVATE IQClassify::IQClassify)
+
+Das exportierte Ziel bringt Include-Pfad und die C++17-Anforderung mit.
+Ausfuehrlich (auch Unterprojekt, qmake, ohne Buildsystem, Versionspruefung):
+[docs/EINBAU.md](docs/EINBAU.md).
 
 ## Bauen mit qmake
 
@@ -242,10 +257,12 @@ Benchmark-Tool (Puffer von 10k bis 2M Samples):
     cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
     ./build/iqclassify_benchmark
 
-Ergebnis: ~linear skalierend (~5 MSamples/s seriell, 2M Samples mit 250
-Pulsen in ~0.4 s; mit Parallelverarbeitung der Kanäle (`threads`, Default
-auto) ~13-15 MSamples/s, ~2,5-3x Speedup; spärliche 2M-Sample-Puffer
-~100 MSamples/s), siehe docs/PERFORMANCE.md.
+Ergebnis: ~linear skalierend (2M Samples mit 250 Pulsen in ~0.32 s mit
+automatischer Parallelverarbeitung, ~6,3 MSamples/s; seriell ~1,1 s).
+Spaerliche 2M-Sample-Puffer mit wenigen Pulsen liegen im Bereich
+~100 MSamples/s, weil das Energie-Gate die meiste Arbeit ueberspringt.
+Zahlen, Messaufbau und Vorher/Nachher-Vergleich:
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 
 ## Bilder
 
@@ -276,11 +293,16 @@ Klassifikationsergebnissen erzeugt (aus dem Repo-Root):
 
 ## Dokumentation
 
+- `docs/EINBAU.md` Einbau-Tutorial (CMake `find_package`, Unterprojekt, qmake,
+  ohne Buildsystem, Versionspruefung, Stolpersteine)
+- `docs/API.md` Programmierschnittstelle
 - `docs/REQUIREMENTS.md` Anforderungen und Leistungsumfang
 - `docs/METHODOLOGY.md` Methodik, Schwellwerte, Validierung, Grenzen
 - `docs/TESTSZENARIEN.md` Testszenarien, Qualitaetsmatrix, Grenzen
 - `docs/MODULATIONEN.md` klassifizierbare Modulationsarten mit Bildern
-- `docs/API.md`   Programmierschnittstelle
+- `docs/PERFORMANCE.md` Laufzeiten, Messaufbau, Optimierungen
+- `CHANGELOG.md` Aenderungen je Version, `CONTRIBUTING.md` Mitarbeit,
+  `AGENTS.md` Hinweise fuer automatisierte Beitraege
 
 ## Verzeichnisstruktur
 
@@ -290,7 +312,9 @@ Klassifikationsergebnissen erzeugt (aus dem Repo-Root):
                            Qualitaetsmatrix)
     tools/                 Bildgenerator fuer die README-Bilder (docs/images/)
     third_party/pocketfft/ vendorte FFT (BSD-3-Klausel, Max-Planck-Gesellschaft)
-    docs/                  Doku (Anforderung, Methodik, API) und Bilder (images/)
+    cmake/                 Projektpflege (Quellenlisten, Versionsabgleich,
+                           find_package-Vorlage)
+    docs/                  Doku (Einbau, API, Methodik, Szenarien, Performance)
 
 ## Lizenz
 

@@ -951,11 +951,20 @@ Eingabesicherung (defense in depth, mehrschichtig):
 
 ## Parallelverarbeitung
 
-Ab ~32k Samples Pufferlänge werden Segment-Detektion und die Verarbeitung der
-( Segment, Kanalband)-Paare auf `threads` Threads verteilt (Default automatisch
-min(hardware_concurrency, 8), `threads=1` seriell); `Channelizer::channelize`
-parallelisiert die Kanal-Extraktion. Ergebnisse sind threadzahl-unabhängig
-identisch (Abschnitt 19). Messung: docs/PERFORMANCE.md (~2,5-3× bei 2M Samples).
+Ab `parallelMinSamples` Pufferlänge (Default 32768 Samples, konfigurierbar)
+werden Segment-Detektion und die Verarbeitung der (Segment, Band)-Paare auf
+`threads` Threads verteilt (Default automatisch min(hardware_concurrency, 8),
+`threads=1` seriell); `Channelizer::channelize` parallelisiert die
+Kanal-Extraktion. Die Schwelle ist konfigurierbar, weil die Thread-Startkosten
+maschinenabhängig sind.
+
+Ergebnisse sind threadzahl-unabhängig identisch, und zwar nicht nur nach der
+Sortierung: jeder Arbeitsschritt schreibt in seinen eigenen Ergebnisvektor, die
+Ausgabe entsteht durch Verketten in Arbeitsreihenfolge. Die frühere Lösung mit
+Ergebnis-Buckets je Thread machte die Reihenfolge gleichwertiger Pulse (gleiche
+Zeitlage, Frequenz und Länge) vom Zeitverhalten der Threads abhängig — die
+Hauptsuite prüft den Vertrag jetzt explizit (Abschnitt 19, „parallel-forced“
+und „parallel-default“). Messung: docs/PERFORMANCE.md.
 
 ## Performance-Optimierung
 

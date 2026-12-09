@@ -1,0 +1,96 @@
+# Changelog
+
+Alle nennenswerten Aenderungen an IQClassify. Format angelehnt an
+[Keep a Changelog](https://keepachangelog.com/de/1.1.0/), Versionierung nach
+[Semantic Versioning](https://semver.org/lang/de/) bezogen auf die
+oeffentliche API (Details: `include/iqclassify/Version.hpp`).
+
+## [1.1.0]
+
+### Hinzugefuegt
+
+- **Versionskennung** `include/iqclassify/Version.hpp`
+  (`IQCLASSIFY_VERSION_MAJOR/MINOR/PATCH`, `_STRING`, vergleichbarer
+  `_CODE`, `_CODE_OF`). Eine statisch gelinkte Bibliothek trug bisher keine
+  Version, die ein Anwender auslesen konnte.
+- **`find_package`-Support**: `IQClassifyTargets.cmake`,
+  `IQClassifyConfig.cmake`, Versionsdatei (`SameMajorVersion`) unter
+  `${libdir}/cmake/IQClassify`; CMake-Alias `IQClassify::IQClassify`.
+- **`ClassifierConfig::parallelMinSamples`** (Default 32768): Mindest-
+  Pufferlaenge, ab der `threads` greift. Die Schwelle war zuvor als Literal im
+  Code und damit auf schwacher Hardware/Containern nicht anpassbar.
+- **CTest `iqclassify_project_files`**: prueft die Quellenlisten in
+  `CMakeLists.txt` und allen `.pro`-Dateien gegen `src/` und
+  `include/iqclassify/` (fehlende und veraltete Eintraege) sowie die
+  Versionsnummer in `CMakeLists.txt` gegen `Version.hpp`.
+- **CI-Pruefmatrix**: Warnungen als Fehler, ASan+UBSan, Clang, Coverage-Gate
+  (Zeilen-Coverage von `src/`), qmake-Listenlink, Installation und
+  `find_package` aus einem fremden Projekt.
+- **Werkzeuge** `tools/coverage_check.sh` (Coverage-Gate) und
+  `tools/check_qmake_build.sh` (linkt eine Suite mit genau der Quellenliste
+  ihrer `.pro`-Datei).
+- **`docs/EINBAU.md`** (Einbau-Tutorial), **`CONTRIBUTING.md`**,
+  **`AGENTS.md`**, PR-Vorlage.
+- Tests: float/double-Paritaet der Analyse-API (11 Faelle ueber elf
+  Modulationsarten), `qamImageReject`/`qamClipModel` (4), Threadzahl-
+  Unabhaengigkeit (2), Versionskennung (1). Suite: 459 -> 477 Faelle.
+
+### Behoben
+
+- **`tests/IQClassifyQuality.pro` war nicht linkbar**: `SymbolSync.cpp` und
+  `Demodulator.cpp` fehlten in der Quellenliste, obwohl `Classifier.cpp`
+  Symbole daraus referenziert. Der CMake-Build blieb gruen; nur der
+  qmake-Build der Qualitaetsmatrix brach ab.
+- **Falsche Doku zu `demodulate`**: der oeffentliche Header behauptete,
+  OFDM werde nicht demoduliert (`valid == false`), waehrend der Demodulator
+  OFDM vollstaendig demoduliert (CP-Synchronisation, blinde Untertraeger-
+  Entzerrung, Bitfolge ueber das Zeit-Frequenz-Raster).
+- **`channelize`/`classifyChannelized`-Doku** beschrieb eine Kanalisierung,
+  die es nach der Parallelisierung nicht mehr gab.
+- **Toter, teurer Pfad entfernt**: die Banddetektion ueber den ganzen Puffer
+  und die Tabelle Segment-Band -> Kanal wurden seit Commit 63221fe berechnet,
+  aber nicht mehr gelesen (ein kompletter FFT-Durchlauf pro Aufruf).
+  Gemessen: 2 Mio Samples 384 -> 319 ms (-17 %), 1 Mio 160 -> 113 ms (-29 %),
+  Durchsatz 5,2 -> 6,3 MSamples/s bei unveraenderten Ergebnissen.
+- **Ausgabereihenfolge** hing bei gleichwertigen Pulsen (gleiche Zeitlage,
+  Frequenz, Laenge) am Zeitverhalten der Threads: die Ergebnisse lagen in
+  Buckets je Thread. Jetzt ein Ergebnisvektor je Arbeitsschritt; der Vertrag
+  "Reihenfolge unabhaengig von der Threadanzahl" ist damit wirklich erfuellt
+  und wird getestet.
+- **`detail::parallelFor` war nicht ausnahmesicher**: eine Ausnahme in einem
+  Arbeiter beendete den Prozess (`std::terminate`). Jetzt werden alle Threads
+  gejoined und die erste Ausnahme wird im Aufrufer erneut geworfen; auch ein
+  fehlgeschlagenes Thread-Erzeugen wird aufgeraeumt.
+- **Rauschboden doppelt berechnet** im kanalisierten Pfad (zwei volle
+  Minimum-Statistiken ueber denselben Puffer) - jetzt einmal.
+- **Duplikate zusammengefuehrt**: Nachbearbeitung und Sortierkomparator
+  standen zweimal (kanalisierter und Legacy-Pfad), der Parallelblock war eine
+  handgeschriebene Kopie von `detail::parallelFor`.
+- **Warnungen** (20 Stellen) beseitigt: identische Bedingungszweige,
+  ungenutzte Variable, Shadowing in verschachtelten Fits, nutzlose Casts
+  (`reinterpret_cast` auf denselben Typ, `static_cast<long>` um `lround`),
+  `float`-Promotion.
+- **`CMAKE_CXX_STANDARD` wurde nicht vererbt**: Konsumenten, die ihr Ziel in
+  einem anderen Verzeichnis definieren, uebersetzten die Header mit dem
+  Compiler-Default. Jetzt `target_compile_features(IQClassify PUBLIC
+  cxx_std_17)`.
+
+### Geaendert
+
+- `channelize = false` (Legacy-Pfad) ist jetzt ausdruecklich der serielle
+  Referenzpfad ohne Dezimierung; die Banddetektion laeuft in beiden Pfaden je
+  Segment (vorher: im Standardpfad zusaetzlich ueber den ganzen Puffer, ohne
+  Wirkung auf das Ergebnis).
+- `-Wall -Wextra` fuer die Bibliothek erweitert (strenge Liste in
+  `CMakeLists.txt`); neue Option `IQCLASSIFY_WARNINGS_AS_ERRORS` (Default aus,
+  in der CI an). `third_party/pocketfft` ist SYSTEM-Include.
+- Benchmark- und Coverage-Aussagen in `docs/PERFORMANCE.md` mit
+  Messmaschine, Messaufbau und Vorher/Nachher-Zahlen.
+
+## [1.0.0]
+
+Erster Stand der Bibliothek: Pulssegmentierung, Banddetektion und
+-kanalisierung, Stufe 1/2 der Modulationsklassifikation (CW, BPSK, QPSK,
+FSK2, Chirp, OFDM, QAM16/64/256, Frank-, P-/Barker-Code),
+Modulationsparameter, robuste Demodulation (inkl. OFDM-Raster), Empfaenger-
+Korrekturen, Burst-Fusion, Qualitaetsmatrix.
