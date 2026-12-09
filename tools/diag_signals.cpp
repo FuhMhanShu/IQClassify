@@ -79,7 +79,7 @@ std::uint64_t hashDoubles(const std::vector<double>& v) {
 // Ganzzahlarithmetik (mt19937, Mischen) muss identisch sein; alles, was
 // cos/sin/sqrt/log oder std::complex benutzt, ist der eigentliche
 // Verdaechtige.
-void reportPrimitives() {
+void reportPrimitives(bool verbose) {
     {
         std::mt19937 rng(1);
         std::vector<double> v;
@@ -129,6 +129,32 @@ void reportPrimitives() {
         const std::vector<double> taps = iqclassify::detail::rrcTaps(8, 0.25, 4);
         std::printf("prim-rrcTaps           %016llx\n",
                     static_cast<unsigned long long>(hashDoubles(taps)));
+    }
+    {
+        // Dieselben Argumente wie in rrcTaps(8, 0.25, 4), getrennt nach
+        // sin/cos: zeigt, ob eine libm-Funktion bei *diesen* Argumenten
+        // abweicht oder erst die Verrechnung (z. B. sincos-Zusammenfassung).
+        const double pi = 3.14159265358979323846;
+        const double alpha = 0.25;
+        const long ntaps = 4 * 8 + 1;
+        std::vector<double> vs;
+        std::vector<double> vc;
+        for (long i = 0; i < ntaps; ++i) {
+            const double t =
+                (static_cast<double>(i) - (ntaps - 1) / 2.0) / 8.0;
+            vs.push_back(std::sin(pi * t * (1.0 - alpha)));
+            vc.push_back(std::cos(pi * t * (1.0 + alpha)));
+        }
+        std::printf("prim-rrc-sin           %016llx\n",
+                    static_cast<unsigned long long>(hashDoubles(vs)));
+        std::printf("prim-rrc-cos           %016llx\n",
+                    static_cast<unsigned long long>(hashDoubles(vc)));
+        if (verbose) {
+            for (long i = 0; i < ntaps; ++i)
+                std::printf("    tap[%2ld] sin=%.17g cos=%.17g\n", i,
+                            vs[static_cast<std::size_t>(i)],
+                            vc[static_cast<std::size_t>(i)]);
+        }
     }
     {
         // std::complex-Arithmetik (Summe ueber 64 Produkte).
@@ -248,7 +274,7 @@ int main(int argc, char** argv) {
         cases.push_back({"qpsk-plain", iqtest::genPsk(rng, 4, 400, 8)});
     }
 
-    reportPrimitives();
+    reportPrimitives(verbose);
     for (const Case& c : cases) report(c, verbose);
     std::printf("Ende\n");
     return 0;
