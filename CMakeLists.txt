@@ -1,6 +1,13 @@
 cmake_minimum_required(VERSION 3.10)
+
+# Versionsnummer an genau einer Stelle. Sie wird von
+# cmake/check_project_files.cmake gegen include/iqclassify/Version.hpp
+# geprueft, damit Header und Paket nicht auseinanderlaufen (der qmake-Build
+# liest nur den Header, der CMake-Build nur diese Datei).
+set(IQCLASSIFY_VERSION 1.1.0)
+
 project(IQClassify
-    VERSION 1.0.0
+    VERSION ${IQCLASSIFY_VERSION}
     DESCRIPTION "Modulationsklassifikation von Pulsen in IQ-Signalen"
     LANGUAGES CXX)
 
@@ -26,12 +33,24 @@ add_library(IQClassify STATIC
     src/PulseSegmenter.cpp
     src/SymbolSync.cpp)
 
+# Namensraum-Alias, damit Konsumenten (auch per add_subdirectory) immer
+# denselben Zielnamen schreiben: IQClassify::IQClassify. Ohne Alias muesste
+# ein Unterprojekt gegen den nackten Zielnamen linken und wuerde bei einem
+# spaeteren find_package-Bezug brechen.
+add_library(IQClassify::IQClassify ALIAS IQClassify)
+
 target_include_directories(IQClassify
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/pocketfft)
+
+# Die C++17-Anforderung wird an Konsumenten *vererbt*. CMAKE_CXX_STANDARD
+# oben gilt nur fuer Ziele in diesem Verzeichnis; ein Konsument, der sein Ziel
+# woanders definiert, wuerde sonst mit dem Compiler-Default (C++14 oder
+# aelter) uebersetzen und an den Headern scheitern.
+target_compile_features(IQClassify PUBLIC cxx_std_17)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(IQClassify PRIVATE -Wall -Wextra)
@@ -44,7 +63,7 @@ if(IQCLASSIFY_BUILD_TESTS)
         tests/test_main.cpp)
     target_include_directories(iqclassify_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    target_link_libraries(iqclassify_tests PRIVATE IQClassify)
+    target_link_libraries(iqclassify_tests PRIVATE IQClassify::IQClassify)
     add_test(NAME iqclassify_tests COMMAND iqclassify_tests)
 
     # Qualitaets-/Stresstestsuite: Szenarienmatrix mit Mindesttrefferquoten
@@ -55,12 +74,13 @@ if(IQCLASSIFY_BUILD_TESTS)
         tests/test_quality.cpp)
     target_include_directories(iqclassify_quality PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    target_link_libraries(iqclassify_quality PRIVATE IQClassify)
+    target_link_libraries(iqclassify_quality PRIVATE IQClassify::IQClassify)
     add_test(NAME iqclassify_quality COMMAND iqclassify_quality)
 
     # Konsistenz der gepflegten Quellenlisten: CMakeLists.txt und die drei
     # .pro-Dateien werden gegen den tatsaechlichen Inhalt von src/ und
-    # include/iqclassify/ geprueft. Genau dieser Abgleich fehlte, als
+    # include/iqclassify/ geprueft, dazu die Versionsnummer im Header gegen
+    # set(IQCLASSIFY_VERSION) oben. Genau dieser Abgleich fehlte, als
     # tests/IQClassifyQuality.pro die Quellen SymbolSync.cpp und
     # Demodulator.cpp nicht mehr listete: CMake und CI blieben gruen, nur der
     # qmake-Build brach beim Linken ab. Siehe cmake/check_project_files.cmake.
@@ -79,7 +99,7 @@ if(IQCLASSIFY_BUILD_TOOLS)
     target_include_directories(iqclassify_readme_images PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/tools
         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    target_link_libraries(iqclassify_readme_images PRIVATE IQClassify)
+    target_link_libraries(iqclassify_readme_images PRIVATE IQClassify::IQClassify)
 
     # Performance-Benchmark: ./build/iqclassify_benchmark
     add_executable(iqclassify_benchmark
@@ -88,10 +108,56 @@ if(IQCLASSIFY_BUILD_TOOLS)
     target_include_directories(iqclassify_benchmark PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/tools
         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-    target_link_libraries(iqclassify_benchmark PRIVATE IQClassify)
+    target_link_libraries(iqclassify_benchmark PRIVATE IQClassify::IQClassify)
 endif()
 
-# Installations-Support (optional)
+# ---------------------------------------------------------------------------
+# Installation und find_package-Support
+#
+#   cmake --install build --prefix /usr/local
+#
+# Danach findet ein Konsument die Bibliothek mit
+#
+#   find_package(IQClassify 1.1 REQUIRED)
+#   target_link_libraries(myapp PRIVATE IQClassify::IQClassify)
+#
+# Das exportierte Ziel traegt Include-Verzeichnis und C++17-Anforderung, eine
+# eigene Konfiguration im Konsumenten ist nicht noetig. Der Sinn der
+# Export-Datei: ohne sie muesste jeder Konsument die Bibliothek als
+# Unterprojekt einbinden (add_subdirectory) und deren Include-Pfade von Hand
+# setzen - genau die Kopplung, die zu falsch gesetzten Standards und
+# fehlenden Pfaden fuehrt.
+# ---------------------------------------------------------------------------
 include(GNUInstallDirs)
-install(TARGETS IQClassify ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
-install(DIRECTORY include/iqclassify DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+include(CMakePackageConfigHelpers)
+
+# INCLUDES DESTINATION fehlt bewusst: der Include-Pfad steht schon als
+# $<INSTALL_INTERFACE:include> am Ziel, ein zweiter Eintrag wuerde den Pfad
+# in der exportierten Datei verdoppeln.
+install(TARGETS IQClassify
+        EXPORT IQClassifyTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+install(DIRECTORY include/iqclassify
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+
+install(EXPORT IQClassifyTargets
+        FILE IQClassifyTargets.cmake
+        NAMESPACE IQClassify::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/IQClassify)
+
+# Versionsdatei fuer find_package(IQClassify 1.1): gleiche Major-Version gilt
+# als kompatibel (Semantic Versioning, siehe include/iqclassify/Version.hpp).
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/IQClassifyConfigVersion.cmake"
+    VERSION ${PROJECT_VERSION}
+    COMPATIBILITY SameMajorVersion)
+
+configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/IQClassifyConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/IQClassifyConfig.cmake"
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/IQClassify)
+
+install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/IQClassifyConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/IQClassifyConfigVersion.cmake"
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/IQClassify)

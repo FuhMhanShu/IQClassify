@@ -26,6 +26,7 @@ QT         -= core gui
 HEADERS += \
     SignalGenerator.hpp \
     ../include/iqclassify/iqclassify.hpp \
+    ../include/iqclassify/Version.hpp \
     ../include/iqclassify/Types.hpp \
     ../include/iqclassify/Config.hpp \
     ../include/iqclassify/Dsp.hpp \

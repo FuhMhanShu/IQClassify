@@ -173,6 +173,63 @@ endforeach()
 # Ergebnis
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# 4. Versionsnummer: CMakeLists.txt gegen include/iqclassify/Version.hpp
+#
+# Die Nummer steht zwangslaeufig an zwei Stellen: CMake braucht sie fuer
+# project() und das Paket, qmake-Nutzer (und jedes andere Buildsystem) koennen
+# nur den Header lesen. Der Abgleich verhindert, dass eine Bibliothek sich
+# nach aussen als 1.0.0 ausgibt, waehrend der Header 1.1.0 meldet.
+# ---------------------------------------------------------------------------
+
+# Wert hinter "<Marker> <Name> <Wert>" suchen (Tokenliste). Marker und Name
+# muessen unmittelbar aufeinander folgen, damit ein Vorkommen in einem
+# Kommentar (z. B. "static_assert(IQCLASSIFY_VERSION_MAJOR >= 1)") den Wert
+# nicht verfaelscht.
+function(_value_after_marker _text _marker _name _out)
+    string(REPLACE " " ";" _tokens "${_text}")
+    set(_result "")
+    set(_prev "")
+    set(_prev_prev "")
+    foreach(_tok IN LISTS _tokens)
+        if(_prev_prev STREQUAL _marker AND _prev STREQUAL _name)
+            set(_result "${_tok}")
+            break()
+        endif()
+        set(_prev_prev "${_prev}")
+        set(_prev "${_tok}")
+    endforeach()
+    set(${_out} "${_result}" PARENT_SCOPE)
+endfunction()
+
+_read_project_file("${ROOT}/CMakeLists.txt" _cmake_flat)
+_read_project_file("${ROOT}/include/iqclassify/Version.hpp" _hdr_flat)
+
+if(_hdr_flat STREQUAL "")
+    _report("FEHLT: include/iqclassify/Version.hpp (Versionskennung)")
+else()
+    _value_after_marker("${_cmake_flat}" "set" "IQCLASSIFY_VERSION"
+                        _cmake_version)
+    _value_after_marker("${_hdr_flat}" "#define" "IQCLASSIFY_VERSION_MAJOR"
+                        _hdr_major)
+    _value_after_marker("${_hdr_flat}" "#define" "IQCLASSIFY_VERSION_MINOR"
+                        _hdr_minor)
+    _value_after_marker("${_hdr_flat}" "#define" "IQCLASSIFY_VERSION_PATCH"
+                        _hdr_patch)
+    set(_hdr_version "${_hdr_major}.${_hdr_minor}.${_hdr_patch}")
+    if(NOT _cmake_version STREQUAL _hdr_version)
+        _report(
+            "VERSION inkonsistent: CMakeLists.txt ${_cmake_version} != Version.hpp ${_hdr_version}")
+    endif()
+    _value_after_marker("${_hdr_flat}" "#define" "IQCLASSIFY_VERSION_STRING"
+                        _hdr_string)
+    string(REPLACE "\"" "" _hdr_string_clean "${_hdr_string}")
+    if(NOT _hdr_string_clean STREQUAL _hdr_version)
+        _report(
+            "VERSION inkonsistent: IQCLASSIFY_VERSION_STRING \"${_hdr_string_clean}\" != ${_hdr_version}")
+    endif()
+endif()
+
 get_property(_problems GLOBAL PROPERTY iqclassify_problems)
 if(_problems)
     message("Projektdateien sind nicht konsistent:")
