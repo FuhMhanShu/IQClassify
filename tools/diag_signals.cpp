@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "SignalGenerator.hpp"
+#include "iqclassify/Dsp.hpp"
 #include "iqclassify/iqclassify.hpp"
 
 namespace {
@@ -58,6 +59,89 @@ std::uint64_t hashSamples(const std::vector<cd>& v) {
         }
     }
     return h;
+}
+
+std::uint64_t hashDoubles(const std::vector<double>& v) {
+    std::uint64_t h = 1469598103934665603ULL;
+    for (const double x : v) {
+        unsigned char buf[sizeof(double)];
+        std::memcpy(buf, &x, sizeof(double));
+        for (std::size_t i = 0; i < sizeof(double); ++i) {
+            h ^= buf[i];
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+
+// Primitiv-Pruefsummen: lokalisieren, *welche* Bausteine zwischen zwei
+// Compilern abweichen, bevor ein ganzer Fall verglichen wird. Reine
+// Ganzzahlarithmetik (mt19937, Mischen) muss identisch sein; alles, was
+// cos/sin/sqrt/log oder std::complex benutzt, ist der eigentliche
+// Verdaechtige.
+void reportPrimitives() {
+    {
+        std::mt19937 rng(1);
+        std::vector<double> v;
+        v.reserve(1024);
+        for (int i = 0; i < 1024; ++i) v.push_back(iqtest::uniform01(rng));
+        std::printf("prim-uniform01         %016llx\n",
+                    static_cast<unsigned long long>(hashDoubles(v)));
+    }
+    {
+        std::mt19937 rng(2);
+        std::vector<double> v;
+        v.reserve(1024);
+        for (int i = 0; i < 1024; ++i) v.push_back(iqtest::normalSample(rng));
+        std::printf("prim-normalSample      %016llx\n",
+                    static_cast<unsigned long long>(hashDoubles(v)));
+    }
+    {
+        std::mt19937 rng(3);
+        std::vector<double> v;
+        v.reserve(256);
+        for (int i = 0; i < 256; ++i)
+            v.push_back(static_cast<double>(iqtest::uniformInt(rng, 0, 3)));
+        std::printf("prim-uniformInt        %016llx\n",
+                    static_cast<unsigned long long>(hashDoubles(v)));
+    }
+    {
+        std::vector<double> v;
+        for (int i = 0; i < 64; ++i) {
+            const double a = 0.1 * static_cast<double>(i);
+            v.push_back(std::cos(a));
+            v.push_back(std::sin(a));
+        }
+        std::printf("prim-cos-sin           %016llx\n",
+                    static_cast<unsigned long long>(hashDoubles(v)));
+    }
+    {
+        std::vector<double> v;
+        for (int i = 1; i <= 64; ++i) {
+            const double x = static_cast<double>(i) * 0.1;
+            v.push_back(std::sqrt(x));
+            v.push_back(std::log(x));
+        }
+        std::printf("prim-sqrt-log          %016llx\n",
+                    static_cast<unsigned long long>(hashDoubles(v)));
+    }
+    {
+        const std::vector<double> taps = iqclassify::detail::rrcTaps(8, 0.25, 4);
+        std::printf("prim-rrcTaps           %016llx\n",
+                    static_cast<unsigned long long>(hashDoubles(taps)));
+    }
+    {
+        // std::complex-Arithmetik (Summe ueber 64 Produkte).
+        cd acc(0.0, 0.0);
+        for (int i = 0; i < 64; ++i) {
+            const cd a(std::cos(0.05 * i), std::sin(0.07 * i));
+            const cd b(std::cos(0.11 * i), std::sin(0.13 * i));
+            acc += a * b;
+        }
+        const std::vector<cd> v{acc};
+        std::printf("prim-complex-mul       %016llx\n",
+                    static_cast<unsigned long long>(hashSamples(v)));
+    }
 }
 
 struct Case {
@@ -127,6 +211,14 @@ int main(int argc, char** argv) {
     // wertlos.
     std::vector<Case> cases;
     {
+        // Stufen derselben Erzeugung: roh (Generator), ungeclippt mit anderem
+        // Seed (nur Generator) und geclippt. Damit laesst sich ablesen, ob die
+        // Abweichung im Generator (RRC/Leistungsnormierung) oder erst in der
+        // Nachbearbeitung (clipPulse) entsteht.
+        std::mt19937 rng(1);
+        cases.push_back({"bpsk-raw", iqtest::genPsk(rng, 2, 400, 8)});
+    }
+    {
         std::mt19937 rng(1);
         cases.push_back({"bpsk-clip1",
                          iqtest::clipPulse(iqtest::genPsk(rng, 2, 400, 8), 1.0)});
@@ -156,6 +248,7 @@ int main(int argc, char** argv) {
         cases.push_back({"qpsk-plain", iqtest::genPsk(rng, 4, 400, 8)});
     }
 
+    reportPrimitives();
     for (const Case& c : cases) report(c, verbose);
     std::printf("Ende\n");
     return 0;
