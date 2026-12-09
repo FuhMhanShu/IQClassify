@@ -107,6 +107,33 @@ jobs:
       - name: Test
         run: ctest --test-dir build --output-on-failure
 
+  compiler-parity:
+    name: Compiler-Paritaet (gcc gegen clang)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Diagnose mit gcc
+        run: |
+          cmake -B build-gcc -DCMAKE_BUILD_TYPE=Release \
+                -DIQCLASSIFY_BUILD_TESTS=OFF
+          cmake --build build-gcc --parallel --target iqclassify_diag_signals
+          ./build-gcc/iqclassify_diag_signals > gcc.txt
+      - name: Diagnose mit clang
+        run: |
+          cmake -B build-clang -DCMAKE_BUILD_TYPE=Release \
+                -DIQCLASSIFY_BUILD_TESTS=OFF \
+                -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build-clang --parallel --target iqclassify_diag_signals
+          ./build-clang/iqclassify_diag_signals > clang.txt
+      # Vergleicht die Grenzfaelle feldweise mit voller Praezision. Gleiche
+      # Pruefsumme bei abweichender Entscheidung heisst: die Eingabe ist
+      # gleich, die Bibliothek wertet anders aus. Umgekehrt deutet eine
+      # abweichende Pruefsumme auf den Generator.
+      - name: Vergleich
+        run: |
+          diff -u gcc.txt clang.txt && echo "compiler-unabhaengig (bitgleich)"
+
   coverage:
     name: Coverage-Gate (src/ mindestens 90 %)
     runs-on: ubuntu-latest

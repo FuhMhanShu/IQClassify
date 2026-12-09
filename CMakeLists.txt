@@ -157,6 +157,18 @@ if(IQCLASSIFY_BUILD_TOOLS)
         ${CMAKE_CURRENT_SOURCE_DIR}/tools
         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(iqclassify_benchmark PRIVATE IQClassify::IQClassify)
+
+    # Diagnose der Compiler-Abhaengigkeit (tools/diag_signals.cpp): gibt fuer
+    # die bekannten Grenzfaelle Eingabe-Pruefsumme und Entscheidung mit voller
+    # Praezision aus, damit sich GCC- und Clang-Lauf diffen lassen. Siehe
+    # docs/TESTSZENARIEN.md, Abschnitt "Compilerabhaengigkeit".
+    add_executable(iqclassify_diag_signals
+        tools/diag_signals.cpp
+        tests/SignalGenerator.cpp)
+    target_include_directories(iqclassify_diag_signals PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(iqclassify_diag_signals PRIVATE IQClassify::IQClassify)
 endif()
 
 # ---------------------------------------------------------------------------
