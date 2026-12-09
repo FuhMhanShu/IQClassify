@@ -21,6 +21,15 @@ endif()
 
 option(IQCLASSIFY_BUILD_TESTS "Testsuite von IQClassify bauen" ON)
 
+# Reproduzierbare Numerik: keine FP-Kontraktion (a*b+c als FMA). Muss vor
+# allen Zielen stehen (add_compile_options gilt nur fuer danach angelegte
+# Ziele) und fuer Bibliothek, Tests und Werkzeuge gleichermassen gelten -
+# Soll und Ist sollen auf derselben Numerik beruhen. An Konsumenten wird die
+# Regel nicht vererbt: deren Rechnung ist ihre Sache.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(-ffp-contract=off)
+endif()
+
 # Statische Bibliothek. PocketFFT (header-only, third_party) ist die
 # einzige Abhaengigkeit und wird privat in src/Dsp.cpp eingebunden.
 add_library(IQClassify STATIC
@@ -72,13 +81,13 @@ target_compile_features(IQClassify PUBLIC cxx_std_17)
 # Zeile haengen einzelne Entscheidungen also vom Compiler ab. Das Ziel ist
 # reproduzierbare, compilerunabhaengige Auswertung nach IEEE-754.
 #
-# Bewusst per add_compile_options (Verzeichnis-Scope) und nicht am Ziel: die
-# Signale der Testsuite entstehen ebenfalls durch Arithmetik, und der
-# Vergleich zwischen Soll und Ist soll auf derselben Numerik beruhen. An
-# Konsumenten wird die Regel nicht vererbt - deren Rechnung ist ihre Sache.
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    add_compile_options(-ffp-contract=off)
-endif()
+# Achtung: add_compile_options gilt nur fuer Ziele, die *danach* angelegt
+# werden. Die Regel steht deshalb oben, vor add_library - sie muss auch fuer
+# src/ gelten. Genau das war sie eine Weile nicht: sie stand hinter
+# add_library, die Bibliothek wurde also weiter mit dem Compiler-Standard
+# (-ffp-contract=fast bei gcc, =on bei clang) gebaut, waehrend die Testziele
+# die Regel hatten. Der CI-Job compiler-parity fand den Unterschied in den
+# RRC-Koeffizienten von rrcTaps (4 von 33 Taps im letzten Bit).
 
 option(IQCLASSIFY_WARNINGS_AS_ERRORS
        "Warnungen der Bibliothek als Fehler behandeln (CI)" OFF)
