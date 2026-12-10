@@ -74,7 +74,13 @@ jobs:
   sanitizers:
     name: ASan + UBSan
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Gemessene Laufzeit: 36 Minuten auf main, 40:15 im ersten Lauf mit dem
+    # Regressionstest twin-splitter - das alte Limit von 40 Minuten war damit
+    # erreicht und der Job wurde abgebrochen (Timeout, nicht Testfehler). Die
+    # Sanitizer-Suite ist rund 20-mal langsamer als der Release-Lauf; 60
+    # Minuten lassen Reserve fuer einen weiteren Testfall und bleiben ein
+    # Haengeindikator.
+    timeout-minutes: 60
     env:
       # Leckpruefung aus: die Suiten halten keine Ressourcen, und der
       # Sanitizer soll nur echte Speicher-/UB-Fehler melden.
