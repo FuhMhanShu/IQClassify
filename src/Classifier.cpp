@@ -1654,9 +1654,8 @@ void fuseBursts(std::vector<PulseResult>& results,
         std::size_t g = firstOf.size();   // vorlaeufig: neue Gruppe
         for (std::size_t k = 0; k < firstOf.size(); ++k) {
             const PulseResult& rep = results[firstOf[k]];
-            const double df = std::abs(
-                static_cast<double>(results[i].centerFreqRefined) -
-                static_cast<double>(rep.centerFreqRefined));
+            const double df = cyclicFreqDist(results[i].centerFreqRefined,
+                                             rep.centerFreqRefined);
             const double bwRef = static_cast<double>(rep.bandwidthNorm);
             const double bwI = static_cast<double>(results[i].bandwidthNorm);
             const double dbw = std::abs(bwI - bwRef) /
@@ -1850,6 +1849,10 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
             sd[i].b = segs[i].second;
             sd[i].seg.assign(iq + sd[i].a, iq + sd[i].b);
             if (cfg.despike) {
+                // Ein Inf-Dropout wuerde sonst den gesamten Begrenzer
+                // deaktivieren. Die Stoerimpulsreparatur muss bei NaN/Inf
+                // genauso arbeiten wie bei Null-Samples.
+                sanitizeSlice(sd[i].seg);
                 detail::despike(sd[i].seg, cfg.despikeWin, cfg.despikeRatio,
                                 cfg.despikeMaxRun,
                                 nf > 0.0 ? std::sqrt(nf) : 0.0,
@@ -1905,7 +1908,7 @@ std::vector<PulseResult> ModulationClassifier::classifyChannelized(
         std::vector<cd> y = slice.y;
         if (D > 1) y = Channelizer::resample(y, D);
         const ClassifierConfig c2 = scaleForDecimation(cfg, D);
-        processSlice(c2, y, s.a / D, slice.fc,
+        processSlice(c2, y, s.a, slice.fc,
                      slice.bw * static_cast<double>(D),
                      static_cast<std::size_t>(bS.width()), snrDb, flatDb,
                      s.det.psdDb, bS, s.det.nft, D, perItem[k]);
@@ -2153,7 +2156,10 @@ void ModulationClassifier::processSlice(
             }
         }
         PulseResult r;
-        const double base = static_cast<double>(segA) * timeMul;
+        // segA ist bereits ein absoluter Index auf der Originalrate.
+        // Nur lokale Indizes werden skaliert: ein Dezimierungsraster
+        // beginnt bei segA und nicht beim vorherigen Vielfachen von D.
+        const double base = static_cast<double>(segA);
         r.startSample = static_cast<std::size_t>(
             std::lround(base + static_cast<double>(c0) * tScale));
         r.numSamples = static_cast<std::size_t>(std::lround(len * tScale));
@@ -2220,6 +2226,8 @@ std::vector<PulseResult> ModulationClassifier::classifyLegacy(
         // Segments, danach Banddetektion und Extraktion darauf.
         std::vector<std::complex<double>> segBuf(iq + a, iq + b);
         if (cfg.despike) {
+            // Dieselbe Dropout-Semantik wie im kanalisierten Pfad.
+            sanitizeSlice(segBuf);
             detail::despike(segBuf, cfg.despikeWin, cfg.despikeRatio,
                             cfg.despikeMaxRun,
                             nf > 0.0 ? std::sqrt(nf) : 0.0,
@@ -2290,9 +2298,20 @@ std::vector<std::complex<double>> ModulationClassifier::extractPulse(
     long hi = std::lround((fc + 0.5 * bw) * static_cast<double>(nft));
     if (hi - lo < 1) hi = lo + 1;
     const BandExtractor bxs(cfg_);
-    const BandExtractor::Slice slice =
+    BandExtractor::Slice slice =
         bxs.extract(iq, s, s + len, Band{lo, hi}, nft);
-    return slice.y;
+    // Die FFT-Maske braucht ganzzahlige Bin-Grenzen, die Frequenzreferenz
+    // der Analyse-API dagegen die exakte Sub-Bin-Mitte. Entferne den
+    // Rundungsrest der von extract() tatsaechlich verwendeten Mischfrequenz.
+    const double residual = std::remainder(slice.fc - fc, 1.0);
+    if (residual != 0.0) {
+        const double phaseStep = 2.0 * kPi * residual;
+        for (std::size_t i = 0; i < slice.y.size(); ++i) {
+            const double phase = phaseStep * static_cast<double>(i);
+            slice.y[i] *= cd(std::cos(phase), std::sin(phase));
+        }
+    }
+    return std::move(slice.y);
 }
 
 std::vector<std::complex<float>> ModulationClassifier::extractPulseF(
@@ -2770,7 +2789,13 @@ SymbolStream ModulationClassifier::extractSymbols(
     if (pulse.modulation == ModulationType::BPSK ||
         pulse.modulation == ModulationType::QPSK ||
         pulse.modulation == ModulationType::BarkerCode) {
-        PskSync s = synchronizePsk(iq, n, pulse);
+        // Barker ist eine BPSK-Chipfolge. Die oeffentliche PSK-Methode
+        // bleibt bewusst auf BPSK/QPSK beschraenkt; der Symbol-Wrapper
+        // behaelt den Barker-Typ fuer den Aufrufer bei.
+        PulseResult pskPulse = pulse;
+        if (pskPulse.modulation == ModulationType::BarkerCode)
+            pskPulse.modulation = ModulationType::BPSK;
+        PskSync s = synchronizePsk(iq, n, pskPulse);
         if (!s.valid) return r;
         r.valid = true;
         r.type = pulse.modulation;

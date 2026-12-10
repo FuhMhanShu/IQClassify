@@ -73,6 +73,18 @@ sind unveraendert (459/459 Faelle vorher, 477/477 nachher inklusive der neuen
 Faelle; Qualitaetsmatrix 807/858 in beiden Staenden) - es wurde nichts
 weggelassen, was zum Ergebnis beigetragen haette.
 
+## Korrekte Energie- und Frequenzreferenz
+
+`PulseSegmenter::detect` verwendet dieselben einmal berechneten
+Blockenergien für Rauschboden und Hysterese; der zuvor doppelte Durchlauf
+innerhalb von `detect` entfällt. Ein Restblock sowie NaN/Inf-Prüfungen ändern
+die asymptotische Laufzeit O(n) nicht. Die Segmentkopien werden vor
+dem optionalen Impuls-Begrenzer in einem linearen Durchlauf sanitisiert.
+Die öffentliche `extractPulse`-API korrigiert eine nicht-bin-genaue Mittenfrequenz mit einer zusätzlichen
+linearen komplexen Rotation, nur wenn eine Frequenzdifferenz vorliegt.
+Die FFT-Komplexität bleibt unverändert. Es werden hier keine neuen
+maschinenabhängigen Laufzeitmesswerte behauptet.
+
 ## Kosten des Impuls-Begrenzers
 
 Der Impuls-Begrenzer (`despike`, siehe

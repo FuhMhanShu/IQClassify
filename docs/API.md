@@ -133,6 +133,9 @@ nahezu gleich.
   Ausfall (Null) behandelt und vergiften dadurch weder FFT-Fenster noch
   Statistiken; ein einzelner NaN-Dropout verhält sich wie eine kurze
   Schweigephase im Puls (siehe docs/METHODOLOGY.md, Abschnitt Härtung).
+  Die Energie-Segmentierung berücksichtigt auch den letzten, ggf. kürzeren
+  Block des Puffers; dessen Leistung wird durch seine tatsächliche
+  Sampleanzahl geteilt.
 - Die Methoden sind `const` und thread-sicher, solange jeder Thread eine
   eigene Instanz nutzt (PocketFFT-Plancache ist global und
   thread-sicher ab modifizierten Versionen; Aufrufe erfolgen
@@ -152,6 +155,8 @@ nahezu gleich.
   `centerFreqRefined` mit `bandwidthNorm`. `slice[k]` entspricht
   `iq[startSampleFine + k]`, frequenzverschoben auf die Pulsmitte
   (Rückverschiebung: `slice[k] * e^{+j*2pi*centerFreqRefined*k}`).
+  Die Bandmaske liegt auf dem FFT-Bin-Raster, die Mischfrequenz dagegen
+  exakt auf `centerFreqRefined` (auch zwischen zwei FFT-Bins).
   Nullzeiger, leere Eingabe oder ein Puls außerhalb des Puffers liefern
   ein leeres Ergebnis.
 
@@ -190,9 +195,10 @@ Momentanfrequenz über den Puls (hüllkurven²-gewichtet).
 | up | true = aufwärts, false = abwärts |
 
 `SymbolStream extractSymbols(F)` — Symbol-Schnittstelle für die spätere
-Symbolgewinnung; PSK-Signale liefern `symbols` (wie `synchronizePsk`),
-FSK2 liefert `symbolFreqs` (Momentanfrequenz pro Symbolzentrum) und
-`fskTone` (Ton-Entscheidung 0/1). `type` ist BPSK/QPSK bzw. FSK2.
+Symbolgewinnung; PSK-Signale liefern `symbols` (wie `synchronizePsk`).
+Bei Barker-Codes werden die BPSK-Chips synchronisiert; der Rückgabetyp
+bleibt `BarkerCode`. FSK2 liefert `symbolFreqs` (Momentanfrequenz pro
+Symbolzentrum) und `fskTone` (Ton-Entscheidung 0/1). `type` ist BPSK/QPSK, BarkerCode bzw. FSK2.
 
 | Feld | Bedeutung |
 |---|---|
@@ -243,7 +249,8 @@ Schwerpunkt, so breit wie der Bereich inkl. Waechter).
   Kanal extrahiert, auf die Bandmitte gemischt und bei `channelDecimate > 1`
   auf die Nyquistrate dezimiert (sample-basierte Schwellwerte werden skaliert,
   alle Ergebnisse in die Koordinaten des Originalsignals zurückgerechnet:
-  Zeit ×D, Frequenz = Bandmitte + lokal/D zyklisch). `channelize = false`
+  Zeit = absoluter Segmentbeginn + lokale Zeit ×D, Frequenz = Bandmitte +
+  lokal/D zyklisch). `channelize = false`
   schaltet auf den seriellen Referenzpfad ohne Dezimierung; beide Pfade
   liefern dieselben Ergebnisse (docs/TESTSZENARIEN.md).
 - Die Banddetektion läuft **je Segment**, nicht auf dem ganzen Puffer: der
@@ -389,7 +396,10 @@ steht in [DEMODULATION.md](DEMODULATION.md).
   und verworfen (siehe oben).
 - Haertung: Nullzeiger/leere Eingabe liefern ein leeres/invalides Ergebnis;
   `ModulationType::Unknown` ist immer ungueltig; NaN/Inf-Samples wirken wie
-  Ausfaelle (der Puls bleibt analysierbar).
+  Ausfaelle (der Puls bleibt analysierbar). Die Float- und Double-Varianten
+  von `analyzeParameters` und `demodulate` liefern bei Nullzeiger oder
+  Laenge 0 dieselben invaliden Ergebnisse einschliesslich der uebergebenen
+  Puls-Metadaten.
 - Grenzen: Rand-Symbole eines Pulses (Fensterung), OFDM ohne Bitausgabe,
   sehr kurze Pulse (< ~30 Symbole) bei der Ratenschaetzung, QAM256 erst ab
   ~30 dB SNR. Details in [DEMODULATION.md](DEMODULATION.md), Abschnitt 8.
@@ -444,7 +454,7 @@ diese Felder relevant:
 | `qamImageReject` / `qamImageMinAlpha` / `qamClipModel` / `qamClipPercentileScale` | true / 0.12 / **false** / 1.15 | IQ-Bildkorrektur der QAM-Ordnungsbestimmung (widely-lineare Dekorrelation `alpha = E[y^2]/(2E|y|^2)`). `qamClipModel` (Begrenzungsmodell) ist gemessen schaedlich und deshalb aus - siehe METHODOLOGY |
 | `threads` / `parallelMinSamples` | 0 / 32768 | Parallelverarbeitung der (Segment, Band)-Paare: `threads` 0 = automatisch min(hardware_concurrency, 8), 1 = seriell; sie greift ab `parallelMinSamples` Pufferlaenge. Ergebnisse und Reihenfolge sind threadzahl-unabhaengig (Testabschnitt 19). Auf einem Kern oder im Container mit CPU-Quota ist seriell schneller |
 | `ambiguousMinConf` | 0.40 | Marke fuer `PulseResult::ambiguous` (Score darunter = schwach belegt). Gemessen trennt sie 56 % von 100 % Trefferquote |
-| `burstFuse` / `burstFreqTol` / `burstBwTol` | true / 0.01 / 0.25 | Burst-Fusion: gruppiert Pulse gleicher Mittenfrequenz und Bandbreite und fusioniert ihre Entscheidungen score-gewichtet (`burst*`-Felder). Aendert die Einzelentscheidung nicht |
+| `burstFuse` / `burstFreqTol` / `burstBwTol` | true / 0.01 / 0.25 | Burst-Fusion: gruppiert Pulse gleicher Mittenfrequenz (zyklischer Abstand) und Bandbreite und fusioniert ihre Entscheidungen score-gewichtet (`burst*`-Felder). Aendert die Einzelentscheidung nicht |
 
 ## Version und Paket
 
