@@ -893,12 +893,211 @@ bool runDemodCase(const DemodCase& c) {
     return ok;
 }
 
+
+// Deterministische Vertragsregressionen: keine Recorder-Rauschrealisierung
+// und keine statistische Toleranz. Der Runner wertet regression-* in jeder
+// einzelnen Realisierung als zwingend aus; --regressions-only erlaubt die
+// schnelle isolierte Ausfuehrung (auch im qmake-Build).
+static void runRegressionTests() {
+    using namespace iqclassify;
+    using cd = std::complex<double>;
+    constexpr double twoPi = 6.28318530717958647692;
+    const ClassifierConfig cfg;
+    const ModulationClassifier classifier(cfg);
+    const auto check = [](const char* name, bool ok) {
+        ++g_total;
+        if (ok) ++g_ok;
+        std::printf("[%s] %s\n", ok ? "OK " : "FAIL", name);
+    };
+    {
+        // Ein Dropout je Block darf die Rauschreferenz nicht vernichten.
+        // Einseitig nicht-endliche Samples muessen komplett Null werden.
+        std::vector<cd> original(8192, cd(0.05, 0.0));
+        for (std::size_t i = 2048; i < 4096; ++i)
+            original[i] = std::polar(1.0, twoPi * 0.12 * i);
+        // Ein kurzer Stoerimpuls bleibt reparaturbeduerftig, auch wenn
+        // gleichzeitig Dropouts vorliegen (Inf deaktivierte despike).
+        original[3001] *= 20.0;
+        auto damaged = original;
+        auto zeroed = original;
+        for (std::size_t i = 0; i < original.size(); i += cfg.segWin) {
+            damaged[i] = (i / cfg.segWin) % 2 == 0
+                ? cd(std::numeric_limits<double>::quiet_NaN(), 0.05)
+                : cd(0.05, std::numeric_limits<double>::infinity());
+            zeroed[i] = cd{};
+        }
+        const double floor = PulseSegmenter::noiseFloor(
+            zeroed.data(), zeroed.size(), cfg);
+        bool ok = floor > 0.0 &&
+            PulseSegmenter::noiseFloor(damaged.data(), damaged.size(), cfg) == floor &&
+            PulseSegmenter(cfg).detect(damaged.data(), damaged.size()) ==
+                PulseSegmenter(cfg).detect(zeroed.data(), zeroed.size());
+        for (const bool channelize : {true, false}) {
+            ClassifierConfig pathCfg = cfg;
+            pathCfg.channelize = channelize;
+            const ModulationClassifier pathClassifier(pathCfg);
+            const auto reference = pathClassifier.classify(zeroed.data(), zeroed.size());
+            const auto actual = pathClassifier.classify(damaged.data(), damaged.size());
+            ok = ok && reference.size() == 1 && samePulses(reference, actual);
+        }
+        check("regression-nan-inf-equals-zero", ok);
+    }
+    {
+        // Ein Puls liegt nur im letzten, unvollstaendigen Block. Der
+        // Segmenter darf weder Samples verwerfen noch Puffergrenzen melden,
+        // die ausserhalb der Eingabe liegen.
+        ClassifierConfig tailCfg = cfg;
+        tailCfg.segMargin = 0;
+        tailCfg.minPulseLen = 16;
+        tailCfg.segBridgeSamples = 0;
+        std::vector<cd> tail(1055, cd(0.05, 0.0));
+        for (std::size_t i = 1024; i < tail.size(); ++i) tail[i] = cd(1.0, 0.0);
+        const auto segments = PulseSegmenter(tailCfg).detect(tail.data(), tail.size());
+        const std::vector<std::pair<std::size_t, std::size_t>> expected{
+            {1024, tail.size()}};
+        const cd one(0.25, 0.0);
+        check("regression-partial-final-block",
+              segments == expected &&
+              PulseSegmenter::noiseFloor(&one, 1, tailCfg) == std::norm(one));
+    }
+    {
+        // Bin-genauer CW als analytische Referenz, absichtlich nicht auf
+        // das FFT-Raster gerundete Mittenfrequenz. Auch bei zyklischer
+        // Frequenzgrenze muss die Rueckverschiebung phasenrichtig sein.
+        bool ok = true;
+        for (const double carrier : {100.0 / 1024.0, 0.0}) {
+            std::vector<cd> signal(1024);
+            for (std::size_t i = 0; i < signal.size(); ++i)
+                signal[i] = std::polar(1.0, twoPi * carrier * i);
+            PulseResult pulse;
+            pulse.numSamplesFine = signal.size();
+            pulse.centerFreqRefined = carrier == 0.0 ? 0.9996 : carrier + 0.0004;
+            pulse.bandwidthNorm = 0.01f;
+            pulse.bandBins = 10;
+            pulse.modulation = ModulationType::Unmodulated;
+            pulse.snrDb = 40.0f;
+            const auto slice = classifier.extractPulse(signal.data(), signal.size(), pulse);
+            if (slice.size() != signal.size()) { ok = false; continue; }
+            for (std::size_t i = 0; i < slice.size(); ++i)
+                if (std::abs(slice[i] * std::polar(1.0, twoPi * pulse.centerFreqRefined * i)
+                             - signal[i]) > 1e-10) ok = false;
+            const auto params = classifier.analyzeParameters(signal.data(), signal.size(), pulse);
+            ok = ok && params.valid && cycDist(params.carrierFreqNorm, carrier) < 1e-10;
+        }
+        check("regression-extract-pulse-exact-frequency", ok);
+    }
+    {
+        // Bei U=1 liegen alle gemeldeten Zeitindizes auf dem lokalen
+        // Dezimierungsraster. Die Segmentposition ist absichtlich fuer
+        // D=3,5,7 nicht durch D teilbar; ein globales D-Raster waere falsch.
+        std::vector<cd> signal(8192, cd(0.01, 0.0));
+        for (std::size_t i = 2048; i < 4096; ++i)
+            signal[i] = std::polar(1.0, twoPi * 0.13 * i);
+        bool ok = true;
+        for (const int factor : {3, 5, 7}) {
+            ClassifierConfig decCfg = cfg;
+            decCfg.upsample = 1;
+            decCfg.segMargin = 61;
+            decCfg.channelDecimate = factor;
+            const auto segments = PulseSegmenter(decCfg).detect(signal.data(), signal.size());
+            const auto pulses = ModulationClassifier(decCfg).classify(signal.data(), signal.size());
+            if (segments.size() != 1 || pulses.size() != 1) { ok = false; continue; }
+            const auto start = segments[0].first;
+            const auto d = static_cast<std::size_t>(factor);
+            const auto& pulse = pulses[0];
+            ok = ok && start % d != 0 && pulse.modulation == ModulationType::Unmodulated &&
+                pulse.startSample >= start && pulse.startSampleFine >= start &&
+                (pulse.startSample - start) % d == 0 &&
+                (pulse.startSampleFine - start) % d == 0;
+        }
+        check("regression-decimation-sample-origin", ok);
+    }
+    {
+        // Zwei CW-Pulse mit gleicher Bandbreite, je einer unmittelbar
+        // unter/ueber dem zyklischen Frequenznullpunkt. Ein dritter Puls
+        // in einem entfernten Band ist eine eigenstaendige Burst-Gruppe.
+        std::vector<cd> signal(10240, cd(0.01, 0.0));
+        for (std::size_t i = 1024; i < 2048; ++i)
+            signal[i] = std::polar(1.0, twoPi * 0.998 * i);
+        for (std::size_t i = 4096; i < 5120; ++i)
+            signal[i] = std::polar(1.0, twoPi * 0.002 * i);
+        for (std::size_t i = 7168; i < 8192; ++i)
+            signal[i] = std::polar(1.0, twoPi * 0.15 * i);
+        const auto pulses = classifier.classify(signal.data(), signal.size());
+        check("regression-burst-frequency-wrap",
+              pulses.size() == 3 && pulses[0].burstCount == 2 &&
+              pulses[1].burstCount == 2 && pulses[2].burstCount == 1 &&
+              pulses[0].burstIndex == pulses[1].burstIndex &&
+              pulses[0].burstIndex != pulses[2].burstIndex &&
+              pulses[0].centerFreqRefined > 0.99 && pulses[1].centerFreqRefined < 0.01);
+    }
+    {
+        // Die Barker-Symbolschnittstelle nutzt den BPSK-Synchronisator,
+        // darf aber den Originaltyp nicht verlieren. Die direkte Methode
+        // synchronizePsk bleibt laut eigenem Vertrag BPSK/QPSK vorbehalten.
+        std::mt19937 rng(13);
+        const auto signal = iqtest::genBarker(rng, 13, 16, 8);
+        PulseResult pulse;
+        pulse.numSamplesFine = signal.size();
+        pulse.bandwidthNorm = 0.2f;
+        pulse.bandBins = 100;
+        pulse.snrDb = 40.0f;
+        pulse.modulation = ModulationType::BarkerCode;
+        const auto barker = classifier.extractSymbols(signal.data(), signal.size(), pulse);
+        const bool directInvalid = !classifier.synchronizePsk(
+            signal.data(), signal.size(), pulse).valid;
+        pulse.modulation = ModulationType::BPSK;
+        const auto bpsk = classifier.extractSymbols(signal.data(), signal.size(), pulse);
+        check("regression-barker-extract-symbols",
+              directInvalid && barker.valid && bpsk.valid &&
+              barker.type == ModulationType::BarkerCode &&
+              !barker.symbols.empty() && barker.symbols == bpsk.symbols &&
+              barker.sps == bpsk.sps && barker.timingOffset == bpsk.timingOffset);
+    }
+    {
+        // Nullzeiger und Laenge 0 sind invalid, aber die Metadaten des
+        // uebergebenen Pulses muessen bei beiden Praezisionen gleich sein.
+        PulseResult pulse;
+        pulse.modulation = ModulationType::BPSK;
+        pulse.startSampleFine = 23;
+        pulse.numSamplesFine = 1024;
+        pulse.centerFreqRefined = 0.125;
+        pulse.bandwidthNorm = 0.2f;
+        pulse.snrDb = 30.0f;
+        bool ok = true;
+        const cd d{};
+        const std::complex<float> f{};
+        for (const std::size_t n : {std::size_t{0}, std::size_t{123}}) {
+            const auto pd = classifier.analyzeParameters(nullptr, n, pulse);
+            const auto pf = classifier.analyzeParametersF(nullptr, n, pulse);
+            const auto dd = classifier.demodulate(nullptr, n, pulse);
+            const auto df = classifier.demodulateF(nullptr, n, pulse);
+            ok = ok && !pd.valid && !dd.valid && pd.type == pulse.modulation &&
+                dd.type == pulse.modulation && sameParams(pd, pf) && sameDemod(dd, df);
+        }
+        ok = ok && sameParams(classifier.analyzeParameters(&d, 0, pulse),
+                              classifier.analyzeParametersF(&f, 0, pulse)) &&
+                   sameDemod(classifier.demodulate(&d, 0, pulse),
+                             classifier.demodulateF(&f, 0, pulse));
+        check("regression-float-double-invalid-input", ok);
+    }
+}
+
 int main(int argc, char** argv) {
     // Rauschrealisierung (siehe SignalGenerator.hpp): 0 = Referenzstrom.
     // Ein Lauf ist immer deterministisch; die Realisierung waehlt nur,
     // welche unabhaengige Stichprobe der Rauschzuege verwendet wird.
     const unsigned real = iqtest::applyRealizationFromArgs(argc, argv);
     std::printf("Rauschrealisierung: %u\n", real);
+    runRegressionTests();
+    if (std::any_of(argv + 1, argv + argc, [](const char* arg) {
+            return std::string(arg) == "--regressions-only";
+        })) {
+        std::printf("\nscore: %d/%d\n", g_ok, g_total);
+        std::printf("%s\n", g_ok == g_total ? "ALL TESTS PASSED" : "TEST FAILURES PRESENT");
+        return g_ok == g_total ? 0 : 1;
+    }
+
     // 1. Basiskalibrierung (SNR 20 dB)
     {
         std::mt19937 rng(42);
@@ -2056,7 +2255,7 @@ int main(int argc, char** argv) {
                 std::printf("[OK ] %-24s n=%zu -> %s\n", name, buf.size(),
                             got.empty() ? "(leer)" : got.c_str());
             } else {
-                std::printf("[FAIL] %-24s expect=%s got=%s n=%zu\\n", name,
+                std::printf("[FAIL] %-24s expect=%s got=%s n=%zu\n", name,
                             expect.c_str(), got.c_str(), res.size());
             }
         };
@@ -2126,10 +2325,10 @@ int main(int argc, char** argv) {
             }
             if (ok) {
                 ++g_ok;
-                std::printf("[OK ] %-24s n=1..70 Rauschen -> leer\\n",
+                std::printf("[OK ] %-24s n=1..70 Rauschen -> leer\n",
                             "hard-mini-sweep");
             } else {
-                std::printf("[FAIL] %-24s Mini-Puffer lieferte Pulse\\n",
+                std::printf("[FAIL] %-24s Mini-Puffer lieferte Pulse\n",
                             "hard-mini-sweep");
             }
         }

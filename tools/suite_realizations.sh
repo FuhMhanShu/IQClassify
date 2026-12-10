@@ -36,6 +36,10 @@
 # die Testfaelle selbst bereits eine Quote ueber 24 Rauschzuege
 # (tests/test_main.cpp), so dass dort keine Ein-Zug-Wette mehr steht.
 #
+# Prozessabstuerze, unvollstaendige Berichte und wechselnde Testinventare
+# sind keine statistischen Ausfaelle. Ebenso muss jeder deterministische
+# Vertragstest (Fallname regression-...) in jedem Lauf bestehen.
+#
 # Alternativ laesst sich mit `--needed N` die strenge Mehrheitsregel
 # ("Fall muss in N von RUNS Realisierungen bestehen") anfordern. Sie ist fuer
 # Grenzfaelle mit Trefferquote um 50 % statistisch nicht stabil und deshalb
@@ -107,10 +111,99 @@ fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/iqclassify-realisations.XXXXXX") || exit 2
 trap 'if [ "$keep" = 1 ]; then echo "Logs: $tmp"; else rm -rf "$tmp"; fi' EXIT
 
+# Nur regulaere, vollstaendige Berichte duerfen statistisch gepoolt werden.
+# Exit 1 bedeutet einen fachlichen Testfehler, nicht notwendigerweise einen
+# Prozessabbruch: Abschlusszeile, Summen und Fall-/Familienbestand muessen
+# den Bericht bestaetigen. Andernfalls wuerden fehlende Daten als Treffer
+# zaehlen (im Extremfall 0/0 Tests). Das Inventar ist statusunabhaengig.
+validate_report() {
+    awk -v families="$families" -v status="$2" -v realization="$3" '
+        NF { last = $0 }
+        /^Rauschrealisierung: [0-9]+$/ {
+            headers++
+            if ($2 != realization) invalid = 1
+        }
+        !families && (/^\[OK \] / || /^\[FAIL\] /) {
+            isOk = ($0 ~ /^\[OK \] /)
+            line = $0
+            sub(/^\[(OK |FAIL)\] +/, "", line)
+            split(line, a, /[ \t]+/)
+            if (a[1] == "") invalid = 1
+            cases++
+            passed += isOk
+            print a[1]
+        }
+        !families && /^score: [0-9]+\/[0-9]+$/ {
+            summaries++
+            split($2, totals, "/")
+            summaryPassed = totals[1]
+            summaryCases = totals[2]
+        }
+        families && /^==== Qualitaetsmatrix: Familien ====$/ {
+            tables++
+            inTable = 1
+            next
+        }
+        families && inTable && (/^==== / || NF == 0) {
+            inTable = 0
+            next
+        }
+        families && inTable && $1 == "Familie" { next }
+        families && inTable {
+            if (NF < 5 || $2 !~ /^[0-9]+$/ || $3 !~ /^[0-9]+$/ ||
+                $2 == 0 || $3 > $2 ||
+                $4 !~ /^[0-9]+(\.[0-9]+)?%$/ ||
+                $5 !~ /^[0-9]+(\.[0-9]+)?%$/ || seen[$1]++) {
+                invalid = 1
+                next
+            }
+            familyCount++
+            cases += $2
+            passed += $3
+            print $1, $2, $5
+        }
+        families && /^Qualitaetsmatrix: [0-9]+\/[0-9]+ Faelle, [0-9]+ Familien$/ {
+            summaries++
+            split($2, totals, "/")
+            summaryPassed = totals[1]
+            summaryCases = totals[2]
+            summaryFamilies = $4
+        }
+        END {
+            if (families) {
+                expected = status == 0 ? "QUALITY MATRIX PASSED" : "QUALITY MATRIX FAILED (Mindestquote verfehlt)"
+                if (tables != 1 || familyCount != summaryFamilies ||
+                    familyCount == 0) invalid = 1
+            } else {
+                expected = status == 0 ? "ALL TESTS PASSED" : "TEST FAILURES PRESENT"
+                if ((passed == cases) != (status == 0)) invalid = 1
+            }
+            if (invalid || headers != 1 || summaries != 1 || cases == 0 ||
+                cases != summaryCases || passed != summaryPassed ||
+                last != expected) exit 1
+        }
+    ' "$1"
+}
+
 k=0
 while [ "$k" -lt "$runs" ]; do
-    if ! "$bin" --realization "$k" "$@" > "$tmp/run$k.log" 2>&1; then
-        : # Fehlschlag ist erwartet, wenn Faelle kippen; die Auswertung zaehlt.
+    report="$tmp/run$k.log"
+    if "$bin" --realization "$k" "$@" > "$report" 2>&1; then
+        status=0
+    else
+        status=$?
+    fi
+    if [ "$status" -gt 1 ] ||
+       ! validate_report "$report" "$status" "$k" > "$tmp/inventory.unsorted"; then
+        echo "Fehler: Realisierung $k - Prozessfehler oder unvollstaendiger Testbericht (Exit $status)." >&2
+        tail -n 20 "$report" >&2
+        exit 1
+    fi
+    sort "$tmp/inventory.unsorted" > "$tmp/inventory$k" || exit 1
+    if [ "$k" -gt 0 ] && ! cmp -s "$tmp/inventory0" "$tmp/inventory$k"; then
+        echo "Fehler: Realisierung $k - abweichender Testfall-/Familienbestand." >&2
+        diff -u "$tmp/inventory0" "$tmp/inventory$k" >&2
+        exit 1
     fi
     k=$((k + 1))
 done
@@ -195,10 +288,13 @@ awk -v runs="$runs" -v needed="$needed" -v maxrate="$max_fail_rate" '
         # Regel 1 wird erst ab 8 Realisierungen bewertet (siehe Kopf); darunter
         # waere "in allen Zuegen gescheitert" nicht von Zufall zu unterscheiden.
         rule1_on = (runs >= 8)
-        instable = 0; systematic = 0
+        instable = 0; systematic = 0; regressionFailures = 0
         for (i = 1; i <= n; ++i) {
             f = names[i]
-            if (fail[f] > 0 && pass[f] == 0 && rule1_on) {
+            if (f ~ /^regression-/ && fail[f] > 0) {
+                regressionFailures++
+                printf "  REGRESSION  : %-30s in %d/%d Realisierungen gescheitert\n", f, fail[f], runs
+            } else if (fail[f] > 0 && pass[f] == 0 && rule1_on) {
                 systematic++
                 printf "  SYSTEMATISCH: %-30s in %d/%d Realisierungen gescheitert\n", f, fail[f], runs
             } else if (fail[f] > 0) {
@@ -212,10 +308,10 @@ awk -v runs="$runs" -v needed="$needed" -v maxrate="$max_fail_rate" '
 
         if (needed > 0) {
             # Strenge Mehrheitsregel: jeder Fall muss in `needed` Zuegen bestehen.
-            hard = 0
+            hard = regressionFailures
             for (i = 1; i <= n; ++i) {
                 f = names[i]
-                if (pass[f] < needed) {
+                if (pass[f] < needed && !(f ~ /^regression-/ && fail[f] > 0)) {
                     ++hard
                     printf "  VERFEHLT    : %-30s %d/%d (Ziel %d)\n", f, pass[f], runs, needed
                 }
@@ -230,9 +326,11 @@ awk -v runs="$runs" -v needed="$needed" -v maxrate="$max_fail_rate" '
         rule1 = rule1_on
         if (!rule1)
             printf "Hinweis: Regel 1 (systematische Ausfaelle) wird erst ab 8 Realisierungen geprueft;\n         bei %d Zuegen koennte ein Grenzfall zufaellig in allen scheitern.\n", runs
-        bad = (rule1 && systematic > 0) || (rate > maxrate)
+        bad = (regressionFailures > 0) || (rule1 && systematic > 0) || (rate > maxrate)
         if (rule1 && systematic > 0)
             printf "Regel 1 verletzt: %d Fall/Faelle scheitern systematisch.\n", systematic
+        if (regressionFailures > 0)
+            printf "Deterministische Regressionen fehlgeschlagen: %d\n", regressionFailures
         if (rate > maxrate)
             printf "Regel 2 verletzt: Ausfallquote ueber der Obergrenze.\n"
         printf "%s\n", bad ? "SUITE VERFEHLT" : "SUITE IM RAHMEN"

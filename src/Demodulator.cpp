@@ -2090,7 +2090,7 @@ ModulationParams ModulationClassifier::analyzeParameters(
 ModulationParams ModulationClassifier::analyzeParametersF(
     const std::complex<float>* iq, std::size_t n,
     const PulseResult& pulse) const {
-    if (iq == nullptr || n == 0) return ModulationParams{};
+    if (iq == nullptr || n == 0) return analyzeParameters(nullptr, n, pulse);
     std::vector<std::complex<double>> buf(n);
     for (std::size_t i = 0; i < n; ++i)
         buf[i] = std::complex<double>(static_cast<double>(iq[i].real()),
@@ -2278,7 +2278,7 @@ DemodResult ModulationClassifier::demodulate(const std::complex<double>* iq,
 DemodResult ModulationClassifier::demodulateF(
     const std::complex<float>* iq, std::size_t n, const PulseResult& pulse,
     const DemodOptions& opts) const {
-    if (iq == nullptr || n == 0) return DemodResult{};
+    if (iq == nullptr || n == 0) return demodulate(nullptr, n, pulse, opts);
     std::vector<std::complex<double>> buf(n);
     for (std::size_t i = 0; i < n; ++i)
         buf[i] = std::complex<double>(static_cast<double>(iq[i].real()),

@@ -5,6 +5,29 @@ Alle nennenswerten Aenderungen an IQClassify. Format angelehnt an
 [Semantic Versioning](https://semver.org/lang/de/) bezogen auf die
 oeffentliche API (Details: `include/iqclassify/Version.hpp`).
 
+## [Unreleased]
+
+### Behoben
+
+- Pulssegmentierung behandelt NaN/Inf wie Null-Samples und berücksichtigt
+  den letzten unvollständigen Block mit korrekter Energienormierung.
+- `extractPulse` mischt exakt auf die Sub-Bin-Mittenfrequenz; absolute
+  Trägerfrequenzen der Analyse-API haben keinen FFT-Rundungsversatz mehr.
+- Dezimierte Kanäle behalten den absoluten Segmentanfang; Burst-Fusion
+  verwendet den zyklischen Abstand auch am Frequenznullpunkt.
+- `extractSymbols` liefert Barker-Chips als BPSK-Symbole mit Barker-Typ;
+  invalide Ergebnisse von Float-/Double-Analyse und Demodulation stimmen
+  einschließlich der Puls-Metadaten überein.
+- Der Test-Runner weist abgebrochene bzw. unvollständige Testläufe,
+  inkonsistente Zähler und wechselnde Testinventare zurück. Deterministische
+  Regressionen sind harte Fehler, auch bei wenigen Rauschrealisierungen.
+  Ein fehlerhafter Zeilenumbruch der bisherigen Testausgabe wurde behoben.
+
+### Hinzugefuegt
+
+- Sieben deterministische C++-Regressionstests (isoliert mit
+  `--regressions-only`) und ein CTest für den Test-Runner.
+
 ## [1.1.0]
 
 ### Hinzugefuegt

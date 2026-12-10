@@ -159,6 +159,11 @@ if(IQCLASSIFY_BUILD_TESTS)
              COMMAND ${IQCLASSIFY_SUITE_RUNNER} --families --runs 4
                      -- $<TARGET_FILE:iqclassify_quality>)
 
+    # Fehler des Test-Runners selbst werden ohne probabilistische Signale
+    # geprueft: unvollstaendige Logs und Prozessabbruch sind harte Fehler.
+    add_test(NAME iqclassify_suite_runner
+             COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_suite_realizations.sh)
+
     # Konsistenz der gepflegten Quellenlisten: CMakeLists.txt und die drei
     # .pro-Dateien werden gegen den tatsaechlichen Inhalt von src/ und
     # include/iqclassify/ geprueft, dazu die Versionsnummer im Header gegen

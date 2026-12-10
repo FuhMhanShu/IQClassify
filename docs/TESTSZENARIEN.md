@@ -141,7 +141,39 @@ auf **einen** Zufallsstrom kalibriert. Zwei Konsequenzen:
 Standard 8; die Qualitaetsmatrix immer 4). In den langsamen Sanitizer- und
 Coverage-Jobs der CI steht `-DIQCLASSIFY_TEST_REALIZATIONS=2`: dort geht es um
 Speicherfehler bzw. Abdeckung, nicht um Trefferquoten, und 8 Zuege sprengten
-das Zeitlimit. Dann greift nur Regel 2, und das Skript sagt das im Bericht.
+das Zeitlimit. Dann greift für statistische Fälle nur Regel 2, und das Skript
+sagt das im Bericht. Die harten Vertragsregressionen bleiben verpflichtend.
+
+### Harte Vertragsregressionen und vollstaendige Testberichte
+
+Jede Realisierung muss regulär mit Exit 0 oder 1 enden, einen vollständigen
+Bericht (Schlussstatus und konsistente Zähler) liefern und dieselben
+Testfälle bzw. Familien enthalten. Fehlende Berichte, abweichende
+Testinventare und Prozessabbrüche sind immer Fehler. Ein einzelner
+statistischer Fehlschlag bleibt poolbar; deterministische Fälle mit dem
+Präfix `regression-` müssen dagegen in **jeder** Realisierung bestehen.
+
+Die neuen, rauschunabhängigen Testfälle laufen in der Hauptsuite und lassen
+sich isoliert ausführen:
+
+    ./build/iqclassify_tests --regressions-only
+    sh tests/test_suite_realizations.sh
+
+| Fall | Vertrag |
+|---|---|
+| `regression-nan-inf-equals-zero` | NaN/Inf und Null-Dropouts liefern gleichen Rauschboden und gleiche Pulse trotz Störimpuls, in beiden Pipelines |
+| `regression-partial-final-block` | 31 Samples am Pufferende werden detektiert; kurzer Block korrekt normiert |
+| `regression-extract-pulse-exact-frequency` | CW-Rückmischung auf eine Sub-Bin-Referenz einschließlich zyklischer Frequenzgrenze |
+| `regression-decimation-sample-origin` | D=3,5,7 ohne Verlust des absoluten Segmentanfangs |
+| `regression-burst-frequency-wrap` | 0.998/0.002 in einer Gruppe, entfernter Sender separat |
+| `regression-barker-extract-symbols` | Barker-Chips wie BPSK, Originaltyp erhalten |
+| `regression-float-double-invalid-input` | Bitgleiche invalide Struktur bei Nullzeiger/Laenge 0 |
+
+Der CTest `iqclassify_suite_runner` prüft zusätzlich den Runner mit
+simulierten Testprogrammen: Signalabbruch, Exit ohne Bericht, fehlende
+Abschlusszeile, widersprüchliche Zähler, wechselndes Testinventar,
+Qualitätsfamilien und deterministische bzw. statistische Fehlschläge.
+Die Tests ändern keine empirischen Klassifikationsschwellen.
 
 ### Nachjustierte Schwellen (und warum)
 

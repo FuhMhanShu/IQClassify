@@ -46,11 +46,14 @@ zentriert auf dessen leistungsgewichteten Schwerpunkt
 - Resampling (optional, `channelDecimate`): Anti-Alias-Tiefpass
   (Hann-Sinc, Grenzfrequenz 0.45/D, symmetrisch/zero-delay) + Dezimierung um
   D; D wird pro Kanal auf floor(1/Kanalbreite) begrenzt (Nyquist).
-- `classify` arbeitet anschließend pro Kanal: Zeitsegmentierung und
-  Banddetektion laufen je Kanal, die Ergebnisse werden in die Koordinaten
-  des Originalsignals zurückgerechnet (Zeit ×D, Frequenz = Kanalmitte +
-  lokal/D zyklisch). Bei D > 1 werden die sample-basierten Schwellwerte der
-  Folgestufen durch D geteilt (`scaleForDecimation`).
+- `classify` segmentiert zunächst den gesamten Puffer zeitlich und führt
+  die Banddetektion je Segment durch. Jedes (Segment, Band)-Paar wird auf
+  das Basisband gemischt und optional dezimiert. Lokalzeit wird als
+  absoluter Segmentanfang + lokale Zeit ×D zurückgerechnet; der
+  Segmentanfang wird nicht auf ein globales D-Raster gerundet.
+  Frequenz = Kanalmitte + lokal/D zyklisch. Bei D > 1 werden die
+  sample-basierten Schwellwerte der Folgestufen durch D geteilt
+  (`scaleForDecimation`).
 
 Weil die Kanäle sich um die Energiebereiche legen, bleibt ein breitbandiger
 Puls (z. B. Chirp mit Hub 0.40) in einem einzigen Kanal und wird nicht in
@@ -339,7 +342,11 @@ korrigierbar.
 
 ## Phase 0: Pulssegmentierung (Energie)
 
-- Blockenergie über 64-Sample-Fenster.
+- Blockenergie über 64-Sample-Fenster (Default), mit einem ggf. kürzeren
+  letzten Block. Die mittlere Leistung wird durch die tatsächliche
+  Blocklänge geteilt. Nicht-endliche I/Q-Samples werden vollständig als
+  Null gewertet, bleiben aber Teil der Blockdauer. Beide Segmenterstufen
+  verwenden dieselbe Energieroutine.
 - Rauschboden per Minimum-Statistik: Median je 16-Block-Gruppe, Minimum
   über alle Gruppen. Gruppen mit exakter digitaler Stille
   (Median <= 1e-20) werden übersprungen; sie würden den Boden auf null
@@ -367,6 +374,15 @@ korrigierbar.
   verschmelzen.
 
 ## Phase 1: Banddetektion und Basisbandextraktion
+
+Die FFT-Bandmaske verwendet ganzzahlige Bin-Grenzen. Bei der öffentlichen
+`extractPulse`-Schnittstelle wird eine eventuelle Differenz zwischen der
+Bandmitte der Maske und der Sub-Bin-Mittenfrequenz des Pulses durch eine
+komplexe Restrotation korrigiert. Dadurch verwenden die nachgelagerten
+Analysefunktionen exakt dieselbe Frequenzreferenz wie `centerFreqRefined`;
+ein bin-genauer CW mit absichtlich nicht-bin-genauer Referenz wird bis
+auf numerische Rundung korrekt rückgemischt.
+
 
 Detektion: gleitende Hann-gefensterte Detektions-FFTs (Fensterlänge bis
 4096, 50 % Überlappung), per-Bin-Maximum über alle Teilfenster. So
@@ -820,7 +836,8 @@ unabhaengige Beobachtungen score-gewichtet zu mitteln ist der klassische
 Diversitaetsgewinn.
 
 Gruppierung: zwei Pulse gehoeren zur selben Gruppe, wenn sich ihre
-Mittenfrequenz um hoechstens `burstFreqTol` (0.01) und ihre Bandbreite relativ
+Mittenfrequenz um hoechstens `burstFreqTol` (0.01, zyklischer Abstand
+`min(|f1-f2|, 1-|f1-f2|)`) und ihre Bandbreite relativ
 um hoechstens `burstBwTol` (25 %) unterscheiden. Beides ist die physikalische
 Identitaet eines Senders (Oszillatorlage und belegtes Band). Die
 **Modulationsart darf nicht** Kriterium sein — sonst koennte die Fusion genau
@@ -945,6 +962,12 @@ der Suite wurde in der Referenz über mindestens drei Seeds bestätigt.
 
 Eingabesicherung (defense in depth, mehrschichtig):
 - ModulationClassifier::classify: Nullzeiger und Länge 0 liefern leer.
+- Segmentierung: ein NaN/Inf-Dropout verfälscht weder die Blocksumme noch
+  die Rauschbodenstatistik; gegenüber denselben Null-Samples bleiben
+  Segmentgrenzen und Detektion gleich. Ein Regressionstest legt dazu
+  jeweils einen Dropout pro Energieblock an (8192 Samples, ein CW-Puls
+  mit Störimpuls). Vor dem Impuls-Begrenzer werden die Segmentkopien
+  sanitisiert, damit Inf-Dropouts die Reparatur nicht deaktivieren.
 - Banddetektion/Extraktion: nicht-endliche IQ-Samples werden vor der
   FFT als Ausfall (Null) behandelt; ein einzelnes NaN vergiftet sonst
   über die Butterfly-Operation das gesamte Spektrum des Fensters und

@@ -240,9 +240,10 @@ struct BarkerParams {
     double snrDb = 0.0;
 };
 
-// Symbol-Schnittstelle fuer PSK- und FSK-Pulse (Symbolextraktion).
-// PSK (BPSK/QPSK): symbols gefuellt (derotiert auf das M-PSK-Raster,
-// carrierFreqNorm/carrierPhaseAtStart synchronisieren den Pulsanfang).
+// Symbol-Schnittstelle fuer PSK-, Barker- und FSK-Pulse (Symbolextraktion).
+// PSK (BPSK/QPSK und Barker-Chips): symbols gefuellt (derotiert auf das
+// M-PSK-Raster, carrierFreqNorm/carrierPhaseAtStart synchronisieren den
+// Pulsanfang).
 // FSK (FSK2): symbolFreqs gefuellt (Mittenfrequenz pro Symbol relativ zur
 // Pulsmitte) und fskTone (0/1-Entscheidung je Symbol).
 struct SymbolStream {

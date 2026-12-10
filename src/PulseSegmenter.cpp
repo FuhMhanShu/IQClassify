@@ -8,22 +8,35 @@
 
 namespace iqclassify {
 
-double PulseSegmenter::noiseFloor(const std::complex<double>* x,
-                                  std::size_t n,
-                                  const ClassifierConfig& cfg) {
-    if (x == nullptr || n == 0) return 0.0;
-    const std::size_t w = cfg.segWin;
-    const std::size_t nb = n / w < 1 ? 1 : n / w;
-    std::vector<double> energy(nb, 0.0);
-    for (std::size_t i = 0; i < nb; ++i) {
-        double s = 0.0;
-        const std::size_t lo = i * w;
-        const std::size_t hi = std::min(n, lo + w);
-        for (std::size_t k = lo; k < hi; ++k) {
-            s += x[k].real() * x[k].real() + x[k].imag() * x[k].imag();
+namespace {
+
+// Beide Segmenterstufen muessen dieselben Blockenergien sehen. Fehlende
+// Samples (NaN/Inf) zaehlen als Null, aber bleiben Teil der Blockdauer.
+// Der letzte, ggf. kuerzere Block gehoert ebenfalls zum IQ-Puffer.
+std::vector<double> blockEnergy(const std::complex<double>* x,
+                                std::size_t n, std::size_t width) {
+    if (x == nullptr || n == 0 || width == 0) return {};
+    const std::size_t count = n / width + (n % width != 0 ? 1 : 0);
+    std::vector<double> energy(count, 0.0);
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::size_t lo = i * width;
+        const std::size_t length = std::min(width, n - lo);
+        double sum = 0.0;
+        for (std::size_t k = lo; k < lo + length; ++k) {
+            const auto& sample = x[k];
+            if (std::isfinite(sample.real()) && std::isfinite(sample.imag()))
+                sum += sample.real() * sample.real() +
+                       sample.imag() * sample.imag();
         }
-        energy[i] = s / static_cast<double>(w);
+        energy[i] = sum / static_cast<double>(length);
     }
+    return energy;
+}
+
+double noiseFloorFromEnergy(const std::vector<double>& energy,
+                            const ClassifierConfig& cfg) {
+    const std::size_t nb = energy.size();
+    if (nb == 0 || cfg.segFloorGroup == 0) return 0.0;
     // Rauschboden: Minimum-Statistik ueber Gruppen von Bloecken.
     // Gruppen mit exakter digitaler Stille (Median <= 1e-20) werden
     // uebersprungen; sie wuerden den Boden auf null druecken und jede
@@ -33,18 +46,24 @@ double PulseSegmenter::noiseFloor(const std::complex<double>* x,
     // dessen das 10%-Perzentil der Blockenergien genommen.
     if (nb < 32) {
         std::vector<double> se = energy;
-        std::sort(se.begin(), se.end());
-        const std::size_t idx = se.size() / 10;
-        const double p20 = se[idx];
-        if (p20 > 1e-20) return p20 < 1e-30 ? 1e-30 : p20;
+        // Auch bei endlichen Extremamplituden kann die Quadratsumme
+        // ueberlaufen. Diese Bloecke sind keine Rauschreferenz.
+        se.erase(std::remove_if(se.begin(), se.end(),
+                                [](double value) { return !std::isfinite(value); }),
+                 se.end());
+        if (!se.empty()) {
+            std::sort(se.begin(), se.end());
+            const double percentile = se[se.size() / 10];
+            if (percentile > 1e-20) return percentile;
+        }
     }
     const std::size_t g = cfg.segFloorGroup;
-    const std::size_t ng = (nb + g - 1) / g;
+    const std::size_t ng = nb / g + (nb % g != 0 ? 1 : 0);
     bool haveFloor = false;
     double floor = 0.0;
     for (std::size_t gi = 0; gi < ng; ++gi) {
         const std::size_t lo = gi * g;
-        const std::size_t hi = std::min(nb, lo + g);
+        const std::size_t hi = lo + std::min(g, nb - lo);
         std::vector<double> blk(energy.begin() + lo, energy.begin() + hi);
         if (blk.empty()) continue;
         const double m = detail::median(blk);
@@ -58,22 +77,21 @@ double PulseSegmenter::noiseFloor(const std::complex<double>* x,
     return floor < 1e-30 ? 1e-30 : floor;
 }
 
+}  // namespace
+
+double PulseSegmenter::noiseFloor(const std::complex<double>* x,
+                                  std::size_t n,
+                                  const ClassifierConfig& cfg) {
+    return noiseFloorFromEnergy(blockEnergy(x, n, cfg.segWin), cfg);
+}
+
 std::vector<std::pair<std::size_t, std::size_t>> PulseSegmenter::detect(
     const std::complex<double>* x, std::size_t n) const {
     const ClassifierConfig& cfg = cfg_;
     const std::size_t w = cfg.segWin;
-    const std::size_t nb = n / w < 1 ? 1 : n / w;
-    std::vector<double> energy(nb, 0.0);
-    for (std::size_t i = 0; i < nb; ++i) {
-        double s = 0.0;
-        const std::size_t lo = i * w;
-        const std::size_t hi = std::min(n, lo + w);
-        for (std::size_t k = lo; k < hi; ++k) {
-            s += x[k].real() * x[k].real() + x[k].imag() * x[k].imag();
-        }
-        energy[i] = s / static_cast<double>(w);
-    }
-    double floor = noiseFloor(x, n, cfg);
+    const auto energy = blockEnergy(x, n, w);
+    const std::size_t nb = energy.size();
+    double floor = noiseFloorFromEnergy(energy, cfg);
     std::vector<std::pair<std::size_t, std::size_t>> segs;
     if (floor <= 0.0) return segs;
     if (floor < 1e-30) floor = 1e-30;
@@ -141,10 +159,10 @@ std::vector<std::pair<std::size_t, std::size_t>> PulseSegmenter::detect(
     // Mindestlaenge pruefen (wie bisher: die Laenge inklusive Rand zaehlt).
     for (const auto& r : runs) {
         const std::size_t runStart = r.first * w;
-        const std::size_t runEnd = std::min(n, r.second * w);
+        const std::size_t runEnd = r.second == nb ? n : r.second * w;
         const std::size_t a =
             runStart > cfg.segMargin ? runStart - cfg.segMargin : 0;
-        const std::size_t bEnd = std::min(n, runEnd + cfg.segMargin);
+        const std::size_t bEnd = runEnd + std::min(cfg.segMargin, n - runEnd);
         if (bEnd - a >= cfg.minPulseLen) segs.emplace_back(a, bEnd);
     }
     return segs;
