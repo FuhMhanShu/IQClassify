@@ -84,7 +84,7 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
   Symbol-Schnittstelle fuer PSK und FSK2 bereit.
 - Klassenkapselung: eine Fassade (`ModulationClassifier`), alle
   Schwellwerte konfigurierbar (`ClassifierConfig`).
-- Deterministische Testsuite ohne externes Testframework: 477 Szenarien
+- Deterministische Testsuite ohne externes Testframework: 478 Szenarien
   (SNR-Raster, Oversampling, Frequenzlagen, Chirp-Varianten, Pulslaengen,
   Mehrpuls, Seed-Streuung, Radar-Codes, gestoerte Momentanfrequenz, stark
   gestoerte Pulse, float/double-Paritaet der Analyse-API, QAM-Korrekturschalter,
@@ -155,7 +155,7 @@ klassifiziert die Modulationsart jedes Pulses in zwei Stufen:
 
 Einzeln:
 
-    ./build/iqclassify_tests      # Einzelfaelle (477 Szenarien)
+    ./build/iqclassify_tests      # Einzelfaelle (478 Szenarien)
     ./build/iqclassify_quality    # Szenarienmatrix (27 Familien, ~20 s)
 
 Installieren und in einem eigenen Projekt verwenden:

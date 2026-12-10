@@ -46,7 +46,7 @@ oeffentliche API (Details: `include/iqclassify/Version.hpp`).
   **`AGENTS.md`**, PR-Vorlage.
 - Tests: float/double-Paritaet der Analyse-API (11 Faelle ueber elf
   Modulationsarten), `qamImageReject`/`qamClipModel` (4), Threadzahl-
-  Unabhaengigkeit (2), Versionskennung (1). Suite: 459 -> 477 Faelle.
+  Unabhaengigkeit (2), Versionskennung (1). Suite: 459 -> 478 Faelle.
 
 ### Behoben
 
@@ -71,12 +71,26 @@ oeffentliche API (Details: `include/iqclassify/Version.hpp`).
   die Rauschzuege, was der CI-Job `compiler-parity` an den Pruefsummen der
   Eingaben zeigte. Alle Ziehungen werden jetzt in eigenen Anweisungen
   ausgewertet.
-- **Neu gefundener Segmenter-Defekt (dokumentiert, nicht behoben)**: in rund
-  1 von 8 Rauschzuegen meldet der Segmenter innerhalb eines FSK2-Pulses eine
-  zweite, schmalbandige Detektion mit falscher Mittelfrequenz. Die Familie
-  `invarianten` fordert deshalb 87,5 % statt 100 % und nennt den Befund
-  (docs/TESTSZENARIEN.md, Familie 12): die Doppelmeldung bleibt sichtbar,
-  statt hinter einer unerreichbaren Quote zu verschwinden.
+- **Doppelmeldung durch FSK-Splatter (behoben)**: in rund 1 von 8
+  Rauschzuegen meldete die Banddetektion innerhalb eines FSK2-Pulses
+  zusaetzlich einen sehr schmalen Puls mit gleichem Zeitfenster
+  (`Unmodulated`, `bw=0.0098`, `fc=0.0175`, 11 dB neben `FSK2`, `bw=0.2705`,
+  20,5 dB). Das ist das Umschalt-Splatter des FSK-Tons, kein zweiter Sender -
+  die Meldung verletzt den Vertrag, dass sich gemeldete Pulse zeitlich nicht
+  ueberlappen. Die Zwillingspruefung trennte bisher nur ueber den
+  Konfidenzabstand (`twinConfGap`, 0.30); hier lagen 0.60 und 0.80 nur 0.20
+  auseinander. Neu: `ClassifierConfig::twinSliverFrac` (0.25) und
+  `twinSliverSnrDb` (6.0) - ein zeitgleicher Puls, der hoechstens ein Viertel
+  der Bandbreite des starken Partners belegt und mindestens 6 dB unter ihm
+  liegt, ist Splatter. Die Regel ist asymmetrisch: der breite, starke Puls
+  bleibt immer stehen. Die Familie `invarianten` fordert wieder 100 %
+  (vorher 87,5 %, um den Befund sichtbar zu halten); abgesichert durch den
+  neuen Haupttest `twin-splitter`, der die ausloesende Szene ueber alle acht
+  Rauschrealisierungen prueft (`docs/TESTSZENARIEN.md` Familie 12,
+  `docs/METHODOLOGY.md` Abschnitt "Zeitgleiche Doppeldetektionen"). Grenze:
+  ein echter schmaler Sender innerhalb des Bandes eines gleichzeitig
+  sendenden, mindestens 6 dB staerkeren Breitbandpulses wird ebenfalls
+  verworfen.
 - **Einschwingphase bei QAM**: `settle-qam16-agc` fordert nicht mehr das
   Erkennen der Einschwingphase (bei 16-QAM ist die Huellkurve selbst bis
   9,5 dB mehrstufig; gemessen 0..1 von 8 Rauschzuegen), sondern fehlerfreie

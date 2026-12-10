@@ -76,7 +76,12 @@
 //        Stimmgewichtung, Ausreisser-Korrektur (ein gestoerter Puls in einer
 //        sonst sauberen Gruppe wird von der Mehrheit ueberstimmt und als
 //        ambiguous markiert), getrennte Emitter in getrennten Gruppen,
-//        Determinismus und Abschaltbarkeit (cfg.burstFuse).
+//        Determinismus und Abschaltbarkeit (cfg.burstFuse);
+//      * Splatter-Splitter: neben einem starken Breitbandpuls darf kein
+//        zeitgleicher, sehr schmaler und deutlich schwaecheren Puls gemeldet
+//        werden (Umschalt-Splatter einer FSK, kein zweiter Sender) - geprueft
+//        ueber acht Rauschrealisierungen der Szene, die den Defekt ausgeloest
+//        hat (Grenzen cfg.twinSliverFrac/cfg.twinSliverSnrDb).
 //  28. Modulationsparameter + robuste Demodulation (lineare Arten): Ordnung,
 //      Symboltakt (fraktional), Traeger, Symbolzahl und Symbole/Bits gegen die
 //      gesendete Folge (unabhaengige Gray-Referenz); Robustheit gegen Pegel
@@ -3876,6 +3881,96 @@ int main(int argc, char** argv) {
                 std::printf("[FAIL] %-24s Schalter/Determinismus verletzt\n",
                             "burst-schalter");
                 for (const auto& r : rOff) printPulse(r);
+            }
+        }
+        // (k) Splatter-Splitter (Regression): neben einem starken Puls meldete
+        //     die Banddetektion zusaetzlich einen sehr schmalen, deutlich
+        //     schwaecheren Puls mit demselben Zeitfenster. Ein solcher
+        //     Splitter ist keine zweite Aussendung, sondern das
+        //     Umschalt-Splatter des FSK-Tons (beobachtet: FSK2 bei 20.5 dB mit
+        //     einem 14-Bin-Splitter 9.5 dB darunter, Zeitfenster identisch).
+        //     Geprueft wird der Strukturvertrag, nicht die Pulszahl: kein
+        //     gemeldeter Puls darf zeitgleich mit einem mindestens
+        //     twinSliverSnrDb staerkeren Puls liegen und dabei hoechstens
+        //     twinSliverFrac von dessen Bandbreite belegen.
+        //
+        //     Die Szene ist Szene 3 der Qualitaetsfamilie "invarianten"
+        //     (OFDM + FSK2 + QPSK + CW, alle bei 18 dB) - genau die
+        //     Konstellation, die den Defekt ausgeloest hat. Sie wird ueber alle
+        //     acht Rauschrealisierungen geprueft, weil nur Realisierung 6 den
+        //     Splitter erzeugte: ein Test auf dem Referenzstrom allein haette
+        //     den Fehler nie gesehen.
+        {
+            ++g_total;
+            iqclassify::ClassifierConfig cfg;
+            const unsigned saved = iqtest::realization();
+            bool ok = true;
+            unsigned badRealization = 0;
+            std::vector<iqclassify::PulseResult> badResult;
+            for (unsigned r = 0; ok && r < 8; ++r) {
+                iqtest::setRealization(r);
+                std::mt19937 rng(3103);
+                iqtest::Recorder rec;
+                rec.silence(1500);
+                for (int k = 0; k < 4; ++k) {
+                    const int kind = (3 + k) % 5;
+                    std::vector<iqtest::cd> sig;
+                    if (kind == 0) sig = iqtest::genPsk(rng, 4, 200, 8);
+                    if (kind == 1) sig = iqtest::genCw(rng, 1500);
+                    if (kind == 2) sig = iqtest::genChirp(2400, 0.20);
+                    if (kind == 3) sig = iqtest::genOfdm(rng, 256, 64, 20, 0.3);
+                    if (kind == 4) sig = iqtest::genFsk2(rng, 200, 8);
+                    rec.add(sig, -0.24 + 0.12 * k, 18.0);
+                    rec.silence(static_cast<std::size_t>(1200 + 400 * k));
+                }
+                iqclassify::ModulationClassifier clf(cfg);
+                const auto res =
+                    clf.classify(rec.buffer().data(), rec.buffer().size());
+                for (std::size_t i = 0; ok && i < res.size(); ++i) {
+                    for (std::size_t j = 0; ok && j < res.size(); ++j) {
+                        if (i == j) continue;
+                        const auto& weak = res[i];
+                        const auto& strong = res[j];
+                        const std::size_t weakEnd =
+                            weak.startSampleFine + weak.numSamplesFine;
+                        const std::size_t strongEnd =
+                            strong.startSampleFine + strong.numSamplesFine;
+                        const bool timeOverlap =
+                            std::min(weakEnd, strongEnd) >
+                            std::max(weak.startSampleFine,
+                                     strong.startSampleFine);
+                        const bool sliver =
+                            static_cast<double>(weak.bandwidthNorm) <=
+                                cfg.twinSliverFrac *
+                                    static_cast<double>(strong.bandwidthNorm) &&
+                            static_cast<double>(strong.snrDb) -
+                                    static_cast<double>(weak.snrDb) >=
+                                cfg.twinSliverSnrDb;
+                        if (!timeOverlap || !sliver) continue;
+                        ok = false;
+                        badRealization = r;
+                        badResult = res;
+                        std::printf("[FAIL] %-24s Splitter neben starkem Puls: "
+                                    "schwach %s bw=%.4f snr=%.1f, stark %s "
+                                    "bw=%.4f snr=%.1f (Realisierung %u)\n",
+                                    "twin-splitter",
+                                    iqclassify::toString(weak.modulation),
+                                    static_cast<double>(weak.bandwidthNorm),
+                                    static_cast<double>(weak.snrDb),
+                                    iqclassify::toString(strong.modulation),
+                                    static_cast<double>(strong.bandwidthNorm),
+                                    static_cast<double>(strong.snrDb), r);
+                    }
+                }
+            }
+            iqtest::setRealization(saved);
+            if (ok) {
+                ++g_ok;
+                std::printf("[OK ] %-24s kein Splitter in 8 Realisierungen\n",
+                            "twin-splitter");
+            } else {
+                for (const auto& r : badResult) printPulse(r);
+                std::printf("        (Realisierung %u)\n", badRealization);
             }
         }
     }

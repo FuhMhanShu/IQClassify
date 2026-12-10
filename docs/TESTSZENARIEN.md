@@ -17,7 +17,7 @@ Szenarien so gewaehlt sind, **welche** Grenzen dabei sichtbar werden und
     cmake --build build
     ctest --test-dir build --output-on-failure     # beide Suiten
 
-    ./build/iqclassify_tests       # Einzelfaelle (477), Exitcode 0/1
+    ./build/iqclassify_tests       # Einzelfaelle (478), Exitcode 0/1
     ./build/iqclassify_tests --realization 3       # dieselben Faelle, anderer Rauschzug
     ./build/iqclassify_quality     # Matrix (27 Familien, 858 Faelle), ~10 s
 
@@ -161,7 +161,7 @@ physikalisch nicht erreichbar waren. Sie wurden begruendet korrigiert, nicht
 | `settle-qam16-agc` | Einschwingphase muss erkannt werden | nur Plausibilitaet | bei QAM ist die Huellkurve selbst mehrstufig (bis 9,5 dB) - Erkennung gemessen 0..1 von 8 (siehe docs/DEMODULATION.md, 3.3) |
 | `lowsnr-2pulses` QPSK-Pegel | 5 dB | 8 dB | bei 5 dB wurde die Szene in 3 von 10 Zuegen gelesen, bei 8 dB in 9 von 10; geprueft wird eine Quote (4 von 6) |
 | `konfiguration` / `upsample auto vs off` | 28 Symbole | 64 Symbole | mit 28 Symbolen lag der Puls an der Detektionsgrenze; der Fall prueft jetzt das Upsampling, nicht die Detection |
-| Familie `invarianten` | 100 % | 87,5 % | ein **bekannter Segmenter-Defekt** (Doppelmeldung in einem FSK2-Puls, 1 von 8 Zuegen) wird sichtbar gehalten statt in einer 100-%-Forderung versteckt - siehe Familie 12 |
+| Familie `invarianten` | 100 % | 100 % | die 87,5 % waren ein **Segmenter-Defekt** (Doppelmeldung eines Splitters in einem FSK2-Puls, 1 von 8 Zuegen); behoben durch `twinSliverFrac`/`twinSliverSnrDb`, Regressionstest `twin-splitter` - siehe Familie 12 |
 | Familie `empfaenger-korrektur` | 90 % | 85 % | gemessen 88,0 % (192 gepoolte Faelle) |
 | Familie `radarcodes` | 60 % | 55 % | gemessen 63,8 % (240 gepoolte Faelle) |
 | Familie `stoerung-codes` | 55 % | 48 % | gemessen 60,9 % (384 gepoolte Faelle) |
@@ -405,15 +405,39 @@ Luege.
 
 ### 12 `invarianten` - Struktur der Ausgabe
 
-Mindestquote 87,5 % statt 100 %: die geprueften Invarianten selbst
-(Sortierung, keine Ueberlappung, Wertebereiche, Lage im Puffer) gelten
-ausnahmslos - aber ein **bekannter Segmenter-Defekt** faellt in diese Familie:
-in rund 1 von 8 Rauschzuegen meldet der Segmenter innerhalb eines FSK2-Pulses
-eine zweite, schmalbandige Detektion mit falscher Mittelfrequenz (Szene 3:
-`t=[9184,+1540) fc=0.0175` innerhalb eines Pulses bei `fc=0.883`). Das ist ein
-doppelt gemeldeter Puls, kein Testartefakt. Die Mindestquote haelt den Befund
-sichtbar (7 von 8 Zuegen), statt ihn durch eine 100-%-Forderung in einen
-Dauerfehlschlag oder durch Streichen in ein Verschwinden zu verwandeln.
+Mindestquote 100 %: die geprueften Invarianten selbst (Sortierung, keine
+Ueberlappung, Wertebereiche, Lage im Puffer) gelten ausnahmslos.
+
+Die Quote stand vorher auf 87,5 %, weil ein **Segmenter-Defekt** in diese
+Familie fiel: in 1 von 8 Rauschzuegen meldete die Banddetektion innerhalb
+eines FSK2-Pulses eine zweite, sehr schmale Detektion (Szene 3, Realisierung 6:
+`Unmodulated`, `t=[9184,+1540)`, `bw=0.0098`, `fc=0.0175`, 11,0 dB neben einem
+`FSK2` bei `fc=0.883`, `bw=0.2705`, 20,5 dB). Das ist ein doppelt gemeldeter
+Puls, kein Testartefakt - und er verletzt den Vertrag "keine Ueberlappung".
+
+Behoben durch die **Splitter-Unterdrueckung** in der Zwillingspruefung
+(`suppressCoTemporalTwins`, Grenzen `cfg.twinSliverFrac` und
+`cfg.twinSliverSnrDb`): ein zeitgleicher Puls, der hoechstens 25 % der
+Bandbreite eines starken Pulses belegt **und** mindestens 6 dB schwacher ist,
+ist Umschalt-Splatter des starken Senders (bei FSK das Spektrum des
+Tonsprungs) und kein eigener Sender. Die Konfidenzdifferenz taugt dafuer
+nicht: der Splitter kam auf 0,60 und der echte Puls auf 0,80, der Abstand lag
+mit 0,20 unter der bisherigen Schwelle `twinConfGap` (0,30).
+
+Der Preis ist dokumentiert und bewusst: ein **echter** schmaler Sender
+innerhalb des Bandes eines gleichzeitig sendenden, mindestens 6 dB staerkeren
+Breitbandpulses wird ebenfalls verworfen. Die Alternative waere eine
+Doppelmeldung in jedem zweiten FSK-Burst - im Betrieb ist eine fehlende
+Meldung nachtraeglich erklaerbar, eine erfundene nicht.
+
+Abgesichert ist der Fall an zwei Stellen:
+
+- diese Familie (8 Realisierungen, Szene 3),
+- die Hauptsuite, Abschnitt 27 Fall `twin-splitter`: dieselbe Szene ueber alle
+  acht Rauschrealisierungen, geprueft wird der Strukturvertrag (kein
+  zeitgleicher Splitter neben einem starken Puls). Auf dem Referenzstrom
+  allein waere der Fehler unsichtbar geblieben - nur Realisierung 6 erzeugte
+  ihn.
 
 
 Zwoelf zufaellige Mehrpuls-Szenen (4 Pulse, wechselnde Klassen und

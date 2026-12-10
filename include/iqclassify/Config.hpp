@@ -400,10 +400,31 @@ struct ClassifierConfig {
     // Dokumentierte Grenze: zwei echte, zeitgleiche und frequenzgleiche
     // Emitter mit sehr unterschiedlicher Konfidenz werden zu einem Puls
     // zusammengefasst.
+    //
+    // Zweite, gemessene Signatur derselben Sache (Szenario 12 `invarianten`,
+    // Rauschrealisierung 6): innerhalb eines FSK2-Pulses (snr 20,5 dB,
+    // bw 0,2705) meldete die Banddetektion zusaetzlich einen 14-Bin-Splitter
+    // (fc 0,0175, bw 0,0098, snr 11,0 dB, conf 0,60). Der Konfidenzabstand war
+    // mit 0,20 kleiner als twinConfGap, obwohl der Pegelabstand 9,5 dB
+    // betraegt: ein Splitter am Bandrand eines starken Pulses erreicht
+    // durchaus mittlere Konfidenz. Deshalb gibt es eine zweite, ebenso
+    // physikalische Bedingung - der schwaechere Puls ist ein **Splitter**:
+    //   - seine Bandbreite ist hoechstens twinSliverFrac der Bandbreite des
+    //     starken Pulses und
+    //   - er liegt mindestens twinSliverSnrDb unter dessen Pegel.
+    // Beides zusammen heisst: ein schmaler Rest am Rand eines breiten,
+    // deutlich staerkeren Pulses derselben Zeitlage - das ist Splatter und
+    // kein eigener Sender. Ein echter schwacher Emitter in einem *breiteren*
+    // Band bleibt erhalten (Pegel-Familie: schwacher QPSK neben starkem CW -
+    // dort ist der schwache Puls der breitere), ebenso ein schmaler Traeger
+    // ausserhalb des starken Bandes (DC-Offset-Familie: QPSK bei -0.10,
+    // DC-Linie bei 0).
     bool twinSuppress = true;        // Zwillinge entfernen
     double twinOverlapFrac = 0.80;   // min. zeitliche Ueberdeckung
     double twinBandOverlapFrac = 0.25;  // min. spektrale Ueberdeckung
     double twinConfGap = 0.30;       // min. Konfidenzabstand zum besseren Puls
+    double twinSliverFrac = 0.25;    // Splitter: bw <= 25 % des starken Pulses
+    double twinSliverSnrDb = 6.0;    // ... und mind. 6 dB schwaecher als er
 
     // ---- Banddetektion
     std::size_t detectWin = 4096;   // Teilfensterlaenge der Detektions-FFTs
