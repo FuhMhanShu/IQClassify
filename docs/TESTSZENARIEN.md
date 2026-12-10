@@ -1065,3 +1065,29 @@ Fuer diese Faelle ist die Matrix **kein** Nachweis, sondern eine
 Ausgangsbasis: die Familien (insbesondere `pegel`, `pulskette`,
 `frequenzdichte`, `stoerung-klassen`) lassen sich mit aufgenommenen Signalen
 fuellen, ohne den Rahmen zu aendern.
+
+## Robustes Empfangsprofil, Streaming und Integration
+
+Neue deterministische Regressionen in `test_main.cpp`:
+- stationaeres Gesamtbandrauschen mit CW bei -9 dB an fuenf
+  Frequenzlagen (acht feste Seeds), Legacy-Vergleich;
+- BPSK (-6..+3 dB) mit QPSK-Negativkontrolle; wiederholte Barker-Codes;
+- reine AWGN- und farbige Rauschaufnahmen, starke und schwache
+  zeitgleiche Pulse;
+- Fading-AGC mit CP-OFDM-Negativkontrolle;
+- FSK-Ausgaben der drei APIs inkl. Timing, Tonzentrum und
+  Bitvergleich gegen ungleich belegte synthetische Toene;
+- Streaming mit variablen Eingabeblockgroessen, absolutem Index,
+  Float-Eingabe, Fenstergrenze, Reset und ungueltiger Konfiguration;
+- Burst/PRI/PRF/Duty und JSON-/CSV-Export.
+
+Die Tests verwenden feste Seeds unabhaengig von der umgebenden
+Rauschrealisierung. `iqclassify_quality --robust-profile` erlaubt
+zusaetzlich die Auswertung der normalen Szenariomatrix mit dem
+robusten Profil (explizite Konfigurationstests bleiben unveraendert).
+Die neuen Integrations-Tests `tests/test_python_adapter.py` pruefen
+drei Little-Endian-IQ-Formate, JSON/CSV, SigMF-Hz/Sekunden, stdin
+sowie unvollstaendige Samples und ununterstuetzte Captures.
+Sie laufen optional in CTest, wenn Python zur Verfuegung steht.
+Reale SDR-Aufnahmen sind in diesem Repository nicht vorhanden;
+die neuen reproduzierbaren Testdaten sind synthetisch.

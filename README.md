@@ -320,3 +320,23 @@ Klassifikationsergebnissen erzeugt (aus dem Repo-Root):
 
 MIT, siehe `LICENSE`. PocketFFT unterliegt seiner eigenen Lizenz, siehe
 `third_party/pocketfft/LICENSE.md`.
+
+### Schwache Signale und kontinuierliche Aufnahmen
+
+Fuer schwache Pulse in beliebiger Frequenzlage steht ein optionales
+robustes Empfangsprofil zur Verfuegung (siehe [API](docs/API.md#robuster-empfaengerpfad-optional)):
+
+```cpp
+auto cfg = iqclassify::ClassifierConfig::robustReceiverProfile();
+iqclassify::StreamingClassifier stream(cfg);
+auto found = stream.push(iq.data(), iq.size());
+auto end = stream.flush();
+found.insert(found.end(), end.begin(), end.end());
+```
+
+Ergebnisse enthalten absolute Sampleindizes; `weakSignalDetection`,
+`correctionFading`, `truncated` und `ambiguous` machen unsichere
+Beobachtungen sichtbar. Der bisherige Default bleibt unveraendert.
+Messgrenzen, Tests und die CLI-/Python-/SigMF-Schnittstelle sind in
+[API](docs/API.md), [Methodik](docs/METHODOLOGY.md) und
+[Performance](docs/PERFORMANCE.md) dokumentiert.

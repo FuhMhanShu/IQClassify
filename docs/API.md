@@ -510,3 +510,132 @@ ohne Buildsystem) und die Stolpersteine: [EINBAU.md](EINBAU.md).
   getesteten Pulslängen).
 - Andere Oversamplingfaktoren: Der Symboltiming-Kandidatenbereich ist
   generisch (1.6..n/12 Samples/Symbol); die Kalibrierung prüfte 4/8/16.
+
+## Robuster Empfaengerpfad (optional)
+
+```cpp
+auto cfg = iqclassify::ClassifierConfig::robustReceiverProfile();
+iqclassify::ModulationClassifier clf(cfg);
+auto pulses = clf.classify(iq.data(), iq.size());
+```
+
+Der vorhandene Standard bleibt unveraendert. Das Profil aktiviert
+`weakSignalSearch` und `adaptiveFading`, einzeln abschaltbar. Die
+spektrale Nachsuche durchsucht auch Zeitbereiche ohne Ueberschreiten
+der breitbandigen Energieschwelle, mit zyklischen Frequenzbaendern und
+lokaler zeitlicher Rauschreferenz. `weakSignalDetection` markiert dieses
+Ergebnis. Bei fehlender hinreichender Klassenevidenz ist `Unknown`
+ein gueltiges Detektionsergebnis; `ambiguous` ist in diesem Pfad immer
+gesetzt. `confidence` bleibt ein ordinaler Entscheidungsscore, keine
+Wahrscheinlichkeit. `correctionFading` vermerkt einen tatsaechlich
+benutzten AGC-Entscheidungspfad (auch dann ist `ambiguous` gesetzt).
+`truncated` weist auf fehlenden Kontext am Rand hin.
+
+Die SNR des Ergebnisses ist weiterhin eine **spektraldichtebezogene**
+In-Band-Schaetzung, nicht die SNR des gesamten Aufzeichnungsbandes.
+Die neue Suche arbeitet in 1024-Sample-Kacheln, verlangt Evidenz in
+mindestens zwei benachbarten Kacheln und wertet nur vollstaendige
+Kacheln aus. Zeit- und Bandbreitenwerte sind deshalb Schaetzungen; ein
+kurzer Puls oder eine Emission mit >80 % Fensterbelegung kann
+uebersehen werden. Starke, spektral ueberlappende Emitter sind nicht
+allgemein voneinander trennbar. Eine garantierte Modulationsklasse bei
+negativer SNR, insbesondere breitbandiger oder sehr kurzer Pulse,
+gibt es nicht.
+
+## Kontinuierliche IQ-Verarbeitung
+
+```cpp
+#include "iqclassify/iqclassify.hpp"
+
+auto cfg = iqclassify::ClassifierConfig::robustReceiverProfile();
+iqclassify::StreamingConfig window;
+window.windowSamples = 65536;
+window.overlapSamples = 32768;
+iqclassify::StreamingClassifier stream(cfg, window);
+
+// Je empfangenem Block (double; pushF fuer float):
+auto pulses = stream.push(samples, sampleCount);
+// Nach Ende des Stroms:
+auto remaining = stream.flush();
+stream.reset(); // vor Beginn einer neuen Aufnahme
+```
+
+Eine Instanz je chronologischem IQ-Strom. Aufrufe sind durch Mutex
+geschuetzt; die Reihenfolge der Bloecke muss der Aufrufer sicherstellen.
+Die Einteilung der Eingabebloecke beeinflusst das Analysefensterraster
+nicht. Alle Sampleindizes sind absolut seit dem letzten `reset`.
+`push` liefert erst nach Befuellen eines Fensters bzw. je Fensterschritt
+Ergebnisse. Der gespiegelte Ringpuffer benoetigt exakt zwei Fenster
+komplexe Doubles; `bufferedSamples()` meldet die logisch gespeicherten
+Samples. Ergebnisse werden ueber das Zentrum des zeitlichen Supports
+einem Fenster zugeordnet; stark ueberlappende, frequenznahe Messungen
+werden fensteruebergreifend dedupliziert. Die Ausgabe ist keine
+garantiert identische Batch-Ausgabe, da Rauschboden und Merkmale auf
+unterschiedlichen Beobachtungsfenstern beruhen. Ein Wechsel der
+Fenstergroesse aendert damit die Schaetzung; Ueberlappung so waehlen,
+dass der halbe Ueberlapp mindestens die erwartete halbe maximale
+Pulsdauer plus Sicherheitsrand abdeckt. Laengere Pulse koennen fehlen
+oder fragmentiert sein; randberuehrende Messungen sind `truncated`.
+`flush()` schliesst den Strom ab, ist wiederholbar leer; spaetere
+`push` ohne `reset` werfen `logic_error`. Ungueltige Fenster und
+Nullzeiger mit positiver Laenge werden abgewiesen.
+
+## Burst-Zeitparameter und Export
+
+```cpp
+auto bursts = clf.analyzeBursts(pulses); // auch fuer gesammelte Stream-Ergebnisse
+auto json = iqclassify::pulsesToJson(pulses);
+auto csv = iqclassify::pulsesToCsv(pulses);
+```
+
+Die Gruppierung nutzt dieselben zyklischen Frequenz-/Bandbreitentoleranzen
+wie die Burst-Fusion, unabhaengig von `burstFuse`. Sie ist eine
+Aehnlichkeitsgruppierung, keine garantierte Emitteridentitaet. Pro Gruppe:
+Pulsanzahl, Beginn/Ende (exklusiv), mittlere Pulsdauer, einzelne PRI,
+Mittelwert/Median/Min/Max/Populationsstandardabweichung des PRI,
+`prfNorm = 1 / meanPriSamples`, Duty Cycle = zeitliche Vereinigung
+der Pulse geteilt durch den Zeitraum vom ersten Pulsbeginn bis zum
+letzten Pulsende. `priValid` setzt mindestens zwei nicht ueberlappende,
+nicht abgeschnittene Pulse voraus. Ein einzelner Puls liefert keinen PRI.
+Fehlende Pulse koennen Intervalle vervielfachen; Stagger-Erkennung kann
+auf `priSamples` aufbauen, eine automatische Emitter-/Stagger-Entflechtung
+ist noch nicht implementiert.
+Zeitwerte in Samples; Sekunden = Samples/fs, PRF in Hz = prfNorm*fs.
+Die JSON-/CSV-Felder enthalten feine Zeitlage, Sub-Bin-Frequenz [0,1),
+Bandbreite, Klassifikation, Score, Korrekturflags und Burst-Indizes.
+Nicht-endliche Zahlen werden als JSON null bzw. leeres CSV-Feld abgelegt.
+
+## Kommandozeile, Python und SigMF
+
+Mit `IQCLASSIFY_BUILD_TOOLS=ON` wird `iqclassify_iq` gebaut. Die
+Eingabe enthaelt komplexe I/Q-Paare (little endian):
+
+```sh
+./build/iqclassify_iq --format cf32_le recording.iq
+./build/iqclassify_iq --format ci16_le --csv recording.iq
+```
+
+Das robuste Profil ist beim CLI Standard; `--standard` schaltet es
+ab. `--window N --overlap N` stellt das Streaming-Fenster ein,
+`-` liest stdin. Unterstuetzt sind cf32_le, cf64_le, ci16_le.
+Unvollstaendige IQ-Paare, falsche Formate und I/O-Fehler liefern
+Exitcode ungleich Null. Der Python-Adapter `python/iqclassify.py`
+verwendet ausschliesslich die Standardbibliothek und ruft das CLI auf;
+es handelt sich nicht um native In-Process-Bindings.
+
+```python
+import sys
+sys.path.insert(0, "python")
+from iqclassify import classify_sigmf
+pulses = classify_sigmf("capture.sigmf-meta",
+                        executable="./build/iqclassify_iq")
+```
+
+Der Adapter unterstuetzt einfache Single-Capture-SigMF-Datasets mit
+Abtastrate und optionaler Mittenfrequenz. Er ergaenzt Sekunden,
+Bandbreite und relative Frequenz in Hz, bei bekannter Capture-Frequenz
+auch absolute Hz. Frequenzen werden dafuer nach [-0.5, 0.5) umgefaltet.
+Mehrere Captures, Offset, Header-/Trailer-Bytes, Mehrkanaldaten und
+nicht unterstuetzte Datentypen werden explizit abgewiesen. Das CLI
+behaelt den IQ-Speicher begrenzt; der Python-Adapter sammelt die
+Ergebnisse, bei `classify_samples` auch die Eingabedaten.

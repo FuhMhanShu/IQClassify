@@ -840,7 +840,7 @@ FskSync fskSync(const Features& f, const ClassifierConfig& cfg) {
         const double off = sps * static_cast<double>(s) / 32.0;
         double acc = 0.0;
         long c = 0;
-        for (double t = off + 0.5 * sps; t < static_cast<double>(n1) - 1.0;
+        for (double t = off; t < static_cast<double>(n1) - 1.0;
              t += sps) {
             const std::size_t i = static_cast<std::size_t>(std::lround(t));
             if (i < n1) {
@@ -853,17 +853,20 @@ FskSync fskSync(const Features& f, const ClassifierConfig& cfg) {
             bestOff = off;
         }
     }
-    r.off = bestOff;
+    r.off = bestOff + 0.5;
+    // f_inst[i] is the phase increment between samples i and i+1.
+    // Report the physical symbol center, not the transition grid.
+    if (r.off >= sps) r.off -= sps;
 
     // Symbolfrequenzen: Median ueber +-1 Sample um die Symbolmitte (robust
     // gegen die Umschaltflanken).
-    for (double t = bestOff + 0.5 * sps; t < static_cast<double>(n1) - 1.0;
+    for (double t = r.off - 0.5; t < static_cast<double>(n1) - 1.0;
          t += sps) {
-        const std::size_t c = static_cast<std::size_t>(std::lround(t));
+        const long c = std::lround(t);
         double w[3];
         int cw = 0;
         for (int d = -1; d <= 1; ++d) {
-            const long i = static_cast<long>(c) + d;
+            const long i = c + d;
             if (i < 0 || i >= static_cast<long>(n1)) continue;
             w[cw++] = f.finst[static_cast<std::size_t>(i)];
         }
@@ -1999,8 +2002,8 @@ ModulationParams ModulationClassifier::analyzeParameters(
                 r.fsk.symbolRateNorm = 1.0 / s.sps;
                 r.fsk.timingOffset = s.off;
                 r.fsk.numSymbols = s.freqs.size();
-                r.fsk.toneLowNorm = s.toneLow;
-                r.fsk.toneHighNorm = s.toneHigh;
+                r.fsk.toneLowNorm = s.toneLow + f.residF;
+                r.fsk.toneHighNorm = s.toneHigh + f.residF;
                 r.fsk.deviationNorm = s.deviation;
                 r.fsk.toneSpacingNorm = 2.0 * s.deviation;
                 r.fsk.separationDb = s.separationDb;
@@ -2219,6 +2222,7 @@ DemodResult ModulationClassifier::demodulate(const std::complex<double>* iq,
             wrap01(pulse.centerFreqRefined + f.residF + s.center);
         r.carrierPhaseAtStart = tonePhaseAtStart(y, f.residF);
         r.symbolFreqs = s.freqs;
+        for (double& frequency : r.symbolFreqs) frequency += f.residF;
         r.fskTone = s.tone;
         r.symbols.reserve(s.freqs.size());
         for (std::size_t k = 0; k < s.freqs.size(); ++k) {

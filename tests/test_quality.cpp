@@ -230,9 +230,15 @@ double cycDist(double a, double b) {
     return std::abs(d);
 }
 
+// Optionale Qualitaetsmatrix fuer den neuen Empfaengerpfad; explizite
+// Konfigurationen (Pfadvergleich etc.) bleiben unveraendert.
+bool robustProfile = false;
+
 std::vector<iqclassify::PulseResult> classify(
     const std::vector<cd>& buf,
-    const iqclassify::ClassifierConfig& cfg = iqclassify::ClassifierConfig()) {
+    const iqclassify::ClassifierConfig& cfg = robustProfile
+        ? iqclassify::ClassifierConfig::robustReceiverProfile()
+        : iqclassify::ClassifierConfig()) {
     iqclassify::ModulationClassifier clf(cfg);
     return clf.classify(buf.data(), buf.size());
 }
@@ -1261,6 +1267,16 @@ void familyDcOffset(Report& rep) {
         if (dc < 0.4) {
             f.add(name, "QPSK/Unmodulated", got,
                   got == expectSet({"QPSK", "Unmodulated"}));
+        } else if (robustProfile) {
+            // Die neue Nachsuche soll den realen QPSK-Puls trotz
+            // stationaerem DC finden, aber nicht DC als zeitlichen Puls.
+            // Bei ungenuegender Klassenevidenz ist Unknown korrekt.
+            const bool recovered = res.size() == 1 &&
+                cycDist(res[0].centerFreqRefined, 0.9) < 0.03 &&
+                res[0].weakSignalDetection && res[0].ambiguous &&
+                (res[0].modulation == iqclassify::ModulationType::QPSK ||
+                 res[0].modulation == iqclassify::ModulationType::Unknown);
+            f.add(name, "QPSK/Unknown nahe f=0.9", got, recovered);
         } else {
             f.add(name, "- (Puls ueberdeckt)", got, res.empty());
         }
@@ -1904,6 +1920,8 @@ int main(int argc, char** argv) {
     // Rauschrealisierung (siehe SignalGenerator.hpp): 0 = Referenzstrom.
     const unsigned real = iqtest::applyRealizationFromArgs(argc, argv);
     std::printf("Rauschrealisierung: %u\n", real);
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--robust-profile") robustProfile = true;
     Report rep;
     familySinglePulse(rep);        // 1  Anker: 9 Standardklassen
     familyRadarCodes(rep);         // 1b Frank/P/Barker ueber Seeds+SNR

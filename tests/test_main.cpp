@@ -109,6 +109,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <stdexcept>
 #include <vector>
 
 #include "SignalGenerator.hpp"
@@ -352,7 +353,10 @@ bool samePulses(const std::vector<iqclassify::PulseResult>& a,
               x.burstCount == y.burstCount &&
               x.burstModulation == y.burstModulation &&
               x.burstConfidence == y.burstConfidence &&
-              x.ambiguous == y.ambiguous))
+              x.ambiguous == y.ambiguous &&
+              x.weakSignalDetection == y.weakSignalDetection &&
+              x.correctionFading == y.correctionFading &&
+              x.truncated == y.truncated))
             return false;
     }
     return true;
@@ -1081,6 +1085,324 @@ static void runRegressionTests() {
                              classifier.demodulateF(&f, 0, pulse));
         check("regression-float-double-invalid-input", ok);
     }
+    // Diese neuen Szenarien enthalten bereits eigene Seeds und SNR-
+    // Matrizen. Fuer die deterministischen Vertragspruefungen die globale
+    // Monte-Carlo-Transformation deaktivieren, danach wiederherstellen.
+    const unsigned outerRealization = iqtest::realization();
+    iqtest::setRealization(0);
+    {
+        // Anders als Recorder: stationaeres Rauschen VOR, WAEHREND
+        // und NACH dem Puls. Negative SNR bezieht sich aufs Gesamtband.
+        ClassifierConfig weak = cfg;
+        weak.weakSignalSearch = true;
+        const ModulationClassifier robust(weak);
+        bool ok = true;
+        std::size_t detected = 0, correct = 0, standard = 0;
+        for (unsigned seed : {331u, 332u, 333u, 334u, 335u, 336u, 337u, 338u}) {
+            for (double frequency : {0.003, 0.12, 0.49, 0.72, 0.997}) {
+                std::mt19937 rng(seed);
+                std::vector<cd> samples(16384);
+                for (cd& value : samples) {
+                    const double real = iqtest::normalSample(rng);
+                    const double imag = iqtest::normalSample(rng);
+                    value = cd(real, imag) / std::sqrt(2.0);
+                }
+                for (std::size_t i = 4096; i < 12288; ++i)
+                    samples[i] += std::polar(std::pow(10.0, -9.0 / 20.0),
+                                             twoPi * frequency * i);
+                standard += classifier.classify(samples.data(), samples.size()).size();
+                const auto pulses = robust.classify(samples.data(), samples.size());
+                if (pulses.size() != 1) { ok = false; continue; }
+                ++detected;
+                const auto& pulse = pulses.front();
+                if (pulse.modulation == ModulationType::Unmodulated) ++correct;
+                ok = ok && pulse.weakSignalDetection && pulse.ambiguous &&
+                    std::abs(pulse.centerFreqRefined - frequency) < 0.0001 &&
+                    pulse.startSampleFine >= 4096 - 1024 &&
+                    pulse.startSampleFine <= 4096 + 1024 &&
+                    pulse.numSamplesFine >= 6144 &&
+                    pulse.startSampleFine + pulse.numSamplesFine <= 12288 + 1024;
+            }
+        }
+        check("regression-weak-cw-full-spectrum",
+              ok && detected == 40 && correct == 40 && standard == 0);
+    }
+    {
+        // Zyklische Evidenz ersetzt die bei niedrigem SNR wenig
+        // informative Huellkurvenstatistik. QPSK darf nicht als BPSK gelten.
+        ClassifierConfig weak = cfg;
+        weak.weakSignalSearch = true;
+        const ModulationClassifier robust(weak);
+        bool ok = true;
+        for (double snr : {-6.0, -3.0, 0.0, 3.0}) {
+            for (double frequency : {0.003, 0.49, 0.997}) {
+                for (int order : {2, 4}) {
+                    std::mt19937 rng(921);
+                    std::vector<cd> samples(16384);
+                    for (cd& value : samples) {
+                        const double re = iqtest::normalSample(rng);
+                        const double im = iqtest::normalSample(rng);
+                        value = cd(re, im) / std::sqrt(2.0);
+                    }
+                    const auto signal = iqtest::genPsk(rng, order, 512, 16);
+                    for (std::size_t i = 0; i < signal.size(); ++i)
+                        samples[i + 4096] += signal[i] * std::polar(
+                            std::pow(10.0, snr / 20.0), twoPi * frequency * i);
+                    const auto pulses = robust.classify(samples.data(), samples.size());
+                    if (order == 2) {
+                        ok = ok && pulses.size() == 1 &&
+                            pulses[0].modulation == ModulationType::BPSK &&
+                            pulses[0].weakSignalDetection && pulses[0].ambiguous;
+                    } else {
+                        ok = ok && std::none_of(pulses.begin(), pulses.end(),
+                            [](const PulseResult& pulse) {
+                                return pulse.modulation == ModulationType::BPSK;
+                            });
+                    }
+                }
+            }
+        }
+        check("regression-weak-bpsk-phase-evidence", ok);
+    }
+    {
+        ClassifierConfig weak = cfg;
+        weak.weakSignalSearch = true;
+        const ModulationClassifier robust(weak);
+        bool ok = true;
+        for (double snr : {-6.0, -3.0, 0.0, 3.0}) {
+            std::mt19937 rng(921);
+            std::vector<cd> samples(16384);
+            for (cd& value : samples) {
+                const double re = iqtest::normalSample(rng);
+                const double im = iqtest::normalSample(rng);
+                value = cd(re, im) / std::sqrt(2.0);
+            }
+            const auto code = iqtest::genBarker(rng, 13, 16, 32);
+            for (std::size_t i = 0; i < code.size(); ++i)
+                samples[i + 4096] += code[i] * std::polar(
+                    std::pow(10.0, snr / 20.0), twoPi * 0.49 * i);
+            const auto pulses = robust.classify(samples.data(), samples.size());
+            if (pulses.size() != 1 || pulses[0].modulation != ModulationType::BarkerCode) {
+                ok = false;
+                continue;
+            }
+            const auto params = robust.analyzeBarker(samples.data(), samples.size(), pulses[0]);
+            ok = ok && params.valid && params.length == 13 &&
+                std::abs(params.sps - 16.0) < 0.2 && params.repeats >= 3;
+        }
+        check("regression-weak-barker-coherent-repeats", ok);
+    }
+    {
+        // 1 Mio stationaere AWGN-Samples duerfen nicht als Pulse gelten.
+        ClassifierConfig weak = cfg;
+        weak.weakSignalSearch = true;
+        std::mt19937 rng(341);
+        std::vector<cd> noise(1000000);
+        for (auto& sample : noise) {
+            const double re = iqtest::normalSample(rng);
+            const double im = iqtest::normalSample(rng);
+            sample = cd(re, im) / std::sqrt(2.0);
+        }
+        check("regression-weak-search-awgn-no-false-alarms",
+              ModulationClassifier(weak).classify(noise.data(), noise.size()).empty());
+    }
+    {
+        // AR(1)-Rauschen an einer beliebigen Spektralposition: stationaere
+        // PSD-Erhoehung ist kein Puls. Lokale zeitliche Referenz verhindert
+        // die Fehlinterpretation als dauernde spektrale Emission.
+        ClassifierConfig weak = cfg;
+        weak.weakSignalSearch = true;
+        std::mt19937 rng(901);
+        std::vector<cd> noise(65536);
+        cd state{};
+        for (std::size_t i = 0; i < noise.size(); ++i) {
+            const double re = iqtest::normalSample(rng);
+            const double im = iqtest::normalSample(rng);
+            state = 0.94 * state + cd(re, im) * std::sqrt(1.0 - 0.94 * 0.94);
+            noise[i] = state * std::polar(1.0, twoPi * 0.73 * i);
+        }
+        check("regression-weak-search-colored-noise",
+              ModulationClassifier(weak).classify(noise.data(), noise.size()).empty());
+    }
+    {
+        // Zeitgleicher starker + schwacher Emitter an getrennten Frequenzen.
+        ClassifierConfig weak = cfg;
+        weak.weakSignalSearch = true;
+        std::mt19937 rng(921);
+        std::vector<cd> samples(16384);
+        for (cd& sample : samples) {
+            const double re = iqtest::normalSample(rng);
+            const double im = iqtest::normalSample(rng);
+            sample = cd(re, im) / std::sqrt(2.0);
+        }
+        for (std::size_t i = 4096; i < 12288; ++i) {
+            samples[i] += std::polar(std::pow(10.0, -9.0 / 20.0), twoPi * 0.997 * i);
+            samples[i] += std::polar(5.0, twoPi * 0.25 * i);
+        }
+        const auto pulses = ModulationClassifier(weak).classify(samples.data(), samples.size());
+        check("regression-weak-and-strong-simultaneous",
+              pulses.size() == 2 &&
+              std::any_of(pulses.begin(), pulses.end(), [](const PulseResult& p) {
+                  return p.weakSignalDetection && std::abs(p.centerFreqRefined - 0.997) < 0.0001;
+              }) &&
+              std::any_of(pulses.begin(), pulses.end(), [](const PulseResult& p) {
+                  return !p.weakSignalDetection && std::abs(p.centerFreqRefined - 0.25) < 0.001;
+              }));
+    }
+    {
+        const unsigned saved = iqtest::realization();
+        iqtest::setRealization(0);
+        auto robustConfig = ClassifierConfig::robustReceiverProfile();
+        // Zusatzsuche isolieren: hier wird ausschliesslich AGC getestet.
+        robustConfig.weakSignalSearch = false;
+        const ModulationClassifier robust(robustConfig);
+        bool ok = true;
+        for (int order : {2, 4}) {
+            std::mt19937 rng(9201);
+            auto signal = iqtest::genPsk(rng, order, 400, 8);
+            signal = iqtest::applyEnv(signal, 1, 0.7, rng);
+            iqtest::Recorder recorder;
+            recorder.silence(2400);
+            recorder.add(signal, -0.1, 20.0);
+            recorder.silence(2400);
+            const auto baseline = classifier.classify(recorder.buffer().data(),
+                                                       recorder.buffer().size());
+            const auto fixed = robust.classify(recorder.buffer().data(),
+                                                recorder.buffer().size());
+            ok = ok && baseline.size() == 1 && baseline[0].modulation == ModulationType::OFDM &&
+                fixed.size() == 1 && fixed[0].correctionFading && fixed[0].ambiguous &&
+                fixed[0].modulation == (order == 2 ? ModulationType::BPSK : ModulationType::QPSK);
+        }
+        // CP-OFDM darf nicht durch die AGC in eine einfache PSK-Klasse kippen.
+        std::mt19937 rng(9201);
+        iqtest::Recorder ofdm;
+        ofdm.silence(2400);
+        ofdm.add(iqtest::genOfdm(rng, 256, 64, 20, 0.3), 0.2, 20.0);
+        ofdm.silence(2400);
+        const auto fixedOfdm = robust.classify(ofdm.buffer().data(), ofdm.buffer().size());
+        ok = ok && fixedOfdm.size() == 1 &&
+            fixedOfdm[0].modulation == ModulationType::OFDM && !fixedOfdm[0].correctionFading;
+        iqtest::setRealization(saved);
+        check("regression-adaptive-fading-with-cp-protection", ok);
+    }
+    {
+        // Drei FSK-APIs muessen dieselben Symbolzeiten und Tonentscheidungen
+        // verwenden. Ungleiche Tonbelegung verschiebt den Median-Traeger.
+        std::vector<cd> signal(8192);
+        double phase = 0.0;
+        std::mt19937 rng(31);
+        bool high = false;
+        std::vector<int> truth;
+        for (std::size_t i = 0; i < signal.size(); ++i) {
+            if (i % 8 == 0) {
+                high = rng() % 5 == 0;
+                truth.push_back(high ? 1 : 0);
+            }
+            phase += twoPi * (high ? 0.225 : 0.10);
+            signal[i] = std::polar(1.0, phase);
+        }
+        PulseResult pulse;
+        pulse.numSamplesFine = signal.size();
+        pulse.centerFreqRefined = 0.1;
+        pulse.bandwidthNorm = 0.35f;
+        pulse.bandBins = 100;
+        pulse.snrDb = 40.0f;
+        pulse.modulation = ModulationType::FSK2;
+        const auto symbols = classifier.extractSymbols(signal.data(), signal.size(), pulse);
+        const auto demod = classifier.demodulate(signal.data(), signal.size(), pulse);
+        const auto params = classifier.analyzeParameters(signal.data(), signal.size(), pulse);
+        std::size_t correct = 0;
+        for (std::size_t k = 0; k < std::min(truth.size(), symbols.fskTone.size()); ++k)
+            if (truth[k] == symbols.fskTone[k]) ++correct;
+        check("regression-fsk-shared-symbol-timing",
+              correct > 0.95 * static_cast<double>(truth.size()) &&
+              demod.valid && params.valid && symbols.valid &&
+              symbols.sps == demod.sps && symbols.timingOffset == demod.timingOffset &&
+              params.timingOffset == demod.timingOffset &&
+              symbols.fskTone == demod.fskTone && symbols.symbolFreqs == demod.symbolFreqs &&
+              std::abs(demod.carrierFreqNorm - 0.1625) < 0.01 &&
+              std::abs(demod.sps - 8.0) < 0.05 &&
+              std::abs(demod.timingOffset - 4.0) < 1.0 &&
+              std::count(symbols.fskTone.begin(), symbols.fskTone.end(), 0) >
+              std::count(symbols.fskTone.begin(), symbols.fskTone.end(), 1));
+    }
+    {
+        // Fenstergrenze mitten im Puls, unregelmaessige Chunks + Float.
+        std::vector<std::complex<float>> input(33000, {0.01f, 0.0f});
+        for (const std::size_t start : {4000u, 11500u, 26500u})
+            for (std::size_t i = start; i < start + 1200; ++i)
+                input[i] = static_cast<std::complex<float>>(std::polar(1.0, twoPi * 0.12 * i));
+        StreamingConfig window;
+        window.windowSamples = 8192;
+        window.overlapSamples = 4096;
+        StreamingClassifier stream(cfg, window), single(cfg, window);
+        std::vector<PulseResult> chunked;
+        const auto append = [&](const std::vector<PulseResult>& pulses) {
+            chunked.insert(chunked.end(), pulses.begin(), pulses.end());
+        };
+        bool bounded = true;
+        for (std::size_t pos = 0; pos < input.size();) {
+            const auto count = std::min<std::size_t>(1379, input.size() - pos);
+            append(stream.pushF(input.data() + pos, count));
+            bounded = bounded && stream.bufferedSamples() < window.windowSamples;
+            pos += count;
+        }
+        append(stream.flush());
+        auto whole = single.pushF(input.data(), input.size());
+        const auto tail = single.flush();
+        whole.insert(whole.end(), tail.begin(), tail.end());
+        const auto batch = classifier.classifyF(input.data(), input.size());
+        bool aligned = batch.size() == chunked.size();
+        if (aligned)
+            for (std::size_t i = 0; i < batch.size(); ++i)
+                aligned = aligned && std::abs(static_cast<double>(batch[i].startSampleFine) -
+                    static_cast<double>(chunked[i].startSampleFine)) < 128.0 &&
+                    chunked[i].modulation == batch[i].modulation &&
+                    !chunked[i].truncated;
+        check("regression-streaming-chunk-independent",
+              bounded && chunked.size() == 3 && aligned && samePulses(chunked, whole) &&
+              stream.flush().empty() && stream.bufferedSamples() == 0);
+        stream.reset();
+        check("regression-streaming-reset", stream.bufferedSamples() == 0 &&
+              stream.pushF(nullptr, 0).empty());
+        bool rejectsInvalid = false;
+        try {
+            StreamingClassifier invalid(cfg, StreamingConfig{4096, 4096});
+        } catch (const std::invalid_argument&) {
+            rejectsInvalid = true;
+        }
+        check("regression-streaming-invalid-window", rejectsInvalid);
+    }
+    {
+        std::vector<PulseResult> pulses(4);
+        const std::size_t starts[] = {3000, 1000, 2000, 5000};
+        for (std::size_t i = 0; i < pulses.size(); ++i) {
+            pulses[i].startSampleFine = starts[i];
+            pulses[i].numSamplesFine = 100;
+            pulses[i].centerFreqRefined = i == 3 ? 0.2 : (i == 0 ? 0.999 : 0.001);
+            pulses[i].bandwidthNorm = 0.04f;
+            pulses[i].modulation = ModulationType::Unmodulated;
+        }
+        const auto bursts = classifier.analyzeBursts(pulses);
+        check("regression-burst-pri-prf-duty",
+              bursts.size() == 2 && bursts[0].pulseCount == 3 &&
+              bursts[0].priValid && bursts[0].meanPriSamples == 1000.0 &&
+              bursts[0].medianPriSamples == 1000.0 &&
+              bursts[0].priJitterSamples == 0.0 &&
+              std::abs(bursts[0].prfNorm - 0.001) < 1e-12 &&
+              std::abs(bursts[0].dutyCycle - 300.0 / 2100.0) < 1e-12 &&
+              !bursts[1].priValid);
+        pulses[0].snrDb = std::numeric_limits<float>::quiet_NaN();
+        const auto json = pulsesToJson(pulses);
+        const auto csv = pulsesToCsv(pulses);
+        check("regression-export-json-csv",
+              json.find("\"snrDb\":null") != std::string::npos &&
+              json.find("\"startSample\":3000") != std::string::npos &&
+              csv.find("3000,100,Unmodulated") != std::string::npos &&
+              std::count(csv.begin(), csv.end(), '\n') == 5 &&
+              pulsesToJson({}) == "[]");
+    }
+    iqtest::setRealization(outerRealization);
 }
 
 int main(int argc, char** argv) {

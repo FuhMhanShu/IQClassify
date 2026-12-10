@@ -18,3 +18,4 @@
 #include "Channelizer.hpp"
 #include "FeatureExtractor.hpp"
 #include "Classifier.hpp"
+#include "StreamingClassifier.hpp"
