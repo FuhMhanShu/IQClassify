@@ -238,13 +238,18 @@ Schwerpunkt, so breit wie der Bereich inkl. Waechter).
 - Bei `decimate = D` hat `ch.y` die Länge `ceil(n/D)`; `ch.y[m]` entspricht
   `iq[m*D]`, frequenzverschoben auf `ch.centerNorm`. Umkehrung:
   `iq[m*D] ≈ ch.y[m] * e^{+j*2pi*centerNorm*m*D}`.
-- `ModulationClassifier::classify` nutzt dieselbe Kanalisierung intern als
-  ersten Schritt (`ClassifierConfig::channelize`, Default an) und rechnet
-  alle Ergebnisse in die Koordinaten des Originalsignals zurück
-  (Zeit ×D, Frequenz = Kanalmitte + lokal/D zyklisch). Mit
-  `channelDecimate > 1` werden die Kanäle in `classify` vor der
-  Merkmalsextraktion dezimiert (sample-basierte Schwellwerte werden skaliert,
-  Ergebnisse zurückgerechnet).
+- `ModulationClassifier::classify` arbeitet intern kanalweise: je Zeitsegment
+  werden die belegten Bänder detektiert und jedes (Segment, Band) als eigener
+  Kanal extrahiert, auf die Bandmitte gemischt und bei `channelDecimate > 1`
+  auf die Nyquistrate dezimiert (sample-basierte Schwellwerte werden skaliert,
+  alle Ergebnisse in die Koordinaten des Originalsignals zurückgerechnet:
+  Zeit ×D, Frequenz = Bandmitte + lokal/D zyklisch). `channelize = false`
+  schaltet auf den seriellen Referenzpfad ohne Dezimierung; beide Pfade
+  liefern dieselben Ergebnisse (docs/TESTSZENARIEN.md).
+- Die Banddetektion läuft **je Segment**, nicht auf dem ganzen Puffer: der
+  Rauschboden des jeweiligen Ausschnitts ist die Referenz. Eine Detektion über
+  den ganzen Puffer wäre für kurze Pulse im langen Puffer die falsche
+  Bezugsgröße.
 
 - Sehr kurze Pulse (~180 Samples, z. B. 13 BPSK-Bit bei sps=8): Das
   Upsampling sitzt auf dem extrahierten Basisband-Slice in `processSlice`
@@ -403,12 +408,20 @@ Beispiel:
 ## ClassifierConfig
 
 Alle Schwellwerte der Referenzvalidierung, gruppiert wie in
-docs/METHODOLOGY.md (Kanalisierung, Parallelverarbeitung (`threads`: 0 =
-automatisch, 1 = seriell), Pulssegmentierung, Banddetektion, SNR/Stufe 1,
-OFDM-Präfix, Symboltiming, Phasenanalyse, QAM-Ordnung). Jedes Feld ist
-in include/Config.hpp individuell kommentiert. Standardwerte entsprechen der
-validierten Kalibrierung; Änderungen erfordern eine erneute Validierung
-gegen die Testsuite.
+docs/METHODOLOGY.md (kanalweise Verarbeitung, Pulssegmentierung,
+Banddetektion, SNR/Stufe 1, OFDM-Präfix, Symboltiming, Phasenanalyse,
+QAM-Ordnung, Nachbearbeitung). Jedes Feld ist in include/Config.hpp
+individuell kommentiert. Standardwerte entsprechen der validierten
+Kalibrierung; Änderungen erfordern eine erneute Validierung gegen die
+Testsuite.
+
+Parallelverarbeitung: `threads` (0 = automatisch min(hardware_concurrency, 8),
+1 = seriell) greift ab `parallelMinSamples` Pufferlänge (Default 32768,
+konfigurierbar). Die Schwelle ist maschinenabhängig — auf einem Kern, in einem
+Container mit CPU-Quota oder auf einer Plattform mit teuren Thread-Starts ist
+serielle Verarbeitung schneller. Die Ergebnisse sind unabhängig von der
+Threadzahl identisch und in derselben Reihenfolge (geprüft in der Hauptsuite,
+Abschnitt „API-Parität und Schalter“).
 
 Für gestörte Pulse (Aussetzer, Einbrüche, Notches) sind zusätzlich
 diese Felder relevant:
@@ -428,8 +441,27 @@ diese Felder relevant:
 | `tCyc2` / `tCyc2Low` / `tCyc4` / `tCycK42Min` | 0.55 / 0.35 / 0.50 / 1.2 | Zyklostationaere Evidenz (Q_2/Q_4): BPSK bei Q_2 > `tCyc2` und k42 > `tCycK42Min`; QPSK bei Q_2 < `tCyc2Low` und Q_4 > `tCyc4` und konstanter Huellkurve. Die Auswertung laeuft bedarfsgesteuert (nur wenn sie die Entscheidung aendern kann) - siehe METHODOLOGY |
 | `echoEqualize` / `echoMaxDelay` / `echoMinDelay` / `echoMinRho` / `echoMaxRho` / `echoCoherenceGap` / `echoCandidates` / `echoTaps` | **false** / 64 / 3 / 0.30 / 0.52 / 1.0 / 3 / 6 | Mehrweg-Entzerrung (**Opt-in**, standardmaessig aus: gemessen 27 % Laufzeit ohne messbaren Gewinn). Sucht lokale Maxima der Autokorrelation ausserhalb der Kohaerenzlaenge (`echoCoherenceGap`/B) mit `echoMinRho` <= rho <= `echoMaxRho` (obere Schranke aus der Zwei-Pfad-Algebra: |c|/(1+|c|^2) <= 0.5) und entzerrt mit der geometrischen Reihe `1/(1+c*z^-d)` ueber `echoTaps` Glieder; bis zu `echoCandidates` Kandidaten werden nach Modellwahl probiert |
 | `qamImageReject` / `qamImageMinAlpha` / `qamClipModel` / `qamClipPercentileScale` | true / 0.12 / **false** / 1.15 | IQ-Bildkorrektur der QAM-Ordnungsbestimmung (widely-lineare Dekorrelation `alpha = E[y^2]/(2E|y|^2)`). `qamClipModel` (Begrenzungsmodell) ist gemessen schaedlich und deshalb aus - siehe METHODOLOGY |
+| `threads` / `parallelMinSamples` | 0 / 32768 | Parallelverarbeitung der (Segment, Band)-Paare: `threads` 0 = automatisch min(hardware_concurrency, 8), 1 = seriell; sie greift ab `parallelMinSamples` Pufferlaenge. Ergebnisse und Reihenfolge sind threadzahl-unabhaengig (Testabschnitt 19). Auf einem Kern oder im Container mit CPU-Quota ist seriell schneller |
 | `ambiguousMinConf` | 0.40 | Marke fuer `PulseResult::ambiguous` (Score darunter = schwach belegt). Gemessen trennt sie 56 % von 100 % Trefferquote |
 | `burstFuse` / `burstFreqTol` / `burstBwTol` | true / 0.01 / 0.25 | Burst-Fusion: gruppiert Pulse gleicher Mittenfrequenz und Bandbreite und fusioniert ihre Entscheidungen score-gewichtet (`burst*`-Felder). Aendert die Einzelentscheidung nicht |
+
+## Version und Paket
+
+    #include "iqclassify/Version.hpp"      // im Schirmheader enthalten
+
+    IQCLASSIFY_VERSION_MAJOR / _MINOR / _PATCH   // 1 / 1 / 0
+    IQCLASSIFY_VERSION_STRING                    // "1.1.0"
+    IQCLASSIFY_VERSION_CODE                      // 10100 (MAJOR*10000+MINOR*100+PATCH)
+    IQCLASSIFY_VERSION_CODE_OF(1, 1, 0)          // Vergleichswert
+
+Geprüft wird die Konsistenz an zwei Stellen: der Compiler (`static_assert` in
+der Testsuite) und der CTest `iqclassify_project_files`, der die Nummer gegen
+`set(IQCLASSIFY_VERSION ...)` in `CMakeLists.txt` abgleicht.
+
+Einbindung: `find_package(IQClassify 1.1 REQUIRED)` und
+`target_link_libraries(app PRIVATE IQClassify::IQClassify)`; das Ziel bringt
+Include-Pfad und C++17-Anforderung mit. Alle Varianten (Unterprojekt, qmake,
+ohne Buildsystem) und die Stolpersteine: [EINBAU.md](EINBAU.md).
 
 ## Beispiel
 

@@ -26,19 +26,26 @@ Sind zwei Pulse sowohl zeitlich als auch spektral überlappt (gleiche
 Frequenzlage), sind sie physikalisch nicht trennbar und werden als ein
 Puls klassifiziert; dies ist eine dokumentierte Grenze, kein Fehler.
 
-## Spektrale Kanalisierung (erster Pipelineschritt)
+## Kanalweise Bandverarbeitung
 
-Die Pipeline beginnt mit einer spektralen Kanalisierung: das Spektrum wird in
-Kanäle zerlegt, die sich nicht gleichverteilt, sondern um die Bereiche im
-Spektrum legen, in denen Energie detektiert wurde (adaptive Kanäle, je
-Energiebereich ein Kanal um dessen Energieschwerpunkt). Jeder Kanal wird
-einzeln untersucht: extrahiert (Bandpass), auf seine Mitte heruntergemischt
-und optional resamplet (dezimiert mit Anti-Alias-Filter). Die Folgemodule
-(Zeitsegmentierung, Banddetektion, Merkmale, Klassifikation) laufen pro
-Kanal; alle Ergebnisse beziehen sich auf das Originalsignal (Zeit in
-Original-Samples, Frequenzen zyklisch in [0,1) der Originalrate). Über
-`Channelizer` sind die Kanal-Basisbänder auch direkt zugreifbar
-(`channelize`/`extract`/`resample`).
+Die Pipeline segmentiert den Puffer zeitlich (Energie-Hysterese) und detektiert
+in jedem Segment die belegten Bänder. Jedes (Segment, Band) wird als eigener
+Kanal behandelt: per FFT-Maske extrahiert (Bandpass), auf seine Bandmitte
+heruntergemischt und bei `channelDecimate > 1` auf die Nyquistrate seines
+Bandes dezimiert (Anti-Alias-Filter, Schwellwerte werden mitskaliert). Die
+Folgemodule (Crops, Merkmale, Stufe 1/2) laufen je (Segment, Band), parallel
+über `threads` ab `parallelMinSamples` Pufferlänge. Alle Ergebnisse beziehen
+sich auf das Originalsignal (Zeit in Original-Samples, Frequenzen zyklisch in
+[0,1) der Originalrate). Die Banddetektion läuft bewusst **je Segment** und
+nicht über den ganzen Puffer: Referenz ist der Rauschboden des jeweiligen
+Ausschnitts, sonst wären kurze Pulse in einem langen Puffer gegenüber einem
+falschen Bezug zu bewerten.
+
+Über `Channelizer` sind dieselben Operationen öffentlich zugreifbar
+(`channelize`/`extract`/`resample`), wenn ein Anwender die Kanäle selbst
+sehen will. `ClassifierConfig::channelize = false` schaltet auf den seriellen
+Referenzpfad ohne Dezimierung (gleiche Ergebnisse, siehe
+docs/TESTSZENARIEN.md).
 
 ## Lokalisierung
 

@@ -1,13 +1,51 @@
 name: CI
 
+# Pruefmatrix. Jeder Job deckt eine Fehlerklasse ab, die im Alltag schon
+# aufgetreten ist oder still haette auftreten koennen:
+#
+#   build-test      Referenzbuild (gcc, Release) und die komplette Testsuite;
+#                   die Suiten laufen ueber mehrere Rauschrealisierungen
+#                   (tools/suite_realizations.sh), weil ein einzelner
+#                   Rauschzug bei Schwellenentscheidungen nur eine Stichprobe
+#                   ist - siehe docs/TESTSZENARIEN.md
+#   warnings        strenge Warnliste der Bibliothek als Fehler (-Werror);
+#                   verhindert, dass sich Warnungen ansammeln
+#   sanitizers      AddressSanitizer + UndefinedBehaviorSanitizer: finden
+#                   Ueberlaeufe, Use-after-free und undefiniertes Verhalten,
+#                   die ein gruener Testlauf nicht zeigt
+#   clang           zweiter Compiler: GCC- und Clang-Annahmen unterscheiden
+#                   sich (Inlining, Warnungen, Floating-Point-Kontraktion)
+#   coverage        Mindestquote der Zeilen-Coverage fuer src/ (Gate bei 90 %)
+#   qmake           die qmake-Quellenlisten muessen linken. Genau das fehlte:
+#                   tests/IQClassifyQuality.pro war ohne SymbolSync.cpp
+#                   vollstaendig gruen in CMake und nicht linkbar in qmake
+#   install-consumer  Installation und find_package aus einem fremden Projekt
+#                   (die eigentliche Nutzungsschnittstelle der Bibliothek)
+#
+# Bewusste Grenze: es gibt keinen Windows-/MSVC-Job. Der Code nutzt POSIX-nahe
+# Annahmen (std::thread reicht), aber niemand hat ihn dort gebaut - ein
+# ungetesteter Job waere eine Behauptung, kein Nachweis.
+
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Bei neuen Pushes auf denselben Branch/PR den alten Lauf abbrechen: die
+  # Testmatrix ist der teuerste Teil der CI.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-test:
+    name: Build und Testsuite (gcc, Release)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - name: Configure
@@ -16,3 +54,171 @@ jobs:
         run: cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure
+
+  warnings:
+    name: Warnungen als Fehler (gcc)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configure
+        run: >
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          -DIQCLASSIFY_WARNINGS_AS_ERRORS=ON
+          -DIQCLASSIFY_BUILD_TOOLS=OFF
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    name: ASan + UBSan
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      # Leckpruefung aus: die Suiten halten keine Ressourcen, und der
+      # Sanitizer soll nur echte Speicher-/UB-Fehler melden.
+      ASAN_OPTIONS: detect_leaks=0
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configure
+        run: >
+          cmake -B build -DCMAKE_BUILD_TYPE=Debug
+          -DIQCLASSIFY_TEST_REALIZATIONS=2
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  clang:
+    name: Build und Testsuite (clang, Release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CXX: clang++
+      CC: clang
+    steps:
+      - uses: actions/checkout@v5
+      - name: Compiler
+        run: |
+          clang++ --version
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+
+  compiler-parity:
+    name: Compiler-Paritaet (gcc gegen clang)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Diagnose mit gcc
+        run: |
+          cmake -B build-gcc -DCMAKE_BUILD_TYPE=Release \
+                -DIQCLASSIFY_BUILD_TESTS=OFF
+          cmake --build build-gcc --parallel --target iqclassify_diag_signals
+          ./build-gcc/iqclassify_diag_signals > gcc.txt
+      - name: Diagnose mit clang
+        run: |
+          cmake -B build-clang -DCMAKE_BUILD_TYPE=Release \
+                -DIQCLASSIFY_BUILD_TESTS=OFF \
+                -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build-clang --parallel --target iqclassify_diag_signals
+          ./build-clang/iqclassify_diag_signals > clang.txt
+      # Vergleicht die Grenzfaelle feldweise mit voller Praezision. Gleiche
+      # Pruefsumme bei abweichender Entscheidung heisst: die Eingabe ist
+      # gleich, die Bibliothek wertet anders aus. Umgekehrt deutet eine
+      # abweichende Pruefsumme auf den Generator.
+      #
+      # Zeile 1 ist die Ueberschrift, Zeile 2 nennt den Compiler
+      # (compiler=gcc/clang) - der einzige erwartete Unterschied. Verglichen
+      # wird ab Zeile 3. Alles andere - Pruefsummen der Bausteine (prim-*),
+      # der Eingaben (sig=) und die Entscheidungen mit %.17g - muss bitgleich
+      # sein.
+      - name: Vergleich
+        run: |
+          diff -u <(tail -n +3 gcc.txt) <(tail -n +3 clang.txt) \
+            && echo "compiler-unabhaengig (bitgleich)"
+
+  coverage:
+    name: Coverage-Gate (src/ mindestens 90 %)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Configure
+        run: >
+          cmake -B build -DCMAKE_BUILD_TYPE=Debug
+          -DIQCLASSIFY_TEST_REALIZATIONS=2
+          -DCMAKE_CXX_FLAGS="--coverage -O0"
+          -DCMAKE_EXE_LINKER_FLAGS="--coverage"
+          -DIQCLASSIFY_BUILD_TOOLS=OFF
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Suiten ausfuehren
+        run: ctest --test-dir build --output-on-failure
+      - name: Gate pruefen
+        run: sh tools/coverage_check.sh build 90
+
+  qmake:
+    name: qmake-Quellenlisten linken und laufen
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Hauptsuite
+        run: sh tools/check_qmake_build.sh tests/IQClassifyTests.pro
+      - name: Qualitaetsmatrix
+        run: sh tools/check_qmake_build.sh tests/IQClassifyQuality.pro
+
+  install-consumer:
+    name: Installation und find_package
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Bibliothek bauen und installieren
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$PWD/install" \
+                -DIQCLASSIFY_BUILD_TESTS=OFF -DIQCLASSIFY_BUILD_TOOLS=OFF
+          cmake --build build --parallel
+          cmake --install build
+      # Kleinstes Konsumentenprojekt: find_package + Link gegen
+      # IQClassify::IQClassify, C++17-Merkmale ohne eigene Standard-Angabe.
+      - name: Konsumentenprojekt bauen und starten
+        run: |
+          mkdir -p consumer
+          cat > consumer/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.10)
+          project(consumer CXX)
+          find_package(IQClassify 1.1 REQUIRED)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE IQClassify::IQClassify)
+          EOF
+          cat > consumer/main.cpp <<'EOF'
+          #include <cstdio>
+          #include <utility>
+          #include "iqclassify/iqclassify.hpp"
+
+          int main() {
+              std::pair<int, int> p{1, 2};
+              auto [a, b] = p;
+              std::printf("IQClassify %s (code %d, %d/%d)\n",
+                          IQCLASSIFY_VERSION_STRING, IQCLASSIFY_VERSION_CODE,
+                          a, b);
+              iqclassify::ClassifierConfig cfg;
+              iqclassify::ModulationClassifier clf(cfg);
+              return clf.classify(nullptr, 0).empty() ? 0 : 1;
+          }
+          EOF
+          cmake -B consumer/build -S consumer \
+                -DCMAKE_PREFIX_PATH="$PWD/install"
+          cmake --build consumer/build --parallel
+          ./consumer/build/consumer

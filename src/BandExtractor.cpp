@@ -375,7 +375,7 @@ BandExtractor::BandDetection BandExtractor::bands(const std::complex<double>* x,
         if (merged.size() > 1) {
             Band& first = merged.front();
             const Band& last = merged.back();
-            const long gap = static_cast<long>(first.lo + static_cast<long>(nft) - last.hi);
+            const long gap = first.lo + static_cast<long>(nft) - last.hi;
             const long wf = first.width();
             const long wl = last.width();
             const long wmin = wf < wl ? wf : wl;

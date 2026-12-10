@@ -7,6 +7,8 @@
 #include <atomic>
 #include <complex>
 #include <cstddef>
+#include <exception>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -193,6 +195,16 @@ unsigned effectiveThreads(int requested);
 // Fuehrt f(i) fuer i in [0, n) verteilt auf bis zu `threads` Threads aus
 // (atomarer Work-Counter; threads <= 1 oder n == 0 -> seriell im aufrufenden
 // Thread). pocketfft-Plancache und fftInPlace sind thread-sicher.
+//
+// Ausnahmen: f(i) darf werfen. Die Ausnahme wird in std::exception_ptr
+// gesichert, die uebrigen Arbeiter brechen ab, alle Threads werden gejoint und
+// die erste Ausnahme wird im aufrufenden Thread erneut geworfen. Ohne diese
+// Behandlung wuerde jede Ausnahme in einem std::thread zu std::terminate -
+// bei einer Bibliothek, die in fremde Prozesse eingebettet wird, waere das
+// ein Programmabbruch aus einer Allokationsfehlersituation heraus.
+// Ebenfalls abgesichert: schlaegt schon das Erzeugen eines Threads fehl,
+// werden die bereits laufenden vor dem Weiterwerfen eingeholt (sonst
+// terminiert der Destruktor eines joinable std::thread).
 template <typename F>
 void parallelFor(std::size_t n, unsigned threads, F&& f) {
     if (n == 0) return;
@@ -202,18 +214,35 @@ void parallelFor(std::size_t n, unsigned threads, F&& f) {
     }
     if (threads > n) threads = static_cast<unsigned>(n);
     std::atomic<std::size_t> next{0};
-    const auto worker = [&]() {
-        for (;;) {
-            const std::size_t i = next.fetch_add(1);
-            if (i >= n) return;
-            f(i);
+    std::exception_ptr failure;
+    std::mutex failureMutex;
+    // Ein Fehler beendet die gesamte Schleife: der Zaehler wird auf n
+    // gesetzt, damit kein Arbeiter noch neue Indizes zieht.
+    const auto worker = [&]() noexcept {
+        try {
+            for (;;) {
+                const std::size_t i = next.fetch_add(1);
+                if (i >= n) return;
+                f(i);
+            }
+        } catch (...) {
+            const std::lock_guard<std::mutex> lock(failureMutex);
+            if (!failure) failure = std::current_exception();
+            next.store(n);
         }
     };
     std::vector<std::thread> pool;
     pool.reserve(threads - 1);
-    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(worker);
+    try {
+        for (unsigned t = 1; t < threads; ++t) pool.emplace_back(worker);
+    } catch (...) {
+        next.store(n);
+        for (auto& th : pool) th.join();
+        throw;
+    }
     worker();
     for (auto& th : pool) th.join();
+    if (failure) std::rethrow_exception(failure);
 }
 
 }  // namespace detail

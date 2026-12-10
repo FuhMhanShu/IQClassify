@@ -13,14 +13,19 @@
 namespace iqclassify {
 
 struct ClassifierConfig {
-    // ---- Spektrale Kanalisierung (erster Pipelineschritt)
-    bool channelize = true;   // Spektrum zuerst in Kanaele zerlegen, die sich
-                              // um die detektierten Energiebereiche legen (je
-                              // Band ein Kanal um dessen Energieschwerpunkt);
-                              // erst danach laeuft je Kanal die weitere Pipeline
-                              // (Zeitsegmentierung, Crops, Merkmale, Stufe 1/2).
-                              // false = Legacy-Pfad (erst Zeitsegmentierung, dann
-                              // Banddetektion je Segment)
+    // ---- Kanalisierte Verarbeitung (Standardpfad)
+    //
+    // Was hier geschaltet wird, ist die *Form* der Bandverarbeitung, nicht ob
+    // Baender detektiert werden (das tut immer der BandExtractor):
+    //   true  = jedes (Zeitsegment, Band) wird als eigener Kanal extrahiert
+    //           (Bandpass per FFT-Maske, Mischung auf die Bandmitte),
+    //           optional auf die Nyquistrate seines Bandes dezimiert
+    //           (channelDecimate, Schwellwerte werden mitskaliert) und ueber
+    //           threads/parallelMinSamples parallel verarbeitet.
+    //   false = Legacy-Pfad: dieselbe Extraktion, aber seriell und ohne
+    //           Dezimierung (Vergleichs- und Referenzpfad; beide Pfade sind
+    //           laut Qualitaetsmatrix ergebnisaequivalent).
+    bool channelize = true;
     int upsample = 0;         // Upsampling des extrahierten Basisband-Slices fuer
                               // sehr kurze Pulse (z. B. 180-Sample-Puffer mit 13
                               // BPSK-Bit bei sps=8): 0 = automatisch (Slice < 1024
@@ -32,8 +37,23 @@ struct ClassifierConfig {
                               // Originalrate (Kanalisierung laeuft unveraendert)
     int threads = 0;          // Parallelverarbeitung der Kanaele/Segmente:
                               // 0 = automatisch (min(hardware_concurrency, 8)),
-                              // 1 = seriell. Wirkt ab ~32k Samples Pufferlaenge;
-                              // Ergebnisse sind threadzahl-unabhaengig identisch
+                              // 1 = seriell. Wirkt ab parallelMinSamples
+                              // Pufferlaenge; Ergebnisse sind
+                              // threadzahl-unabhaengig identisch (jeder
+                              // Arbeitsschritt hat seinen eigenen
+                              // Ergebnisplatz, die Ausgabe wird danach in die
+                              // dokumentierte Reihenfolge sortiert).
+    std::size_t parallelMinSamples = 32768;
+                              // Mindest-Pufferlaenge, ab der `threads`
+                              // ueberhaupt greift. Darunter dominieren die
+                              // Thread-Startkosten den Nutzen, deshalb der
+                              // Default. Konfigurierbar, weil die Schwelle
+                              // maschinenabhaengig ist: auf einem einzelnen
+                              // Kern, in einem Container mit CPU-Quota oder
+                              // auf einer Zielplattform mit teuren
+                              // Thread-Starts bremst Parallelitaet mehr, als
+                              // sie einbringt - dort auf einen sehr grossen
+                              // Wert setzen (oder `threads = 1`).
     int channelDecimate = 1;  // Resample-Faktor je Kanal (1 = volle Abtastrate);
                               // wird pro Kanal auf <= floor(1/Kanalbreite)
                               // begrenzt; sample-basierte Schwellwerte der

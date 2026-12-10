@@ -14,6 +14,7 @@ QT         -= core gui
 HEADERS += \
     SignalGenerator.hpp \
     ../include/iqclassify/iqclassify.hpp \
+    ../include/iqclassify/Version.hpp \
     ../include/iqclassify/Types.hpp \
     ../include/iqclassify/Config.hpp \
     ../include/iqclassify/Dsp.hpp \
@@ -37,5 +38,12 @@ SOURCES += \
     ../src/Classifier.cpp \
     ../src/Demodulator.cpp \
     ../src/SymbolSync.cpp
+
+# Numerik: keine Floating-Point-Kontraktion (a*b+c als FMA). GCC schaltet
+# sie in -std=c++17 von sich aus ab, Clang nicht; ohne diese Zeile haengen
+# knappe Schwellenentscheidungen vom Compiler ab. Siehe CMakeLists.txt.
+gcc|clang {
+    QMAKE_CXXFLAGS += -ffp-contract=off
+}
 
 INCLUDEPATH += . ../include ../third_party/pocketfft

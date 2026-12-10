@@ -227,6 +227,19 @@ Nicht erkannt wird die Einschwingphase bei **FSK2**: das Signal hat eine
 konstante Huellkurve, ein Pegelleinlauf ist dort physikalisch nicht messbar
 (die Information steckt in der Frequenz). `transientSymbols` bleibt dort 0.
 
+**Mehrstufige Konstellationen (QAM): keine Zusicherung.** Die Erkennung
+vergleicht die geglaettete Huellkurve mit ihrem eigenen Median. Bei 16-QAM
+schwankt die Symbolleistung selbst um bis zu 9.5 dB (innen 0.2, aussen 1.8),
+also deutlich mehr als ein AGC-Einlauf von -2 dB. Gemessen wurde die
+Einschwingphase eines 16-QAM-Pulses (14 Symbole, Tiefe 0.8, 25 dB) in 0 bis 1
+von 8 Rauschzuegen gefunden - auch mit tieferer Rampe (-7 dB) nicht
+zuverlaessig. Die Zusicherung fuer QAM ist deshalb **nicht** "wird
+verworfen", sondern "die Bitfolge bleibt fehlerfrei": im Test
+(`settle-qam16-agc`) wird die Meldung nur auf Plausibilitaet geprueft. Wer den
+Einlauf bei QAM sicher entfernen muss, schneidet ihn anhand der
+Sende-/Empfaengerkonfiguration ab (Samples am Pulsanfang) statt ihn suchen zu
+lassen.
+
 ---
 
 ## 4. Verarbeitungskette (wie die Parameter entstehen)

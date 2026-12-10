@@ -737,7 +737,8 @@ void renderCodes(const std::string& outDir) {
         if (fmax - fmin < 1e-9) fmax = fmin + 1e-9;
         const int gx0 = x0 + 10, gy0 = y0 + 44, gw = pw - 20, gh = ph - 60;
         c.rect(gx0, gy0, gx0 + gw - 1, gy0 + gh - 1, lgray);
-        const double mid = 0.5 * (fmin + fmax);
+        // Die Mittellinie der Frequenzachse liegt bei gy0 + gh/2; eine eigene
+        // Variable dafuer gab es hier frueher, sie wurde aber nie verwendet.
         c.hline(gx0, gx0 + gw - 1, gy0 + gh / 2, gray);
         c.text(gx0 - 0, gy0 + gh + 4, "SAMPLES", 1, black);
         c.text(gx0, gy0 - 10, fmt(fmax, 4), 1, gray);
