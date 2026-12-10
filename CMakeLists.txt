@@ -136,6 +136,12 @@ if(IQCLASSIFY_BUILD_TESTS)
     target_include_directories(iqclassify_tests PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(iqclassify_tests PRIVATE IQClassify::IQClassify)
+    # Zuege der Grenzfaelle mit Quote (tests/test_main.cpp, quotaCase): in
+    # Debug-/Sanitizer-Builds reduziert, weil die Suiten dort ein Vielfaches
+    # langsamer sind und der ASan-Job ein Zeitlimit hat. Dort prueft die Quote
+    # nur, dass der Fall ueberhaupt noch greift (siehe quotaCase).
+    target_compile_definitions(iqclassify_tests PRIVATE
+        IQCLASSIFY_QUOTA_TRIALS=$<IF:$<CONFIG:Debug>,4,32>)
     # Nicht das nackte Binary, sondern die Auswertung ueber mehrere
     # Realisierungen: kein Fall darf systematisch scheitern, und die gepoolte
     # Ausfallquote bleibt unter der Obergrenze (tools/suite_realizations.sh).
