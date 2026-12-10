@@ -725,7 +725,10 @@ Ein solches Paar beschreibt also denselben Emitter.
    kuerzeren Laenge ueberdecken,
 2. die gemeldeten Frequenzbaender (inkl. Masken-Waechter) sich zu mindestens
    `twinBandOverlapFrac` (25 %) der schmaleren Bandbreite ueberdecken und
-3. der Konfidenzabstand mindestens `twinConfGap` (0.30) betraegt.
+3. der schwaechere Partner entweder mindestens `twinConfGap` (0.30) weniger
+   Konfidenz hat **oder** ein *Splitter* ist: seine Bandbreite betraegt
+   hoechstens `twinSliverFrac` (25 %) der Bandbreite des starken Partners
+   und er liegt mindestens `twinSliverSnrDb` (6 dB) unter ihm.
 
 Die **Konfidenzbedingung** ist die tragende: echte zeitgleiche Emitter in
 getrennten Baendern (QPSK neben CW, Chirp neben CW, QAM16 neben BPSK) haben
@@ -735,9 +738,27 @@ schwaechere Zwilling faellt weg - gemessen z. B. `Unknown conf=0.10`
 neben `PCode conf=0.72` aus demselben P1-Puls (Fuzz-Szene der
 Qualitaetsmatrix, Familie 22).
 
-**Dokumentierte Grenze**: zwei echte, zeitgleiche und frequenzgleiche
-Emitter mit einem Konfidenzunterschied von mehr als 0.30 werden zu einem
-Puls zusammengefasst.
+Die **Splitter-Bedingung** (Punkt 3, zweite Haelfte) deckt den Fall ab, in
+dem die Konfidenz nicht trennt: das Umschalt-Splatter einer FSK erzeugt im
+Max-Hold-Spektrum ein schmales Nebenprodukt am Bandrand, das mit 0.60 zu
+0.80 nur 0.20 unter dem echten Puls liegt. Weil die Bandbreite hier
+skalenfrei und eindeutig ist (ein Signal kann nicht 25 % seiner eigenen
+Bandbreite belegen und trotzdem ein zweiter Sender sein) und der Pegel um
+9.5 dB abfaellt, wird asymmetrisch entschieden: nur der schmale, schwache
+Partner faellt weg - der breite, starke bleibt in jedem Fall stehen
+(Regressionstest `twin-splitter`, Reproduktion in
+`docs/TESTSZENARIEN.md`, Familie 12).
+
+**Dokumentierte Grenze** (Konfidenz): zwei echte, zeitgleiche und
+frequenzgleiche Emitter mit einem Konfidenzunterschied von mehr als 0.30
+werden zu einem Puls zusammengefasst.
+
+**Dokumentierte Grenze** (Splitter): ein echter schmaler Sender innerhalb des
+Bandes eines zeitgleich sendenden, mindestens 6 dB staerkeren Breitbandpulses
+wird als Splatter verworfen. Ein solcher Sender ist ohne weitere Information
+nicht von Splatter zu unterscheiden: beide belegen denselben (Zeit,
+Frequenz)-Bereich, und der schwache Pegel spricht in beiden Faellen fuer ein
+Nebenprodukt.
 
 ## Entscheidungsscore, Ambiguitaet und Burst-Fusion
 

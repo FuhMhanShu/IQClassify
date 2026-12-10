@@ -843,15 +843,19 @@ void familyLowSnr(Report& rep) {
 // zeitlich sortiert, nicht ueberlappend, im Puffer, fc in [0,1), bw in
 // (0,1], Konfidenz in [0,1]. Verletzungen sind immer Programmfehler.
 void familyInvariants(Report& rep) {
-    // Mindestquote 87,5 % (7 von 8 Rauschzuegen): die Struktur-Invarianten
-    // selbst gelten ausnahmslos, aber ein bekannter Segmenter-Defekt faellt
-    // hier hinein - in rund 1 von 8 Zuegen meldet der Segmenter innerhalb
+    // Mindestquote 100 %: die Invarianten gelten ausnahmslos.
+    //
+    // Hier stand eine Zeit lang 87,5 %, weil ein echter Segmenter-Defekt
+    // hineinfiel: in rund 1 von 8 Rauschzuegen meldete der Segmenter innerhalb
     // eines FSK2-Pulses eine zweite, schmalbandige Detektion mit falscher
     // Mittelfrequenz (Szene 3: t=[9184,+1540) fc=0.0175 in einem Puls bei
-    // 0.883). Das ist ein doppelt gemeldeter Puls, kein Testartefakt; die
-    // Quote haelt den Befund sichtbar, statt ihn in einer 100-%-Forderung zu
-    // verstecken (siehe docs/TESTSZENARIEN.md, Familie `invarianten`).
-    Family& f = rep.family("invarianten", 0.875,
+    // fc=0.883, snr 9,5 dB schwacher). Behoben ist er in der Nachbearbeitung
+    // (ClassifierConfig::twinSliverFrac/twinSliverSnrDb: ein Splitter, dessen
+    // Bandbreite ein Viertel des starken Pulses nicht ueberschreitet und der
+    // mindestens 6 dB darunter liegt, ist kein eigener Sender). Die Quote
+    // steht deshalb wieder auf 100 % - und der Fall bleibt der Waechter
+    // dafuer.
+    Family& f = rep.family("invarianten", 1.0,
                            "Sortierung, Ueberlappung, Wertebereiche");
     int violations = 0;
     std::string detail;

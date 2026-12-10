@@ -1581,10 +1581,21 @@ void suppressCoTemporalTwins(std::vector<PulseResult>& results,
             const double over = 0.5 * (bwi + bwj) - cyclicFreqDist(ci, cj);
             const double bwMin = bwi < bwj ? bwi : bwj;
             if (!(over >= cfg.twinBandOverlapFrac * bwMin)) continue;
-            // Konfidenzabstand: i faellt nur weg, wenn j klar besser ist.
+            // i faellt weg, wenn es einen der beiden Zwillings-Befunde
+            // erfuellt (Begruendung und Messwerte: ClassifierConfig):
+            //   1. Konfidenzabstand - j ist klar besser,
+            //   2. Splitter-Signatur - i ist deutlich schmaler als j und
+            //      liegt deutlich unter dessen Pegel (Splatter am Bandrand).
             const double ci2 = static_cast<double>(results[i].confidence);
             const double cj2 = static_cast<double>(results[j].confidence);
-            if (!(cj2 - ci2 >= cfg.twinConfGap)) continue;
+            const bool confWins = cj2 - ci2 >= cfg.twinConfGap;
+            const bool sliver =
+                cfg.twinSliverFrac > 0.0 && cfg.twinSliverSnrDb > 0.0 &&
+                bwi <= cfg.twinSliverFrac * bwj &&
+                static_cast<double>(results[j].snrDb) -
+                        static_cast<double>(results[i].snrDb) >=
+                    cfg.twinSliverSnrDb;
+            if (!(confWins || sliver)) continue;
             drop[i] = 1;
             break;
         }
