@@ -14,6 +14,10 @@
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <limits>
+#include <iomanip>
+#include <locale>
+#include <sstream>
 #include <utility>
 #include <vector>
 
@@ -36,6 +40,76 @@ const char* toString(ModulationType t) {
         case ModulationType::BarkerCode: return "BarkerCode";
     }
     return "Unknown";
+}
+
+namespace {
+
+// Exportwerte gleich formatieren; JSON kennt weder NaN noch Infinity.
+void writePulseNumber(std::ostream& out, double value, bool json) {
+    if (std::isfinite(value)) out << value;
+    else if (json) out << "null";
+}
+
+void writePulseFields(std::ostream& out, const PulseResult& pulse, bool json) {
+    const auto key = [&](const char* name) {
+        if (json) out << '"' << name << "\":";
+    };
+    const auto number = [&](const char* name, double value) {
+        out << ','; key(name); writePulseNumber(out, value, json);
+    };
+    const auto flag = [&](const char* name, bool value) {
+        out << ','; key(name); out << (value ? "true" : "false");
+    };
+    if (json) out << '{';
+    key("startSample"); out << pulse.startSampleFine;
+    out << ','; key("numSamples"); out << pulse.numSamplesFine;
+    out << ','; key("modulation");
+    if (json) out << '"';
+    out << toString(pulse.modulation);
+    if (json) out << '"';
+    number("centerFreqNorm", pulse.centerFreqRefined);
+    number("bandwidthNorm", static_cast<double>(pulse.bandwidthNorm));
+    number("snrDb", static_cast<double>(pulse.snrDb));
+    number("confidence", static_cast<double>(pulse.confidence));
+    number("confidenceRaw", static_cast<double>(pulse.confidenceRaw));
+    flag("ambiguous", pulse.ambiguous);
+    flag("weakSignalDetection", pulse.weakSignalDetection);
+    flag("truncated", pulse.truncated);
+    flag("correctionDrift", pulse.correctionDrift);
+    flag("correctionEcho", pulse.correctionEcho);
+    flag("correctionImageReject", pulse.correctionImageReject);
+    flag("correctionFading", pulse.correctionFading);
+    out << ','; key("burstIndex"); out << pulse.burstIndex;
+    out << ','; key("burstCount"); out << pulse.burstCount;
+    if (json) out << '}';
+}
+
+} // namespace
+
+std::string pulsesToJson(const std::vector<PulseResult>& pulses) {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setprecision(std::numeric_limits<double>::max_digits10) << '[';
+    for (std::size_t i = 0; i < pulses.size(); ++i) {
+        if (i != 0) out << ',';
+        writePulseFields(out, pulses[i], true);
+    }
+    out << ']';
+    return out.str();
+}
+
+std::string pulsesToCsv(const std::vector<PulseResult>& pulses) {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::setprecision(std::numeric_limits<double>::max_digits10)
+        << "startSample,numSamples,modulation,centerFreqNorm,bandwidthNorm,snrDb,"
+           "confidence,confidenceRaw,ambiguous,weakSignalDetection,truncated,"
+           "correctionDrift,correctionEcho,correctionImageReject,correctionFading,burstIndex,burstCount\n";
+    for (const auto& pulse : pulses) {
+        writePulseFields(out, pulse, false);
+        out << '\n';
+    }
+    return out.str();
 }
 
 const char* toString(CoarseClass c) {
@@ -140,7 +214,6 @@ using detail::estimateSymbolsRobust;
 using detail::eyeOffset;
 using detail::mfSymbols;
 using detail::rsFromCyclic;
-using detail::rsLineFull;
 using detail::sanitizeSlice;
 
 // --------------------------------------------------------------------------
@@ -743,6 +816,131 @@ int barkerMatchSlice(const std::vector<cd>& y, const Features& f,
         return bestLen;
     }
     return 0;
+}
+
+// Wiederholte Barker-Folgen lassen sich bei niedrigem SNR kohaerent
+// ueber mehrere Perioden integrieren. Die Periodensuche ist phaseninvariant;
+// der Resttraeger wird anschliessend aus der quadrierten IQ-Folge gewonnen.
+int barkerCoherentMatch(const std::vector<cd>& y, const ClassifierConfig& cfg,
+                        int* repeats, double* spsOut, double* residualOut,
+                        double* phaseOut) {
+    if (y.size() < 512 || detail::cyclicCoherence(y, 2, 1) < cfg.tCyc2)
+        return 0;
+    const std::size_t n = y.size();
+    const std::size_t nf = detail::pow2ceil(2 * n);
+    std::vector<cd> fft(nf, cd{});
+    std::vector<double> energy(n + 1, 0.0);
+    for (std::size_t i = 0; i < n; ++i) {
+        fft[i] = y[i];
+        energy[i + 1] = energy[i] + std::norm(y[i]);
+    }
+    detail::fftInPlace(fft, false);
+    for (cd& value : fft) value = cd(std::norm(value), 0.0);
+    detail::fftInPlace(fft, true);
+    const std::size_t lastLag = std::min<std::size_t>(n / 3, 1664);
+    std::vector<double> ac(lastLag + 1, 0.0);
+    for (std::size_t lag = 1; lag <= lastLag; ++lag) {
+        const double denominator = std::sqrt(energy[n - lag] *
+                                           (energy[n] - energy[lag]));
+        if (denominator > 0.0) ac[lag] = std::abs(fft[lag]) / denominator;
+    }
+    std::vector<std::size_t> peaks;
+    for (std::size_t lag = 14; lag < lastLag; ++lag)
+        if (ac[lag] >= 0.5 && ac[lag] >= ac[lag - 1] &&
+            ac[lag] > ac[lag + 1]) peaks.push_back(lag);
+    std::stable_sort(peaks.begin(), peaks.end(), [&](std::size_t a, std::size_t b) {
+        return ac[a] > ac[b];
+    });
+    if (peaks.empty()) return 0;
+    if (peaks.size() > 8) peaks.resize(8);
+
+    // Frequenz & Phase des zweiten Moments (BPSK hat eine eindeutige
+    // Linie modulo halber Abtastrate). Band ist bereits Basisband.
+    std::fill(fft.begin(), fft.end(), cd{});
+    for (std::size_t i = 0; i < n; ++i) fft[i] = y[i] * y[i];
+    detail::fftInPlace(fft, false);
+    const auto peakIterator = std::max_element(fft.begin(), fft.end(),
+        [](const cd& a, const cd& b) { return std::norm(a) < std::norm(b); });
+    const auto peak = static_cast<std::size_t>(peakIterator - fft.begin());
+    const double a = std::norm(fft[(peak + nf - 1) % nf]);
+    const double b = std::norm(fft[peak]);
+    const double c = std::norm(fft[(peak + 1) % nf]);
+    const double d = a - 2.0 * b + c;
+    const double delta = d < 0.0 ? 0.5 * (a - c) / d : 0.0;
+    double frequency = (static_cast<double>(peak) + delta) / static_cast<double>(nf);
+    if (frequency > 0.5) frequency -= 1.0;
+    frequency *= 0.5;
+    std::vector<cd> prefix(n + 1, cd{});
+    for (std::size_t i = 0; i < n; ++i)
+        prefix[i + 1] = prefix[i] + y[i] * std::polar(1.0,
+            -2.0 * kPi * frequency * static_cast<double>(i));
+
+    static const int code7[] = {1,1,1,-1,-1,1,-1};
+    static const int code11[] = {1,1,1,-1,-1,-1,1,-1,-1,1,-1};
+    static const int code13[] = {1,1,1,1,1,-1,-1,1,1,-1,1,-1,1};
+    const int* codes[] = {code7, code11, code13};
+    const int lengths[] = {7, 11, 13};
+    double best = 0.0, bestSps = 0.0, bestPhase = 0.0;
+    int bestLen = 0, bestReps = 0;
+    for (const std::size_t period : peaks) {
+        for (int type = 0; type < 3; ++type) {
+            const int length = lengths[type];
+            if (length < cfg.tBarkerMinLen) continue;
+            const double nominal = static_cast<double>(period) / length;
+            if (nominal < 2.0 || nominal > 128.0) continue;
+            // Kleine Rateabweichung bei fraktionalem Symboltakt.
+            for (double shift : {-0.25, 0.0, 0.25}) {
+                const double sps = nominal + shift / length;
+                for (int phase = 0; phase < 8; ++phase) {
+                    const double offset = sps * static_cast<double>(phase) / 8.0;
+                    std::vector<cd> folded(static_cast<std::size_t>(length), cd{});
+                    double sum = 0.0;
+                    int count = 0;
+                    for (double t = offset; t + 0.3 * sps < static_cast<double>(n);
+                         t += sps) {
+                        if (t < 0.3 * sps) { ++count; continue; }
+                        const auto lo = static_cast<std::size_t>(std::ceil(t - 0.3 * sps));
+                        const auto hi = static_cast<std::size_t>(std::floor(t + 0.3 * sps)) + 1;
+                        if (hi <= lo || hi > n) { ++count; continue; }
+                        const cd symbol = (prefix[hi] - prefix[lo]) /
+                                          static_cast<double>(hi - lo);
+                        folded[static_cast<std::size_t>(count % length)] += symbol;
+                        sum += std::abs(symbol);
+                        ++count;
+                    }
+                    if (count < 3 * length || !(sum > 0.0)) continue;
+                    for (int rotation = 0; rotation < length; ++rotation) {
+                        cd correlation{};
+                        for (int chip = 0; chip < length; ++chip)
+                            correlation += folded[static_cast<std::size_t>(chip)] *
+                                static_cast<double>(codes[type][(chip + rotation) % length]);
+                        const double score = std::abs(correlation) / sum;
+                        // Barker-13 can match a decimated copy at an
+                        // integer multiple of the period. Prefer the
+                        // smallest supported chip interval; compare
+                        // scores only within the same rate neighborhood.
+                        if (score >= 0.85 && (bestLen == 0 ||
+                            sps < bestSps * 0.98 ||
+                            (sps <= bestSps * 1.02 && score > best))) {
+                            best = score;
+                            bestLen = length;
+                            bestReps = count / length;
+                            bestSps = sps;
+                            bestPhase = std::arg(correlation);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Normalisierte kohärente Korrelation: >= 0.85 und mindestens drei
+    // Wiederholungen, zusaetzlich zur Perioden- und BPSK-Evidenz.
+    if (best < 0.85) return 0;
+    if (repeats) *repeats = bestReps;
+    if (spsOut) *spsOut = bestSps;
+    if (residualOut) *residualOut = frequency;
+    if (phaseOut) *phaseOut = bestPhase;
+    return bestLen;
 }
 
 // --------------------------------------------------------------------------
@@ -1670,6 +1868,8 @@ void fuseBursts(std::vector<PulseResult>& results,
     }
     // Evidenz je Gruppe und Klasse aufsummieren (deterministische Ordnung).
     const int nTypes = static_cast<int>(ModulationType::BarkerCode) + 1;
+    std::vector<std::vector<std::size_t>> members(firstOf.size());
+    for (std::size_t i = 0; i < n; ++i) members[groupOf[i]].push_back(i);
     std::vector<std::vector<double>> votes(firstOf.size());
     std::vector<std::vector<int>> counts(firstOf.size());
     for (std::size_t g = 0; g < firstOf.size(); ++g) {
@@ -1707,11 +1907,8 @@ void fuseBursts(std::vector<PulseResult>& results,
         }
         if (bestT < 0 || total <= 0.0) continue;
         const double share = bestV / total;
-        std::size_t cnt = 0;
-        for (std::size_t i = 0; i < n; ++i)
-            if (groupOf[i] == g) ++cnt;
-        for (std::size_t i = 0; i < n; ++i) {
-            if (groupOf[i] != g) continue;
+        const std::size_t cnt = members[g].size();
+        for (std::size_t i : members[g]) {
             results[i].burstIndex = g;
             results[i].burstCount = cnt;
             results[i].burstModulation =
@@ -1783,8 +1980,443 @@ std::vector<PulseResult> ModulationClassifier::classify(
     // sondern in processSlice auf dem extrahierten Basisband-Slice (dort
     // verliert der Anti-Image-Filter kein Nutzsignal, weil der Slice schmal
     // ist, und die Banddetektion bleibt ratenunabhaengig).
-    if (cfg_.channelize) return classifyChannelized(cfg_, iq, n);
-    return classifyLegacy(cfg_, iq, n);
+    auto results = cfg_.channelize ? classifyChannelized(cfg_, iq, n)
+                                   : classifyLegacy(cfg_, iq, n);
+    if (cfg_.weakSignalSearch) {
+        recoverWeakSignals(iq, n, results);
+        // Die Nachsuche kann neue Mitglieder einer Burst-Gruppe finden.
+        finalizeResults(results, cfg_);
+    }
+    return results;
+}
+
+std::vector<BurstParams> ModulationClassifier::analyzeBursts(
+    const std::vector<PulseResult>& pulses) const {
+    // Gleiche Gruppenbildung wie in classify, auch wenn burstFuse aus ist.
+    auto sorted = pulses;
+    sorted.erase(std::remove_if(sorted.begin(), sorted.end(),
+        [](const PulseResult& pulse) {
+            return pulse.numSamplesFine == 0 || !std::isfinite(pulse.centerFreqRefined) ||
+                !std::isfinite(pulse.bandwidthNorm) ||
+                pulse.centerFreqRefined < 0.0 || pulse.centerFreqRefined >= 1.0 ||
+                pulse.bandwidthNorm < 0.0f || pulse.bandwidthNorm > 1.0f ||
+                pulse.numSamplesFine > std::numeric_limits<std::size_t>::max() -
+                    pulse.startSampleFine;
+        }), sorted.end());
+    for (auto& pulse : sorted) {
+        pulse.burstIndex = 0;
+        if (static_cast<unsigned>(pulse.modulation) >
+            static_cast<unsigned>(ModulationType::BarkerCode))
+            pulse.modulation = ModulationType::Unknown;
+        if (!std::isfinite(pulse.confidence)) pulse.confidence = 0.0f;
+    }
+    std::stable_sort(sorted.begin(), sorted.end(), pulseOrderLess);
+    fuseBursts(sorted, cfg_);
+    std::vector<std::vector<const PulseResult*>> groups;
+    for (const auto& pulse : sorted) {
+        if (pulse.burstIndex >= groups.size()) groups.resize(pulse.burstIndex + 1);
+        groups[pulse.burstIndex].push_back(&pulse);
+    }
+    std::vector<BurstParams> output;
+    for (std::size_t index = 0; index < groups.size(); ++index) {
+        const auto& group = groups[index];
+        if (group.empty()) continue;
+        BurstParams burst;
+        burst.burstIndex = index;
+        burst.pulseCount = group.size();
+        burst.firstSample = group.front()->startSampleFine;
+        std::size_t unionEnd = burst.firstSample;
+        std::size_t previousStart = burst.firstSample;
+        double occupied = 0.0, sumWidth = 0.0, sumPri = 0.0;
+        bool disjoint = true;
+        for (const auto* pulse : group) {
+            const auto start = pulse->startSampleFine;
+            const auto end = start + pulse->numSamplesFine;
+            if (pulse != group.front()) {
+                burst.priSamples.push_back(start - previousStart);
+                sumPri += static_cast<double>(start - previousStart);
+                if (start < unionEnd) disjoint = false;
+            }
+            if (end > unionEnd) {
+                occupied += static_cast<double>(end - std::max(start, unionEnd));
+                unionEnd = end;
+            }
+            sumWidth += static_cast<double>(pulse->numSamplesFine);
+            previousStart = start;
+            burst.incomplete = burst.incomplete || pulse->truncated;
+        }
+        burst.lastSampleExclusive = unionEnd;
+        burst.meanWidthSamples = sumWidth / static_cast<double>(group.size());
+        burst.dutyCycle = occupied / static_cast<double>(unionEnd - burst.firstSample);
+        burst.priValid = !burst.incomplete && disjoint && !burst.priSamples.empty();
+        if (burst.priValid) {
+            burst.meanPriSamples = sumPri / static_cast<double>(burst.priSamples.size());
+            burst.prfNorm = 1.0 / burst.meanPriSamples;
+            std::vector<double> intervals;
+            double squared = 0.0;
+            for (std::size_t interval : burst.priSamples) {
+                const double value = static_cast<double>(interval);
+                intervals.push_back(value);
+                const double delta = value - burst.meanPriSamples;
+                squared += delta * delta;
+            }
+            burst.medianPriSamples = detail::medianOf(intervals);
+            burst.minPriSamples = *std::min_element(intervals.begin(), intervals.end());
+            burst.maxPriSamples = *std::max_element(intervals.begin(), intervals.end());
+            burst.priJitterSamples = std::sqrt(squared / static_cast<double>(intervals.size()));
+        }
+        output.push_back(std::move(burst));
+    }
+    return output;
+}
+
+// Suche ueber das gesamte zyklische Spektrum: 4 unabhaengige Hann-FFTs
+// pro Zeitkachel, Integration ueber acht benachbarte Bins. Anders als
+// Max-Hold unterdrueckt die Mittelung einzelne Rauschspitzen. Zwei
+// aufeinanderfolgende Kacheln sind Pflicht (Falschalarm-Schutz).
+void ModulationClassifier::recoverWeakSignals(
+    const cd* iq, std::size_t n, std::vector<PulseResult>& results) const {
+    constexpr std::size_t fftSize = 256;
+    constexpr std::size_t frames = 4;
+    constexpr std::size_t tileSize = fftSize * frames;
+    constexpr long integrationBins = 8;
+    constexpr double threshold = 2.8;
+    if (n < 2 * tileSize) return;
+
+    struct Track {
+        std::size_t start, end, tiles;
+        Band band;
+        std::vector<double> power;
+    };
+    std::vector<Track> tracks;
+    std::vector<double> backgroundPower(fftSize, 0.0);
+    std::vector<double> hann(fftSize);
+    for (std::size_t i = 0; i < fftSize; ++i)
+        hann[i] = 0.5 - 0.5 * std::cos(2.0 * kPi *
+                       static_cast<double>(i) / static_cast<double>(fftSize));
+    const BandExtractor extractor(cfg_);
+    const auto overlap = [](const Band& a, const Band& b) {
+        for (long shift : {-256L, 0L, 256L})
+            if (std::min(a.hi, b.hi + shift) >
+                std::max(a.lo, b.lo + shift)) return true;
+        return false;
+    };
+    const auto finish = [&](const Track& track) {
+        if (track.tiles < 2 || track.end - track.start < cfg_.minPulseLen)
+            return;
+        // Bestehende Detektionen haben feinere spektrale und zeitliche
+        // Aufloesung. Nicht erneut klassifizieren, aber getrennte Baender
+        // im selben Zeitfenster weiterhin zulassen.
+        const double center = wrap01(0.5 * static_cast<double>(
+            track.band.lo + track.band.hi) / static_cast<double>(fftSize));
+        const double width = static_cast<double>(track.band.width()) /
+                             static_cast<double>(fftSize);
+        for (const PulseResult& existing : results) {
+            if (existing.startSample < track.end &&
+                track.start < existing.startSample + existing.numSamples &&
+                cyclicFreqDist(center, existing.centerFreqRefined) <
+                    0.5 * std::max(width, static_cast<double>(
+                                                    existing.bandwidthNorm)))
+                return;
+        }
+        std::vector<double> psd(fftSize);
+        for (std::size_t i = 0; i < fftSize; ++i)
+            psd[i] = detail::db10(track.power[i] /
+                                  static_cast<double>(track.tiles));
+        double snr = 0.0, flatness = 0.0;
+        estimateSnrFlat(psd, track.band, cfg_, {track.band}, &snr, &flatness);
+        auto slice = extractor.extract(iq, track.start, track.end,
+                                        track.band, fftSize);
+        sanitizeSlice(slice.y);
+        double maximum = 0.0;
+        for (const cd& value : slice.y) maximum = std::max(maximum, std::abs(value));
+        if (maximum > 1e100)
+            for (cd& value : slice.y) value /= maximum;
+        // Ein schmaler Traeger konzentriert seine Leistung ueber die
+        // gesamte Beobachtung in wenigen FFT-Bins. Auf dem groben 256er-
+        // Raster kann er wie BPSK aussehen, weil dessen Maske viel
+        // Rauschen einschliesst. Nur eine spektral isolierte Linie mit
+        // mindestens 80 % des Rauschboden-bereinigten Bandinhalts gilt
+        // hier als CW-Evidenz; keine Ableitung aus einer Einzelspitze.
+        std::vector<PulseResult> candidates;
+        const std::size_t length = track.end - track.start;
+        const std::size_t fineFft = detail::pow2ceil(length);
+        std::vector<cd> spectrum(fineFft, cd{});
+        for (std::size_t i = 0; i < length; ++i) {
+            const cd value = slice.y[i];
+            if (std::isfinite(value.real()) && std::isfinite(value.imag()) &&
+                std::abs(value) < 1e100)
+                spectrum[i] = value * (0.5 - 0.5 * std::cos(
+                    2.0 * kPi * static_cast<double>(i) / static_cast<double>(length)));
+        }
+        detail::fftInPlace(spectrum, false);
+        const std::size_t halfBand = std::min(fineFft / 2 - 1,
+            static_cast<std::size_t>(0.5 * width * static_cast<double>(fineFft)));
+        std::vector<double> inBand;
+        std::size_t peak = 0;
+        double peakPower = 0.0, sumPower = 0.0;
+        const long fineN = static_cast<long>(fineFft);
+        for (long j = -static_cast<long>(halfBand); j <= static_cast<long>(halfBand); ++j) {
+            const auto bin = static_cast<std::size_t>((j + fineN) % fineN);
+            const double p = std::norm(spectrum[bin]);
+            inBand.push_back(p);
+            sumPower += p;
+            if (p > peakPower) { peakPower = p; peak = bin; }
+        }
+        const double binNoise = detail::medianOf(inBand) / std::log(2.0);
+        const double excess = sumPower - binNoise * static_cast<double>(inBand.size());
+        double linePower = 0.0;
+        for (long j = -3; j <= 3; ++j) {
+            const auto bin = static_cast<std::size_t>(
+                (static_cast<long>(peak) + j + fineN) % fineN);
+            linePower += std::max(0.0, std::norm(spectrum[bin]) - binNoise);
+        }
+        const bool coherentTone = excess > 0.0 && peakPower > 50.0 * binNoise &&
+            linePower / excess >= 0.80;
+        if (coherentTone) {
+            PulseResult tone;
+            tone.startSample = tone.startSampleFine = track.start;
+            tone.numSamples = tone.numSamplesFine = length;
+            // Parabolischer Sub-Bin-Fit auf der logarithmischen PSD.
+            const double a = std::log(std::max(1e-300, std::norm(spectrum[(peak + fineFft - 1) % fineFft])));
+            const double b = std::log(std::max(1e-300, peakPower));
+            const double c = std::log(std::max(1e-300, std::norm(spectrum[(peak + 1) % fineFft])));
+            const double denom = a - 2.0 * b + c;
+            const double offset = denom < 0.0 ? std::max(-0.5, std::min(0.5,
+                0.5 * (a - c) / denom)) : 0.0;
+            tone.centerFreqRefined = wrap01(slice.fc +
+                (static_cast<double>(peak) + offset) / static_cast<double>(fineFft));
+            tone.centerFreqNorm = static_cast<float>(tone.centerFreqRefined);
+            // Bandbreite der Suchmaske statt unrealistisch kleiner
+            // Bandbreitenschaetzung aus einem einzigen FFT-Bin.
+            tone.bandwidthNorm = static_cast<float>(std::min(1.0, slice.bw));
+            tone.snrDb = static_cast<float>(snr);
+            tone.coarse = CoarseClass::Tone;
+            tone.modulation = ModulationType::Unmodulated;
+            tone.confidence = tone.confidenceRaw = 0.9f;
+            tone.bandBins = static_cast<std::size_t>(track.band.width());
+            candidates.push_back(tone);
+        }
+        if (!coherentTone)
+            processSlice(cfg_, slice.y, track.start, slice.fc, slice.bw,
+                     static_cast<std::size_t>(track.band.width()), snr,
+                     flatness, psd, track.band, fftSize, 1, candidates);
+        if (candidates.empty()) {
+            PulseResult unknown;
+            unknown.startSample = unknown.startSampleFine = track.start;
+            unknown.numSamples = unknown.numSamplesFine = track.end - track.start;
+            unknown.centerFreqRefined = center;
+            unknown.centerFreqNorm = static_cast<float>(center);
+            unknown.bandwidthNorm = static_cast<float>(std::min(1.0, slice.bw));
+            unknown.snrDb = static_cast<float>(snr);
+            unknown.bandBins = static_cast<std::size_t>(track.band.width());
+            candidates.push_back(unknown);
+        }
+        // Zweite zyklische Ordnung ueber lange, rauscharme Basisband-
+        // Slices: BPSK/Barker bleibt auch dann nichtzirkulaer, wenn die
+        // Huellkurvenstatistik wegen Rauschen OFDM suggeriert. Zwei
+        // unabhaengige Halbfenster muessen die Evidenz bestaetigen.
+        bool phaseEvidence = false;
+        if (!coherentTone && slice.y.size() >= 2048) {
+            const double whole = detail::cyclicCoherence(slice.y, 2, 1);
+            if (whole >= cfg_.tCyc2) {
+                const auto middle = slice.y.begin() +
+                    static_cast<std::ptrdiff_t>(slice.y.size() / 2);
+                const std::vector<cd> left(slice.y.begin(), middle);
+                const std::vector<cd> right(middle, slice.y.end());
+                phaseEvidence = detail::cyclicCoherence(left, 2, 1) >= 0.45 &&
+                    detail::cyclicCoherence(right, 2, 1) >= 0.45;
+                if (phaseEvidence) {
+                    // Eine starke Linie im Quadrat muss zur Pulsmitte
+                    // gehoeren, nicht zum Rand/ausserbandigen DC-Stoerer.
+                    std::vector<cd> squared(fineFft, cd{});
+                    for (std::size_t k = 0; k < slice.y.size(); ++k)
+                        squared[k] = slice.y[k] * slice.y[k];
+                    detail::fftInPlace(squared, false);
+                    const auto peakIt = std::max_element(squared.begin(), squared.end(),
+                        [](const cd& a, const cd& b) { return std::norm(a) < std::norm(b); });
+                    const double frequency = static_cast<double>(peakIt - squared.begin()) /
+                                             static_cast<double>(fineFft);
+                    const double residual = 0.5 * (frequency > 0.5 ? frequency - 1.0 : frequency);
+                    phaseEvidence = std::abs(residual) < 0.25 * width;
+                }
+            }
+        }
+        // Sub-Bin-Schwerpunkt aus dem Leistungsueberschuss statt aus
+        // dem stationaeren Untergrund (insbesondere DC und farbiges
+        // Rauschen ziehen sonst die Mittenfrequenz zum Stoerer).
+        double excessMass = 0.0, moment = 0.0;
+        for (long bin = track.band.lo; bin < track.band.hi; ++bin) {
+            const auto wrapped = static_cast<std::size_t>(bin % static_cast<long>(fftSize));
+            const double excessPower = std::max(0.0, track.power[wrapped] /
+                static_cast<double>(track.tiles) - backgroundPower[wrapped]);
+            moment += static_cast<double>(bin - track.band.lo) * excessPower;
+            excessMass += excessPower;
+        }
+        for (auto& pulse : candidates) {
+            if (!coherentTone && excessMass > 0.0)
+                pulse.centerFreqRefined = wrap01((static_cast<double>(track.band.lo) +
+                    moment / excessMass) / static_cast<double>(fftSize));
+            // FSK benoetigt messbar getrennte Toene, nicht bloss mehrere
+            // Moden der verrauschten Momentanfrequenz. Ein QPSK-Puls mit
+            // DC-Stoerer hatte hier nur 2.43 dB Trennschaerfe.
+            if (pulse.modulation == ModulationType::FSK2) {
+                const auto params = analyzeParameters(iq, n, pulse);
+                if (!params.fsk.valid || params.fsk.separationDb < 6.0) {
+                    pulse.modulation = ModulationType::Unknown;
+                    pulse.coarse = CoarseClass::Unknown;
+                    pulse.confidence = 0.0f;
+                }
+            }
+            // Der empfindliche Suchpfad liefert keine CW-Klasse allein
+            // aufgrund kurzer, verrauschter Momentanfrequenz-Laeufe.
+            if ((!coherentTone && pulse.modulation == ModulationType::Unmodulated) ||
+                (!phaseEvidence && pulse.modulation == ModulationType::BPSK)) {
+                pulse.modulation = ModulationType::Unknown;
+                pulse.coarse = CoarseClass::Unknown;
+                pulse.confidence = 0.0f;
+            }
+            if (phaseEvidence && pulse.modulation != ModulationType::BarkerCode) {
+                pulse.modulation = ModulationType::BPSK;
+                pulse.coarse = CoarseClass::PhaseModulated;
+                // Defensiver ordinaler Score, kein Wahrscheinlichkeitswert.
+                pulse.confidence = 0.6f;
+                const auto barker = analyzeBarker(iq, n, [&] {
+                    auto candidate = pulse;
+                    candidate.modulation = ModulationType::BarkerCode;
+                    return candidate;
+                }());
+                if (barker.valid) pulse.modulation = ModulationType::BarkerCode;
+            }
+            pulse.weakSignalDetection = true;
+            pulse.truncated = track.start == 0 || n - track.end < tileSize;
+            pulse.ambiguous = true; // unabhaengig vom ordinalen Klassenscore
+            results.push_back(std::move(pulse));
+        }
+    };
+    std::vector<cd> fft(fftSize);
+    const std::size_t tileCount = n / tileSize;
+    // Zeitlicher Referenzpegel je Frequenzband: stationaeres farbiges
+    // Rauschen und Dauerstoerer sollen nicht als Pulse erscheinen. Der
+    // Speicheraufwand betraegt 256 Doubles pro 1024 Eingangssamples.
+    std::vector<std::vector<double>> tilePower(tileCount,
+                                               std::vector<double>(fftSize));
+    for (std::size_t tile = 0; tile < tileCount; ++tile) {
+        const auto start = tile * tileSize;
+        auto& power = tilePower[tile];
+        for (std::size_t frame = 0; frame < frames; ++frame) {
+            for (std::size_t i = 0; i < fftSize; ++i) {
+                const cd sample = iq[start + frame * fftSize + i];
+                fft[i] = std::isfinite(sample.real()) &&
+                         std::isfinite(sample.imag()) &&
+                         std::abs(sample) < 1e100 ? sample * hann[i] : cd{};
+            }
+            detail::fftInPlace(fft, false);
+            for (std::size_t i = 0; i < fftSize; ++i)
+                power[i] += std::norm(fft[i]) / static_cast<double>(frames);
+        }
+    }
+    std::vector<double> localFloor(fftSize / 4, 0.0);
+    if (tileCount >= 4) {
+        std::vector<double> history(tileCount);
+        for (std::size_t bin = 0; bin < fftSize; ++bin) {
+            for (std::size_t tile = 0; tile < tileCount; ++tile)
+                history[tile] = tilePower[tile][bin];
+            const auto quantile = history.begin() +
+                static_cast<std::ptrdiff_t>(tileCount / 5);
+            std::nth_element(history.begin(), quantile, history.end());
+            backgroundPower[bin] = *quantile / 0.58;
+        }
+        for (std::size_t bin = 0; bin < fftSize; bin += 4) {
+            for (std::size_t tile = 0; tile < tileCount; ++tile) {
+                double sum = 0.0;
+                for (std::size_t k = 0; k < static_cast<std::size_t>(integrationBins); ++k)
+                    sum += tilePower[tile][(bin + k) % fftSize];
+                history[tile] = sum / static_cast<double>(integrationBins);
+            }
+            const auto quantile = history.begin() +
+                static_cast<std::ptrdiff_t>(tileCount / 5);
+            std::nth_element(history.begin(), quantile, history.end());
+            localFloor[bin / 4] = *quantile / 0.8;
+        }
+    }
+    std::vector<double> prefix(2 * fftSize + 1);
+    for (std::size_t tile = 0; tile < tileCount; ++tile) {
+        const auto start = tile * tileSize;
+        const auto& power = tilePower[tile];
+        // Median der Gamma(4)-verteilten Welch-Binleistung / 0.918:
+        // robust gegen schmale starke Fremdsignale. Nur deutlich ueber
+        // dem Breitbandboden liegende lokale Referenzen verwenden,
+        // damit AWGN-Suchschwellen nicht durch Quantilstreuung schwanken.
+        const double noise = detail::medianOf(power) / 0.918;
+        std::vector<bool> active(fftSize, false);
+        if (noise > 1e-30 && std::isfinite(noise)) {
+            prefix[0] = 0.0;
+            for (std::size_t i = 0; i < 2 * fftSize; ++i)
+                prefix[i + 1] = prefix[i] + power[i % fftSize];
+            for (std::size_t i = 0; i < fftSize; i += 4) {
+                const auto end = i + static_cast<std::size_t>(integrationBins);
+                const double reference = localFloor[i / 4] > 1.5 * noise ?
+                                         localFloor[i / 4] : noise;
+                if (prefix[end] - prefix[i] >
+                    threshold * reference * static_cast<double>(integrationBins))
+                    for (std::size_t j = i; j < end; ++j)
+                        active[j % fftSize] = true;
+            }
+        }
+        // Laeufe am stillen Bin beginnen: auch ein ueber DC / Nyquist
+        // laufendes Band wird als ein zyklisches Intervall behandelt.
+        std::vector<Band> bands;
+        const auto quiet = std::find(active.begin(), active.end(), false);
+        if (quiet != active.end()) {
+            const long base = static_cast<long>(quiet - active.begin());
+            for (long i = base; i < base + static_cast<long>(fftSize);) {
+                if (!active[static_cast<std::size_t>(i) % fftSize]) {
+                    ++i;
+                    continue;
+                }
+                const long lo = i++;
+                while (i < base + static_cast<long>(fftSize) &&
+                       active[static_cast<std::size_t>(i) % fftSize]) ++i;
+                const long shift = lo >= static_cast<long>(fftSize) ?
+                    static_cast<long>(fftSize) : 0;
+                bands.push_back({lo - shift, i - shift});
+            }
+        }
+        std::vector<Track> next;
+        for (Band band : bands) {
+            auto match = std::find_if(tracks.begin(), tracks.end(),
+                [&](const Track& t) { return overlap(t.band, band); });
+            if (match == tracks.end()) {
+                next.push_back({start, start + tileSize, 1, band, power});
+                continue;
+            }
+            // Beide Intervalle in dieselbe zyklische Darstellung bringen.
+            const long delta = (match->band.lo + match->band.hi -
+                                band.lo - band.hi) / 2;
+            if (delta > 128) { band.lo += 256; band.hi += 256; }
+            if (delta < -128) { band.lo -= 256; band.hi -= 256; }
+            match->band.lo = std::min(match->band.lo, band.lo);
+            match->band.hi = std::max(match->band.hi, band.hi);
+            if (match->band.width() > static_cast<long>(fftSize))
+                match->band.hi = match->band.lo + static_cast<long>(fftSize);
+            while (match->band.lo < 0) {
+                match->band.lo += 256; match->band.hi += 256;
+            }
+            while (match->band.lo >= 256) {
+                match->band.lo -= 256; match->band.hi -= 256;
+            }
+            match->end = start + tileSize;
+            ++match->tiles;
+            for (std::size_t i = 0; i < fftSize; ++i)
+                match->power[i] += power[i];
+            next.push_back(std::move(*match));
+            tracks.erase(match);
+        }
+        for (const Track& track : tracks) finish(track);
+        tracks = std::move(next);
+    }
+    for (const Track& track : tracks) finish(track);
 }
 
 std::vector<PulseResult> ModulationClassifier::classifyChannelized(
@@ -1995,6 +2627,7 @@ void ModulationClassifier::processSlice(
         bool corrDrift = false;
         bool corrEcho = false;
         bool corrImage = imgRej;
+        bool corrFading = false;
         // Rueckfall Autofokus (siehe ClassifierConfig::driftEqualize):
         // Ein Traeger mit linearer Frequenzrampe (Oszillatoreinschwingen,
         // Doppler-Rate) bricht die PSK-Entscheidung, weil der Empfaenger
@@ -2061,6 +2694,7 @@ void ModulationClassifier::processSlice(
                             ys.swap(fixed);
                             f = f2;
                             res = res2;
+                            coarse = coarse2;
                             corrDrift = true;
                             corrImage = imgRej2;
                         }
@@ -2107,9 +2741,65 @@ void ModulationClassifier::processSlice(
                         ys.swap(eq);
                         f = f2;
                         res = res2;
+                        coarse = coarse2;
                         corrEcho = true;
                         corrImage = imgRej2;
                         break;
+                    }
+                }
+            }
+        }
+        // Optionaler langsamer AGC-Rueckfall. Lokale Leistung ueber
+        // mehrere Symbole mitteln, tiefe Nullstellen nicht beliebig
+        // verstaerken. Nur bestaetigte zyklische PSK-Evidenz und ein
+        // messbarer Rueckgang der Huellkurven-CV rechtfertigen den Eingriff.
+        if (cfgA.adaptiveFading && len >= 1024 &&
+            (res.first == ModulationType::Unknown ||
+             res.first == ModulationType::OFDM ||
+             res.first == ModulationType::QAM16 ||
+             res.first == ModulationType::QAM64 ||
+             res.first == ModulationType::QAM256)) {
+            const auto cp = detail::cpAutocorrPeak(ys, cfgA);
+            if (!detail::cpHalfConsistency(ys, cfgA, cp.rho, cp.tau)) {
+                std::vector<double> prefix(len + 1, 0.0);
+                for (std::size_t k = 0; k < len; ++k)
+                    prefix[k + 1] = prefix[k] + std::norm(ys[k]);
+                const double mean = prefix.back() / static_cast<double>(len);
+                const std::size_t half = std::max<std::size_t>(32, len / 48);
+                std::vector<cd> equalized(len);
+                for (std::size_t k = 0; k < len; ++k) {
+                    const auto lo = k > half ? k - half : 0;
+                    const auto hi = k + std::min(half + 1, len - k);
+                    const double local = (prefix[hi] - prefix[lo]) /
+                                         static_cast<double>(hi - lo);
+                    equalized[k] = ys[k] / std::sqrt(std::max(
+                        1e-30, std::max(mean * 0.2, local)));
+                }
+                const double oldQ2 = detail::cyclicCoherence(ys, 2, 1);
+                const double oldQ4 = detail::cyclicCoherence(ys, 4, 1);
+                const double newQ2 = detail::cyclicCoherence(equalized, 2, 1);
+                const double newQ4 = detail::cyclicCoherence(equalized, 4, 1);
+                const bool bpskEvidence = newQ2 >= cfgA.tCyc2 &&
+                    oldQ2 >= cfgA.tCyc2;
+                const bool qpskEvidence = newQ4 >= cfgA.tCyc4 &&
+                    oldQ4 >= cfgA.tCyc4 && newQ2 < cfgA.tCyc2Low;
+                if (bpskEvidence || qpskEvidence) {
+                    Features fixed = extractFeatures(equalized, 0.0, bwFeat,
+                        bandBinsFeat, snrDb, flatDb, cfgA);
+                    bool rejected = false;
+                    const auto estimate = classifyPhase(fixed, cfgA, equalized, &rejected);
+                    const bool classVerified =
+                        (bpskEvidence && (estimate.first == ModulationType::BPSK ||
+                                         estimate.first == ModulationType::BarkerCode)) ||
+                        (qpskEvidence && estimate.first == ModulationType::QPSK);
+                    if (classVerified && fixed.cvCore + 0.1 < f.cvCore) {
+                        // Der AGC ist nur ein Entscheidungspfad. Timing
+                        // weiter am urspruenglichen Signal bestimmen.
+                        f = std::move(fixed);
+                        res = estimate;
+                        coarse = CoarseClass::PhaseModulated;
+                        corrFading = true;
+                        corrImage = rejected;
                     }
                 }
             }
@@ -2192,8 +2882,9 @@ void ModulationClassifier::processSlice(
         r.correctionDrift = corrDrift;
         r.correctionEcho = corrEcho;
         r.correctionImageReject = corrImage;
+        r.correctionFading = corrFading;
         r.ambiguous = (r.confidence < static_cast<float>(cfgA.ambiguousMinConf)) ||
-                      corrDrift || corrEcho || corrImage;
+                      corrDrift || corrEcho || corrImage || corrFading;
         r.envelopeCv = static_cast<float>(roundTo(f.cv, 3));
         r.paprWindowedDb = static_cast<float>(roundTo(f.paprWDb, 1));
         r.envelopeCvCore = static_cast<float>(roundTo(f.cvCore, 3));
@@ -2750,7 +3441,10 @@ BarkerParams ModulationClassifier::analyzeBarker(
         : 8.0;
     int reps = 0;
     double sc = 0.0, spsB = spsEst;
-    const int bl = barkerMatchSlice(y, f, cfgA, spsEst, &reps, &sc, &spsB);
+    int bl = barkerMatchSlice(y, f, cfgA, spsEst, &reps, &sc, &spsB);
+    double residual = 0.0, phase = 0.0;
+    if (bl <= 0 && cfg_.weakSignalSearch)
+        bl = barkerCoherentMatch(y, cfgA, &reps, &spsB, &residual, &phase);
     if (bl <= 0) return r;
     static const int b13[] = {1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1};
     static const int b11[] = {1, 1, 1, -1, -1, -1, 1, -1, -1, 1, -1};
@@ -2761,8 +3455,8 @@ BarkerParams ModulationClassifier::analyzeBarker(
     r.code.assign(seq, seq + bl);
     r.repeats = reps;
     r.sps = spsB / static_cast<double>(U);
-    r.carrierFreqNorm = pulse.centerFreqRefined;
-    r.carrierPhaseAtStart = 0.0;
+    r.carrierFreqNorm = wrap01(pulse.centerFreqRefined + residual / static_cast<double>(U));
+    r.carrierPhaseAtStart = phase;
     r.snrDb = pulse.snrDb;
     return r;
 }
@@ -2807,71 +3501,19 @@ SymbolStream ModulationClassifier::extractSymbols(
         return r;
     }
     if (pulse.modulation == ModulationType::FSK2) {
-        std::vector<cd> y = extractPulse(iq, n, pulse);
-        sanitizeSlice(y);
-        if (y.size() < cfg_.minAnalyzeLen) return r;
-        const Features f =
-            extractFeatures(y, pulse.centerFreqRefined, pulse.bandwidthNorm,
-                            pulse.bandBins, pulse.snrDb,
-                            pulse.spectralFlatnessDb, cfg_);
-        // FSK hat konstante Huellkurve: Symboltakt aus den f_inst-
-        // Umschaltspitzen (Vollsuche der Ratenlinie in |Delta f_inst|).
-        // f.finst hat f.n-1 Eintraege, daher n1 = f.n-2 Difference-Werte.
-        const std::size_t n1 = f.n >= 2 ? f.n - 2 : 0;
-        if (n1 < 64) return r;
-        std::vector<double> tr(n1);
-        for (std::size_t i = 0; i < n1; ++i)
-            tr[i] = std::abs(f.finst[i + 1] - f.finst[i]);
-        const auto rp = rsLineFull(tr);
-        if (rp.first <= 0.0 || rp.second < cfg_.tRsProm) return r;
-        const double sps = 1.0 / rp.first;
-        if (sps < 1.6 || sps > std::max(2.0, static_cast<double>(f.n) / 12.0))
-            return r;
-        // Timing-Offset: Gitter so legen, dass es die Umschaltspitzen trifft.
-        double bestOff = 0.0;
-        double bestScore = -1.0;
-        for (double off = 0.0; off < sps; off += 0.25) {
-            double sc = 0.0;
-            long c = 0;
-            for (double p = off; p < static_cast<double>(n1) - 1.0;
-                 p += sps) {
-                const std::size_t i = static_cast<std::size_t>(std::lround(p));
-                if (i < n1) {
-                    sc += tr[i];
-                    ++c;
-                }
-            }
-            if (c > 0 && sc / static_cast<double>(c) > bestScore) {
-                bestScore = sc / static_cast<double>(c);
-                bestOff = off;
-            }
-        }
+        // Demodulation und Parameteranalyse benutzen denselben FSK-
+        // Synchronisator. Insbesondere liegt die Tonschwelle zwischen den
+        // gemessenen Zentren, nicht bei Null (ungleiche Tonbelegung).
+        const DemodResult demod = demodulate(iq, n, pulse);
+        if (!demod.valid) return r;
         r.valid = true;
-        r.type = ModulationType::FSK2;
-        r.sps = sps;
-        r.timingOffset = bestOff;
-        r.carrierFreqNorm = pulse.centerFreqRefined;
-        // Symbolzentren liegen bei Umschaltspitze + sps/2; Frequenz pro
-        // Symbol als Median ueber +/-2 Samples um die Mitte (robust gegen
-        // die Umschaltflanken).
-        for (double p = bestOff + 0.5 * sps; p < static_cast<double>(n1) - 3.0;
-             p += sps) {
-            const std::size_t c = static_cast<std::size_t>(std::lround(p));
-            std::vector<double> w;
-            for (long d = -2; d <= 2; ++d) {
-                const std::size_t i = c + static_cast<std::size_t>(d);
-                if (i < n1) w.push_back(f.finst[i]);
-            }
-            if (w.empty()) continue;
-            std::sort(w.begin(), w.end());
-            const double fs = w[w.size() / 2];
-            r.symbolFreqs.push_back(fs);
-            r.fskTone.push_back(fs > 0.0 ? 1 : 0);
-        }
-        if (static_cast<int>(r.symbolFreqs.size()) <
-            static_cast<int>(cfg_.timingMinSyms))
-            r.valid = false;
-        return r;
+        r.type = pulse.modulation;
+        r.sps = demod.sps;
+        r.timingOffset = demod.timingOffset;
+        r.carrierFreqNorm = demod.carrierFreqNorm;
+        r.carrierPhaseAtStart = demod.carrierPhaseAtStart;
+        r.symbolFreqs = demod.symbolFreqs;
+        r.fskTone = demod.fskTone;
     }
     return r;
 }

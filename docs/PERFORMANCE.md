@@ -178,3 +178,29 @@ Messung (5 Kerne, Median, 2M Samples / 250 Pulse):
 
 Die Testsuite enthält Abschnitt 17 (`scale-2M`): 2 000 000 Samples mit 3
 Pulsen werden in einem `classify`-Durchlauf korrekt klassifiziert.
+
+## Robustes Profil und Streaming
+
+```sh
+./build/iqclassify_benchmark --robust
+```
+
+Der neue Benchmark misst 1 Mio Samples mit 20 CW-Pulsen bei -9 dB
+Gesamtband-SNR in stationaerem AWGN, Batch und Streaming (4096er
+Eingabebloecke, Fenster 65536/Ueberlapp 32768), Median aus drei
+Wiederholungen, erkannte Pulse, MS/s und Peak RSS. Die spektrale
+Nachsuche speichert 256 Doubles pro 1024 Eingangssamples als
+zeitliche Rauschreferenz, ihre FFTs sind 256-Punkt-FFTs.
+Der gespiegelte Ringpuffer braucht 2*windowSamples komplexe
+Doubles (2 MiB bei Defaultfenster), kein Verschieben der
+Ueberlappdaten. Die Analyse selbst benoetigt zusaetzlichen
+fensterbezogenen Arbeitsspeicher. Lokale Burst-Mitgliedslisten
+vermeiden zwei vollstaendige Pulssuchen pro Gruppe; der
+Gruppenvergleich selbst bleibt quadratisch im unguenstigsten Fall.
+Die vorhandene FFT nutzt PocketFFT; neue manuelle SIMD-Kernel
+werden erst nach plattformbezogenen Messungen eingefuehrt.
+
+Lokaler GCC-Release-Direktbuild, Messung vor der letzten
+Schwerpunktkorrektur: Batch 39.44 ms (25.36 MS/s), Streaming
+79.94 ms (12.51 MS/s), jeweils 20/20 Pulse, 21.8 MiB Peak RSS.
+Dies ist ein Szenario, keine Echtzeitgarantie fuer alle Signalarten.

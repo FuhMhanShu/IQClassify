@@ -25,6 +25,7 @@ HEADERS += \
     ../include/iqclassify/ModulationParams.hpp \
     ../include/iqclassify/SymbolSync.hpp \
     ../include/iqclassify/Classifier.hpp \
+    ../include/iqclassify/StreamingClassifier.hpp \
     ../third_party/pocketfft/pocketfft_hdronly.h
 
 SOURCES += \
@@ -37,7 +38,8 @@ SOURCES += \
     ../src/FeatureExtractor.cpp \
     ../src/Classifier.cpp \
     ../src/Demodulator.cpp \
-    ../src/SymbolSync.cpp
+    ../src/SymbolSync.cpp \
+    ../src/StreamingClassifier.cpp
 
 # Numerik: keine Floating-Point-Kontraktion (a*b+c als FMA). GCC schaltet
 # sie in -std=c++17 von sich aus ab, Clang nicht; ohne diese Zeile haengen

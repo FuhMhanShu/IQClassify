@@ -591,6 +591,22 @@ struct ClassifierConfig {
     // ---- Dwell (informativ)
     int tDwellRun = 4;
 
+    // Opt-in: spektrale Suche zusaetzlich zum schnellen Energie-Segmenter.
+    // In einer breitbandigen AWGN-Aufnahme sind schmale Pulse selbst bei
+    // negativer Gesamtband-SNR detektierbar. Messmatrix in METHODOLOGY.md;
+    // fuer kurze Pulse (< 2048 Samples) bleibt der Standardpfad erforderlich.
+    bool weakSignalSearch = false;
+    // Opt-in langsame Verstaerkungsschwankungen korrigieren, nur wenn
+    // unabhaengige Phasen-Evidenz erhalten bleibt und CV sinkt (Messung in METHODOLOGY.md).
+    bool adaptiveFading = false;
+
+    static ClassifierConfig robustReceiverProfile() {
+        ClassifierConfig config;
+        config.weakSignalSearch = true;
+        config.adaptiveFading = true;
+        return config;
+    }
+
     // Profil fuer sehr kurze Pulse (z. B. ~180-Sample-Puffer mit 13
     // BPSK-Bit bei sps=8): feinere Blocksegmentierung, kleinere
     // Mindestpulslaenge, niedrigere Symbolschwelle und kleinere

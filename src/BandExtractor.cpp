@@ -125,7 +125,7 @@ Trajectory segmentTrajectory(const std::complex<double>* x, std::size_t a,
         // maxStep ausgeschlossen.
         if (std::abs(d) >= 1.0) {
             ++steps;
-            if (d * (v > prev ? 1.0 : -1.0) > 0.0) ++sameSign;
+            if (d > 0.0) ++sameSign;
             if (std::abs(d) > maxStep) maxStep = std::abs(d);
         }
         prev = v;

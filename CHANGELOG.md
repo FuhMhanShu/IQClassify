@@ -7,7 +7,27 @@ oeffentliche API (Details: `include/iqclassify/Version.hpp`).
 
 ## [Unreleased]
 
+### Erweitert
+
+- Optionales robustes Empfangsprofil fuer negative Gesamtband-SNR:
+  zyklische spektrale Nachsuche mit lokaler Rauschreferenz,
+  kohärente CW/BPSK/Barker-Evidenz und adaptive Fading-Korrektur.
+- `StreamingClassifier` mit begrenztem gespiegeltem Ringpuffer,
+  absoluten Sampleindizes, Float/Double, Deduplikation und Flush/Reset.
+- `analyzeBursts` fuer PRI, PRF, Jitter, Pulsdauer und Duty Cycle,
+  JSON/CSV-Export, separates CLI und Python-SigMF-Adapter.
+- Deterministische Regressionen, optionaler Robustheitsbenchmark
+  sowie erweiterte Qualitätsmatrix.
+- Quell-API kompatibel; wegen neuer Felder in den Ergebnis- und
+  Konfigurationsstrukturen Bibliothek und Konsumenten gemeinsam neu bauen.
+
 ### Behoben
+
+- Vorzeichen der Chirp-Trajektorie: Schritte abwaerts werden korrekt
+  gezaehlt. Empfaenger-Korrekturen aktualisieren auch die Grobklasse.
+- FSK-Symbolschnittstelle, Demodulation und Parameteranalyse benutzen
+  dieselbe Synchronisation; Symbolmitte statt Uebergang als Offset,
+  Tonfrequenzen relativ zur tatsaechlichen Pulsmitte.
 
 - Pulssegmentierung behandelt NaN/Inf wie Null-Samples und berücksichtigt
   den letzten unvollständigen Block mit korrekter Energienormierung.

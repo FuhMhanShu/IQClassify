@@ -40,7 +40,8 @@ add_library(IQClassify STATIC
     src/Dsp.cpp
     src/FeatureExtractor.cpp
     src/PulseSegmenter.cpp
-    src/SymbolSync.cpp)
+    src/SymbolSync.cpp
+    src/StreamingClassifier.cpp)
 
 # Namensraum-Alias, damit Konsumenten (auch per add_subdirectory) immer
 # denselben Zielnamen schreiben: IQClassify::IQClassify. Ohne Alias muesste
@@ -187,6 +188,19 @@ if(IQCLASSIFY_BUILD_TOOLS)
         ${CMAKE_CURRENT_SOURCE_DIR}/tools
         ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(iqclassify_readme_images PRIVATE IQClassify::IQClassify)
+
+    # Streaming CLI fuer rohe IQ-Dateien und SigMF-Daten.
+    add_executable(iqclassify_iq tools/classify_iq.cpp)
+    target_link_libraries(iqclassify_iq PRIVATE IQClassify::IQClassify)
+    if(IQCLASSIFY_BUILD_TESTS)
+        find_package(PythonInterp 3 QUIET)
+        if(PYTHONINTERP_FOUND)
+            add_test(NAME iqclassify_python_adapter
+                     COMMAND ${PYTHON_EXECUTABLE}
+                         ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_adapter.py
+                         $<TARGET_FILE:iqclassify_iq>)
+        endif()
+    endif()
 
     # Performance-Benchmark: ./build/iqclassify_benchmark
     add_executable(iqclassify_benchmark

@@ -161,6 +161,11 @@ public:
                             const PulseResult& pulse,
                             const DemodOptions& opts = DemodOptions{}) const;
 
+    // Gruppiert Pulse nach den bestehenden Burst-Toleranzen, unabhaengig
+    // von burstFuse. Liefert PRI, PRF, Jitter, Dauer und Duty Cycle.
+    std::vector<BurstParams> analyzeBursts(
+        const std::vector<PulseResult>& pulses) const;
+
     const ClassifierConfig& config() const { return cfg_; }
 
 private:
@@ -191,6 +196,11 @@ private:
     std::vector<PulseResult> classifyChannelized(const ClassifierConfig& cfg,
                                                  const std::complex<double>* iq,
                                                  std::size_t n) const;
+
+    // Spektrale Nachsuche ohne breitbandiges Energie-Gate. Ergaenzt nur
+    // noch nicht erkannte Zeit-Frequenz-Regionen.
+    void recoverWeakSignals(const std::complex<double>* iq, std::size_t n,
+                            std::vector<PulseResult>& results) const;
 
     ClassifierConfig cfg_;
 };

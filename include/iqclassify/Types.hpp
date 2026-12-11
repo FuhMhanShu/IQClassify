@@ -11,6 +11,7 @@
 #include <complex>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace iqclassify {
@@ -159,7 +160,40 @@ struct PulseResult {
     int freqModes = 0;             // Anzahl dominanter f_inst-Moden
     float spectralFlatnessDb = 0.0f; // Standardabweichung der in-band-PSD
     std::size_t bandBins = 0;      // Breite des detektierten Bandes (FFT-Bins)
+    // Detektion aus der spektralen Nachsuche; Zeitgrenzen sind bei
+    // geringer SNR nur grob geschaetzt. Kein kalibrierter Klassenscore.
+    bool weakSignalDetection = false;
+    bool correctionFading = false; // langsame Verstaerkungsschwankung korrigiert
+    // Streaming: Pulse ohne ausreichenden Kontext an einem Fensterende
+    // werden markiert, statt Vollstaendigkeit zu versprechen.
+    bool truncated = false;
 };
+
+// Zeitstatistik einer Frequenz-/Bandbreiten-Gruppe. Keine eindeutige
+// Senderidentitaet: zwei Emitter mit denselben Parametern sind untrennbar.
+// Alle Zeitwerte in Originalsamples, PRF in Pulsen pro Sample.
+struct BurstParams {
+    std::size_t burstIndex = 0;
+    std::size_t pulseCount = 0;
+    std::size_t firstSample = 0;
+    std::size_t lastSampleExclusive = 0;
+    double meanWidthSamples = 0.0;
+    double meanPriSamples = 0.0;
+    double medianPriSamples = 0.0;
+    double minPriSamples = 0.0;
+    double maxPriSamples = 0.0;
+    double priJitterSamples = 0.0; // Populations-Standardabweichung
+    double prfNorm = 0.0;         // 1 / meanPriSamples
+    double dutyCycle = 0.0;       // Vereinigung der Pulszeiten / Beobachtung
+    bool priValid = false;        // >= 2 nicht ueberlappende Pulse
+    bool incomplete = false;      // mindestens ein abgeschnittener Puls
+    std::vector<std::size_t> priSamples; // Intervalle fuer Stagger-Analyse
+};
+
+// Export ohne externe Abhaengigkeiten; normierte Frequenzen, absolute
+// Sampleindizes, ordinaler Score. Nicht-endliche Werte -> JSON null.
+std::string pulsesToJson(const std::vector<PulseResult>& pulses);
+std::string pulsesToCsv(const std::vector<PulseResult>& pulses);
 
 // PSK-Synchronisation eines erkannten PSK-Pulses. Alle Schaetzungen sind
 // batchweise ueber den ganzen Puls (Spektrallinien + gewichtete Regression),

@@ -1127,3 +1127,80 @@ Matrix neu messen. Der CI-Job `clang` prüft genau diesen Punkt.
   bei einem -6-dB-Ton 0.04 neben der Mitte zu QAM16/QAM256). Das ist
   physikalisch richtig - ein Empfaenger kann zwei Signale im selben Band
   nicht trennen.
+
+## Robuste spektrale Nachsuche bei negativer Gesamtband-SNR
+
+Die bisherige Zeitsegmentierung prueft die Gesamtenergie vor der
+Banddetektion. Bei einem schmalen Puls im stationaeren Rauschen kann
+das zeitliche Gate selbst bei deutlicher spektraler Ueberhoehung nicht
+ansprechen. Die optionale Nachsuche verwendet vier nicht ueberlappende
+256-Punkt-Hann-FFTs pro 1024-Sample-Kachel. Acht benachbarte Bins
+werden integriert (Schrittweite vier Bins, zyklisch); vier
+Rauschrealisierungen glatten die Leistungsschaetzung.
+Der Median der Welch-Binleistung geteilt durch 0.918 schaetzt die
+mittlere Gamma(4)-Rauschleistung bei AWGN. Schwellfaktor 2.8 auf
+die integrierte Leistung; zwei benachbarte Kacheln mit sich
+ueberlappendem Band werden verlangt. Als lokale Hintergrundreferenz
+dient bei mindestens vier Kacheln das 20%-Quantil der Bandmittel
+geteilt durch 0.8, falls es um Faktor 1.5 ueber dem globalen
+Rauschboden liegt. Stationaere spektrale Ueberhoehungen sind so
+keine Pulsdetektionen. Die Faktoren sind konservative empirische
+Suchparameter, kein analytisch garantierter CFAR-Wert.
+
+Im rauscharmen Kanal hilft bei CW eine kohaerente Linie mit
+mindestens 80 % des um den Rauschboden bereinigten Bandinhalts
+und Peak > 50-facher Rausch-Binleistung. Ein quadratischer
+Sub-Bin-Fit auf der logarithmischen PSD schaetzt die Frequenz.
+BPSK-/Barker-Evidenz: zirkulaere Kohaerenz zweiter Ordnung
+>= tCyc2=0.55 ueber den langen Slice und >=0.45 in beiden
+Haelften; derselbe Nachweis unterscheidet BPSK von QPSK in
+den neuen Testfaellen. Fuer wiederholte Barker-Codes folgt eine
+Periodensuche (Autokorrelationsspitze >=0.5), der Resttraeger aus
+der zweiten Ordnung und eine kohärente Korrelation gegen zyklisch
+rotierte Chipmuster (>=0.85, mindestens drei Wiederholungen).
+Die kleinste durch die Korrelation gestuetzte Chipdauer wird
+gegen harmonische Mehrdeutigkeiten bevorzugt.
+
+Messung mit durchgehendem komplexem AWGN (Leistung 1), Pulsleistung
+entsprechend negativer Gesamtband-SNR; anders als der Recorder,
+der den Rauschpegel am Pulsanfang aendert:
+- CW, 8192 Samples, -9 dB, f=0.003/0.12/0.49/0.72/0.997, acht
+  feste Seeds: 40/40 Detektionen und korrekte Labels mit Nachsuche,
+  0/40 im Standard; Frequenzfehler jeweils <0.0001, grobe
+  Zeitlokalisierung auf Kacheln (ein Puls um zwei Kacheln verkuerzt).
+- BPSK sps=16, 512 Symbole, -6/-3/0/+3 dB, drei Frequenzen
+  nahe DC/Nyquist: 12/12 korrekt im festen Rauschzug; QPSK in
+  denselben 12 Szenen nicht als BPSK ausgegeben.
+- Barker-13, sps=16, 32 Wiederholungen, -6/-3/0/+3 dB, f=0.49:
+  4/4 korrekt mit kohärenter Auswertung (vorher nur BPSK).
+- Eine Million reine AWGN-Samples, Seed 341: 0 Fehlalarme;
+  65536 stationaere AR(1)-Rauschsamples, Pol 0.94 und f=0.73:
+  0 Fehlalarme mit lokaler Referenz.
+- Zeitgleiche CW-Pulse bei f=0.997 (-9 dB) und f=0.25
+  (Amplitude 5): beide wiedergefunden, Standard findet nur den starken.
+- Grenzen: bei -12 dB wurden CW-Pulse fragmentiert oder verkuerzt;
+  QPSK, Frank, FSK, breitbandige Modulationen bei negativer
+  Gesamtband-SNR sind noch nicht zuverlaessig klassifizierbar.
+  Detektion und Klassifizierung sind getrennte Aussagen.
+
+### Adaptive Fading-Korrektur
+
+Optionaler langsamer AGC-Rueckfall auf bisher unklaren, QAM- oder
+OFDM-Entscheidungen. Lokale Leistung ueber max(65, n/24) Samples
+mitteln und die Verstaerkung durch 20 % der mittleren Leistung
+begrenzen. CP-Halbseiten-Konsistenz schuetzt OFDM. Aus dem
+normalisierten Signal muss eine PSK-Klasse mit sowohl zuvor als
+auch danach vorhandener zyklischer Evidenz und >=0.1 kleinerer
+Huellkurven-CV hervorgehen. Die Zeitlokalisierung bleibt auf dem
+Originalslice. Messung: 54 feste Kombinationen aus BPSK/QPSK/QAM16,
+3 Fading-Profilen, 3 Tiefen, 10/20 dB; 6 vorher als OFDM
+fehlklassifizierte BPSK-/QPSK-Szenen korrigiert, keine anderen
+Labels geaendert. Keine generelle Loesung fuer Mehrwegeausbreitung
+oder QAM-Entzerrung, keine Aenderung bestehender Standardschwellen.
+
+Bei stationaerem DC wird der spektrale Schwerpunkt nach Abzug der
+lokalen Bin-Hintergrundleistung (20%-Quantil / 0.58) berechnet;
+bei FSK im schwachen Suchpfad wird zusaetzlich eine Tontrennung
+von mindestens 6 dB verlangt (falscher FSK-Kandidat: 2.43 dB).
+Die vier DC-Testrealisierungen mit DC 0.5 und 1.0 liefern so
+8/8 Detektionen des verdeckten Pulses nahe f=0.9, bewusst Unknown.

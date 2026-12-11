@@ -110,7 +110,48 @@ double timeMedian(F&& f, int reps) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // Schwachsignal-Benchmark mit stationaerem Gesamtbandrauschen statt
+    // Recorder-Pegelsprung. Batch und Streaming getrennt messen.
+    if (argc == 2 && std::string(argv[1]) == "--robust") {
+        constexpr std::size_t n = 1000000;
+        std::mt19937 rng(341);
+        std::vector<cd> samples(n);
+        for (auto& sample : samples) {
+            const double re = iqtest::normalSample(rng);
+            const double im = iqtest::normalSample(rng);
+            sample = cd(re, im) / std::sqrt(2.0);
+        }
+        constexpr double twoPi = 6.283185307179586;
+        for (std::size_t start = 10000; start + 8192 < n; start += 50000)
+            for (std::size_t i = start; i < start + 8192; ++i)
+                samples[i] += std::polar(std::pow(10.0, -9.0 / 20.0),
+                    twoPi * (0.997 + 0.037 * static_cast<double>(start / 50000)) * i);
+        const auto cfg = iqclassify::ClassifierConfig::robustReceiverProfile();
+        std::size_t batchCount = 0, streamCount = 0, maxBuffered = 0;
+        const double batchMs = timeMedian([&] {
+            batchCount = iqclassify::ModulationClassifier(cfg).classify(
+                samples.data(), samples.size()).size();
+        }, 3);
+        const double streamMs = timeMedian([&] {
+            iqclassify::StreamingClassifier stream(cfg);
+            streamCount = 0;
+            for (std::size_t start = 0; start < n;) {
+                const auto count = std::min<std::size_t>(4096, n - start);
+                streamCount += stream.push(samples.data() + start, count).size();
+                maxBuffered = std::max(maxBuffered, stream.bufferedSamples());
+                start += count;
+            }
+            streamCount += stream.flush().size();
+        }, 3);
+        std::printf("Robust AWGN n=%zu SNR=-9 dB, 20 CW pulses\n", n);
+        std::printf("batch: %.2f ms (%.2f MS/s), found=%zu\n",
+            batchMs, 1000.0 / batchMs, batchCount);
+        std::printf("stream: %.2f ms (%.2f MS/s), found=%zu, max buffered=%zu\n",
+            streamMs, 1000.0 / streamMs, streamCount, maxBuffered);
+        std::printf("Peak RSS: %.1f MiB\n", peakRssMb());
+        return 0;
+    }
     const std::size_t sizes[] = {10000, 50000, 100000, 250000,
                                  500000, 1000000, 2000000};
     std::printf("IQClassify Benchmark (fs = 1 normiert, 20 dB SNR, 3 Pulse bzw. "
